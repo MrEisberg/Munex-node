@@ -35502,7 +35502,7 @@ class P2PNode:
                     size = int(att.get("last_size", 5)) if att else 5
                     _pv = _prev_mazes.get(str(mid)) or {}
                     _same = str(_pv.get("minerid") or "") == str(m.get("minerid", ""))
-                    await db.execute_dml(_ins("minermazes", maze_cols), mid, m.get("minerid", ""), size, int(m.get("walldensityppm", 0)), str(m.get("seed", "")), int(_pv.get("posx", 0) or 0) if _same else 0, int(_pv.get("posy", 0) or 0) if _same else 0, int(_pv.get("posz", 0) or 0) if _same else 0, int(m.get("goalx", 0)), int(m.get("goaly", 0)), int(m.get("goalz", 0)), int(_pv.get("movenonce", 0) or 0) if _same else 0, int(_pv.get("consecutivewallhits", 0) or 0) if _same else 0, int(_pv.get("turbulenceppm", 0) or 0) if _same else 0, int(_pv.get("growthcount", 0) or 0) if _same else 0, int(_pv.get("knowledge", 0) or 0) if _same else 0, int(_pv.get("lastgoalheight", 0) or 0) if _same else 0, height, str(_pv.get("mazeroot", "") or "") if _same else "", "", "", int(_pv.get("lastknowledgeheight", 0) or 0) if _same else 0, now, now, int(_pv.get("ghostx", 0) or 0) if _same else 0, int(_pv.get("ghosty", 0) or 0) if _same else 0, int(_pv.get("ghostz", 0) or 0) if _same else 0)
+                    await db.execute_dml(_ins("minermazes", maze_cols), mid, m.get("minerid", ""), size, int(m.get("walldensityppm", 0)), str(m.get("seed", "")), int(_pv.get("posx", 0) or 0) if _same else 0, int(_pv.get("posy", 0) or 0) if _same else 0, int(_pv.get("posz", 0) or 0) if _same else 0, int(m.get("goalx", 0)), int(m.get("goaly", 0)), int(m.get("goalz", 0)), int(_pv.get("movenonce", 0) or 0) if _same else 0, int(_pv.get("consecutivewallhits", 0) or 0) if _same else 0, int(_pv.get("turbulenceppm", 0) or 0) if _same else 0, int(_pv.get("growthcount", 0) or 0) if _same else 0, int(_pv.get("knowledge", 0) or 0) if _same else 0, int(_pv.get("lastgoalheight", 0) or 0) if _same else 0, height, str(_pv.get("mazeroot", "") or "") if _same else "", None, 0, int(_pv.get("lastknowledgeheight", 0) or 0) if _same else 0, now, now, int(_pv.get("ghostx", 0) or 0) if _same else 0, int(_pv.get("ghosty", 0) or 0) if _same else 0, int(_pv.get("ghostz", 0) or 0) if _same else 0)
                 await db.execute_dml("DELETE FROM svf_profiles")
                 for tok, reg in svfregs.items():
                     profile = {"schema_version": SVF_PROFILE_SCHEMA_VERSION, "family_id": SVF_PROFILE_FAMILY_ID, "sample_blocks": int(reg.get("sample_blocks", 0)), "min_distinct_winners": int(reg.get("min_distinct_winners", 0)), "min_growth_blocks": int(reg.get("min_growth_blocks", 0)), "min_total_attestation_weight": int(reg.get("min_total_attestation_weight", 0))}
@@ -41650,6 +41650,9 @@ class MicroCoreNode:
                 for _k in _MAZE_STATE_COLUMNS:
                     if _k in _e and _k != "maze_id":
                         row[_k] = _e[_k]
+                _sz = int(row.get("size") or MIN_MAZE_SIZE)
+                for _k in ("posx","posy","posz","goalx","goaly","goalz"):
+                    row[_k] = max(0, min(int(row.get(_k) or 0), _sz - 1))  # EISBERG-1 goal OOB repair
                 row["updatedat"] = int(time.time())
                 row.setdefault("createdat", int(time.time()))
                 await self.maze_repo.upsert(row)
@@ -41668,7 +41671,7 @@ class MicroCoreNode:
                     "walldensityppm": _e.get("walldensityppm", MIN_WALL_DENSITY_PPM),
                     "seed": _e.get("seed", ""),
                     "posx": 0, "posy": 0, "posz": 0,
-                    "goalx": _e.get("goalx", 0), "goaly": _e.get("goaly", 0), "goalz": _e.get("goalz", 0),
+                    "goalx": max(0, min(int(_e.get("goalx") or 0), _new_size - 1)), "goaly": max(0, min(int(_e.get("goaly") or 0), _new_size - 1)), "goalz": max(0, min(int(_e.get("goalz") or 0), _new_size - 1)),
                     "movenonce": 0, "consecutivewallhits": 0, "turbulenceppm": 0, "growthcount": 0,
                     "knowledge": 0, "lastgoalheight": _bid, "lastactiveheight": _bid,
                     "mazeroot": "", "invitedguest": None, "guestlock": False,
@@ -41967,6 +41970,8 @@ class MicroCoreNode:
                 for _k in _MAZE_STATE_COLUMNS:
                     if _k == "maze_id":
                         continue
+                    if _k in ("goalx","goaly","goalz") and not (0 <= int(_e.get(_k) or 0) < int(_row.get("size") or MIN_MAZE_SIZE)):
+                        continue  # EISBERG-1 locally repaired OOB goal
                     if _k in _e and str(_row.get(_k, "")) != str(_e.get(_k, "")):
                         raise AuxStateError(f"maze_state mismatch for {_mid[:16]} column {_k} in block {block.get('id')}")
             if int(block.get('id', 0)) > 0 and block.get('state_root'):
