@@ -1310,7 +1310,7 @@ SNAPSHOT_INTERVAL = 10000
 # from genesis. SNAPSHOT_SYNC_THRESHOLD: use a snapshot when the
 # gap exceeds this or the local height is 0. SNAPSHOT_WINDOW: the
 # recent-history blocks fetched after loading a snapshot.
-SNAPSHOT_SYNC_THRESHOLD = 20  # SMOOTH-1: snapshot beats 21-100 sequential verifies
+SNAPSHOT_SYNC_THRESHOLD = 200  # FAST-SYNC-1: gap<=200 pipelined verified block sync; snapshot only far-behind/rescue (log gap60 snapshot deferral wedged sync)
 SNAPSHOT_WINDOW = 100
 SNAPSHOT_RETRY_COOLDOWN = 60
 # R66: snapshot attempts are hard-bounded. The live 2026-12-14
@@ -1323,7 +1323,12 @@ SNAPSHOT_RETRY_COOLDOWN = 60
 # try snapshot first, but one attempt is capped end-to-end and
 # any failure/timeout/cooldown falls through to chunked block
 # sync instead of waiting forever. Verification is unchanged.
-SNAPSHOT_ATTEMPT_TIMEOUT = 180
+SNAPSHOT_ATTEMPT_TIMEOUT = 90  # FAST-SYNC-1: was 180; bounded, then pipelined block sync
+FAST_SYNC_WINDOWS = 4  # FAST-SYNC-1: chunk windows in flight (4x50=200 blocks)
+FAST_SYNC_BUFFER_BLOCKS = 250
+FAST_SYNC_LOOKAHEAD_BLOCKS = 4
+FAST_SYNC_WINDOW_TTL_S = 20.0
+SEAL_LIVENESS_NO_PROGRESS_S = 600.0  # FAST-SYNC-1: was 180 inline
 SNAPSHOT_PREWARM_TIMEOUT = 20
 SNAPSHOT_TIP_VERIFY_TIMEOUT = 60
 SNAPSHOT_HISTORY_TIMEOUT = 45
@@ -4558,6 +4563,37 @@ def _miner_history_points(blocks, bucket=100):
         out.append({"t": last_ts, "height": last_h, "miners": len(ids)})
     return out
 
+def _miner_history_merge(state, blocks, bucket=100):
+    """FAST-SYNC-1: merge light blocks ({id,ts,maze_updates}) into an
+    incremental per-bucket state {key: [set(ids), last_ts, last_h]}.
+    Pure apart from mutating state; runs off-loop. Same definition as
+    _miner_history_points (unique miner ids per bucket)."""
+    try: bucket = max(10, min(int(bucket), 1000))
+    except (TypeError, ValueError): bucket = 100
+    for _i, b in enumerate(blocks or []):
+        if _i and _i % 100 == 0:
+            time.sleep(0)  # off-loop merge: bound GIL hold
+        if not isinstance(b, dict):
+            continue
+        h = b.get("id")
+        if not isinstance(h, int):
+            continue
+        ent = state.get(h // bucket)
+        if ent is None:
+            ent = state[h // bucket] = [set(), None, None]
+        for u in (b.get("maze_updates") or []):
+            if isinstance(u, dict):
+                mid = str(u.get("miner_id") or "")
+                if mid:
+                    ent[0].add(mid)
+        if ent[2] is None or h >= ent[2]:
+            ent[1], ent[2] = b.get("ts"), h
+    return state
+
+def _miner_history_state_points(state):
+    return [{"t": state[k][1], "height": state[k][2], "miners": len(state[k][0])}
+            for k in sorted(state) if state[k][1] is not None]
+
 def _ws_page_params(data):
     """Bounded pagination for WS list routes (J5a audit): limit coerced
     to int in [1,500] (default 10), offset clamped >= 0 (default 0).
@@ -5932,6 +5968,7 @@ class Database:
         self._pg_dsn = None
         self._pg_target_dsn = None
         self._sqlite_lock = asyncio.Lock()
+        self._sqlite_executor = None  # FAST-SYNC-1: single dedicated sqlite thread
         self.require_postgres = (require_postgres if require_postgres is not None
                                  else CONFIG.get('database', {}).get('require_postgres', False))
         if db_url is not None and not isinstance(db_url, str):
@@ -6064,11 +6101,40 @@ class Database:
             logger.warning(f"[DB] Postgres migration (minermazes.maze_id) skipped: {e}")
 
 
+    async def _run_sqlite(self, fn):
+        """FAST-SYNC-1: run one synchronous sqlite operation on a single
+        dedicated thread instead of the event loop (log stacks: db.fetch
+        fetchall on loop). Caller holds _sqlite_lock (or is the tx owner
+        holding it), so cursor/conn use stays serialized exactly as
+        before; only the venue changes. Cancellation is deferred until
+        the statement finishes so the lock/cursor can never be released
+        under a still-running statement."""
+        ex = getattr(self, "_sqlite_executor", None)
+        if ex is None:
+            ex = self._sqlite_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
+        fut = asyncio.get_running_loop().run_in_executor(ex, fn)
+        cancelled = False
+        while True:
+            try:
+                result = await asyncio.shield(fut)
+                break
+            except asyncio.CancelledError:
+                if fut.done():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError()
+        return result
+
     async def close(self):
         if self.db_type == "postgres" and self._pool:
             await self._pool.close()
         elif self.db_type == "sqlite" and self.conn:
             self.conn.close()
+        ex = getattr(self, "_sqlite_executor", None)
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
+            self._sqlite_executor = None
         logger.debug("[DB] Closed")
 
     async def execute(self, query, *args):
@@ -6082,8 +6148,17 @@ class Database:
                 return await conn.fetch(query, *args)
         else:
             async with self._sqlite_lock:
-                self.cursor.execute(query, args)
-                return self.cursor.fetchall()
+                def _exec():
+                    self.cursor.execute(query, args)
+                    out = []
+                    while True:
+                        rows = self.cursor.fetchmany(256)
+                        if not rows:
+                            break
+                        out.extend(rows)
+                        time.sleep(0)  # yield GIL to event loop between chunks
+                    return out
+                return await self._run_sqlite(_exec)
 
     async def execute_dml(self, query, *args):
         if self.db_type == "postgres":
@@ -6095,13 +6170,13 @@ class Database:
             async with self._pool.acquire() as conn:
                 return await conn.execute(query, *args)
         else:
+            def _dml():
+                self.cursor.execute(query, args)
+                return str(self.cursor.rowcount)
             if _sqlite_in_tx.get():
-                self.cursor.execute(query, args)
-                return str(self.cursor.rowcount)
+                return await self._run_sqlite(_dml)
             async with self._sqlite_lock:
-                self.cursor.execute(query, args)
-                self.conn.commit()
-                return str(self.cursor.rowcount)
+                return await self._run_sqlite(lambda: (_dml(), self.conn.commit())[0])
 
     async def fetch(self, query, *args):
         if self.db_type == "postgres":
@@ -6115,12 +6190,20 @@ class Database:
                 rows = await conn.fetch(query, *args)
                 return [dict(r) for r in rows]
         else:
+            def _fetch():
+                self.cursor.execute(query, args)
+                out = []
+                while True:
+                    rows = self.cursor.fetchmany(256)
+                    if not rows:
+                        break
+                    out.extend(dict(r) for r in rows)
+                    time.sleep(0)  # FAST-SYNC-1: bound GIL hold per chunk
+                return out
             if _sqlite_in_tx.get():
-                self.cursor.execute(query, args)
-                return [dict(r) for r in self.cursor.fetchall()]
+                return await self._run_sqlite(_fetch)
             async with self._sqlite_lock:
-                self.cursor.execute(query, args)
-                return [dict(r) for r in self.cursor.fetchall()]
+                return await self._run_sqlite(_fetch)
 
     async def fetchrow(self, query, *args):
         if self.db_type == "postgres":
@@ -6134,14 +6217,14 @@ class Database:
                 row = await conn.fetchrow(query, *args)
                 return dict(row) if row else None
         else:
+            def _fetchrow():
+                self.cursor.execute(query, args)
+                row = self.cursor.fetchone()
+                return dict(row) if row else None
             if _sqlite_in_tx.get():
-                self.cursor.execute(query, args)
-                row = self.cursor.fetchone()
-                return dict(row) if row else None
+                return await self._run_sqlite(_fetchrow)
             async with self._sqlite_lock:
-                self.cursor.execute(query, args)
-                row = self.cursor.fetchone()
-                return dict(row) if row else None
+                return await self._run_sqlite(_fetchrow)
 
     async def fetchval(self, query, *args):
         if self.db_type == "postgres":
@@ -6153,30 +6236,30 @@ class Database:
             async with self._pool.acquire() as conn:
                 return await conn.fetchval(query, *args)
         else:
+            def _fetchval():
+                self.cursor.execute(query, args)
+                row = self.cursor.fetchone()
+                return row[0] if row else None
             if _sqlite_in_tx.get():
-                self.cursor.execute(query, args)
-                row = self.cursor.fetchone()
-                return row[0] if row else None
+                return await self._run_sqlite(_fetchval)
             async with self._sqlite_lock:
-                self.cursor.execute(query, args)
-                row = self.cursor.fetchone()
-                return row[0] if row else None
+                return await self._run_sqlite(_fetchval)
 
     async def commit(self):
         if self.db_type != "postgres":
             if _sqlite_in_tx.get():
-                self.conn.commit()
+                await self._run_sqlite(self.conn.commit)
             else:
                 async with self._sqlite_lock:
-                    self.conn.commit()
+                    await self._run_sqlite(self.conn.commit)
 
     async def rollback(self):
         if self.db_type != "postgres":
             if _sqlite_in_tx.get():
-                self.conn.rollback()
+                await self._run_sqlite(self.conn.rollback)
             else:
                 async with self._sqlite_lock:
-                    self.conn.rollback()
+                    await self._run_sqlite(self.conn.rollback)
 
     class _sqlite_transaction:
         def __init__(self, db):
@@ -6195,7 +6278,7 @@ class Database:
                             _r50_tn = "?"
                         logger.warning(f"[R50-STAGE-TIME] _sqlite_lock acquire waited {_r50_aq_dt:.1f}s (task={_r50_tn})")
                     _sqlite_in_tx.set(True)
-                    self._db.conn.execute("BEGIN IMMEDIATE")
+                    await self._db._run_sqlite(lambda: self._db.conn.execute("BEGIN IMMEDIATE"))
                     self._nested = False
                 else:
                     self._nested = True
@@ -6205,9 +6288,9 @@ class Database:
                 if not self._nested:
                     try:
                         if exc_type:
-                            self._db.conn.rollback()
+                            await self._db._run_sqlite(self._db.conn.rollback)
                         else:
-                            self._db.conn.commit()
+                            await self._db._run_sqlite(self._db.conn.commit)
                     finally:
                         _sqlite_in_tx.set(False)
                         self._db._sqlite_lock.release()
@@ -7728,6 +7811,13 @@ class MinerMazeRepo:
             return await self.db.fetch("SELECT * FROM minermazes")
         else:
             return await self.db.fetch("SELECT * FROM minermazes")
+
+    async def get_candidate_light(self) -> list:
+        # FAST-SYNC-1: produce candidate/seal-size scans need only these
+        # columns; SELECT * over every maze row under blockexecutionlock
+        # was unbounded loop/DB work competing with sync.
+        return await self.db.fetch(
+            "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes")
 
 class MazeAttestationRepo:
     """Idea 5: per-maze self-attested sizes, rewritten by each winning block.
@@ -26231,12 +26321,37 @@ class PoSWConsensus:
 
     async def _ancestor_timestamps(self, block_id: int) -> list:
         """O2: the up-to-11 most recent ancestors' timestamps INCLUDING
-        genesis (height 0), read from this node's stored rows. No clock."""
-        _anc = []
-        for _h in range(max(0, int(block_id) - MEDIAN_WINDOW_BLOCKS), int(block_id)):
-            _ar = await self.block_repo.get_by_id(_h)
-            if _ar and _ar.get('ts'):
-                _anc.append(_ar.get('ts'))
+        genesis (height 0), read from this node's stored rows. No clock.
+        FAST-SYNC-1: one light ts-only query (was 11 sequential SELECT *
+        + proof unpacks, stack in log) cached per (height, tip hash);
+        produce calls this 2-3x per attempt."""
+        _bid = int(block_id)
+        _key = (_bid, str(getattr(self.node, "last_hash", "") or ""))
+        _cache = getattr(self, "_ancestor_ts_cache", None)
+        if _cache is None:
+            _cache = self._ancestor_ts_cache = {}
+        if _key in _cache:
+            return list(_cache[_key])
+        _lo = max(0, _bid - MEDIAN_WINDOW_BLOCKS)
+        _anc = None
+        try:
+            _db = self.node.db
+            _q = ("SELECT ts FROM blocks WHERE id >= ? AND id < ? ORDER BY id"
+                  if _db.db_type == "sqlite" else
+                  "SELECT ts FROM blocks WHERE id >= $1 AND id < $2 ORDER BY id")
+            _rows = await _db.fetch(_q, _lo, _bid)
+            _anc = [r.get('ts') for r in (_rows or []) if isinstance(r, dict) and r.get('ts')]
+        except Exception:
+            _anc = None
+        if _anc is None:
+            _anc = []
+            for _h in range(_lo, _bid):
+                _ar = await self.block_repo.get_by_id(_h)
+                if _ar and _ar.get('ts'):
+                    _anc.append(_ar.get('ts'))
+        if len(_cache) > 4:
+            _cache.clear()
+        _cache[_key] = list(_anc)
         return _anc
 
     async def _produce_timestamp_ok(self, block_id: int, ts) -> bool:
@@ -27532,7 +27647,7 @@ class PoSWConsensus:
             if not fallback_ok:
                 return
             _fb_keys = sorted(_keys, key=lambda k: -int(k[1]))[:64]
-            _fb_cap = float(timeout) if timeout else float(_R59_INPROCESS_GEN_CAP_S)
+            _fb_cap = float(timeout) if timeout else 90.0  # FAST-SYNC-1: was 600; verify has own bounded fallback
             _fb_t0 = time.monotonic()
             logger.info(f"[POOL] pre-warm fallback (pool disabled): {len(_fb_keys)} key(s) via in-process gate")
             try:
@@ -27550,7 +27665,7 @@ class PoSWConsensus:
         if len(_keys) > 64:
             logger.info(f"[POOL] pre-warm batch capped 64/{len(_keys)} keys, rest generated on demand")
             _keys = _keys[:64]
-        _r66_cap = float(timeout) if timeout else float(_R59_INPROCESS_GEN_CAP_S)
+        _r66_cap = float(timeout) if timeout else 90.0  # FAST-SYNC-1: was 600 (log 1 key 813.4s)
         _r66_deadline = time.monotonic() + _r66_cap
         # R35 (N3): log entry (keys, sizes, whether the pool was
         # just created) and completion time — the R34 epoch stall
@@ -27662,7 +27777,7 @@ class PoSWConsensus:
                 # per-result retry below is skipped for these keys
                 # (a TimeoutError result) - retrying in the same
                 # wedged pool would hang the same way.
-                logger.error(f"[R59] pre-warm gather timed out after {_R59_INPROCESS_GEN_CAP_S}s for {len(_mine)} key(s) - pool wedged, keys stay uncached")
+                logger.error(f"[R59] pre-warm gather timed out after {_r66_cap:.0f}s for {len(_mine)} key(s) - pool wedged, keys stay uncached")
                 _results = [TimeoutError("R59 pre-warm gather timeout") for _k in _submitted]
             except asyncio.CancelledError:
                 _r37_resolve_mine()
@@ -27770,7 +27885,7 @@ class PoSWConsensus:
         if len(_keys) > 4 or time.monotonic() - _r35_t0 > 2.0:
             logger.info(f"[R35] pre-warm done: {len(_keys)} key(s) took {time.monotonic() - _r35_t0:.1f}s")
 
-    def _prewarm_background(self, keys, urgent=False):
+    def _prewarm_background(self, keys, urgent=False, timeout=90.0):
         """R37 (F1): start _prewarm_mazes as a background task.
         The import path (import_blocks, receive_block) uses this
         and never awaits the pre-warm: awaiting it parked the
@@ -27788,7 +27903,7 @@ class PoSWConsensus:
         if urgent:
             for _t in _active:
                 _t.cancel()
-            _task = asyncio.create_task(self._prewarm_mazes(keys))
+            _task = asyncio.create_task(self._prewarm_mazes(keys, timeout=timeout))
             self._prewarm_tasks.add(_task)
             _task.add_done_callback(self._prewarm_task_done)
             return _task
@@ -27798,13 +27913,13 @@ class PoSWConsensus:
                 self._prewarm_drop_log_at = _now
                 logger.warning(f"[FLOOD46] speculative pre-warm dropped during seal priority ({len(keys or [])} keys; seal keys pre-empt)")
             return None
-        if len(_active) >= 1:  # BALANCE-FAST: 1 speculative batch max; verify on demand
+        if len(_active) >= 2:  # FAST-SYNC-1: 2 bounded batches (sync lookahead + seal); keys single-flight deduped
             _now = time.monotonic()
             if _now - float(getattr(self, "_prewarm_drop_log_at", 0.0) or 0.0) > 60.0:
                 self._prewarm_drop_log_at = _now
                 logger.warning(f"[FLOOD-VERIFY] background pre-warm dropped ({len(_active)} batches active, {len(keys or [])} keys; verify generates on demand)")
             return None
-        _task = asyncio.create_task(self._prewarm_mazes(keys))
+        _task = asyncio.create_task(self._prewarm_mazes(keys, timeout=timeout))
         self._prewarm_tasks.add(_task)
         _task.add_done_callback(self._prewarm_task_done)
         return _task
@@ -29107,14 +29222,28 @@ class PoSWConsensus:
                                   for _p in _p2p.peers.values()] or [0])
             except Exception:
                 _ahead = 0
-        # SMOOTH-1 liveness: peer ahead but sync made no progress for
-        # >180s (unverifiable legacy blocks / dead peer height): seal
-        # local fork instead of idling 46 miners forever; heavier
-        # chain reorgs later. Progress clears the marker in sync loop.
+        # SMOOTH-1 liveness, FAST-SYNC-1 tightened: seal local fork only
+        # after sync genuinely made no progress for
+        # SEAL_LIVENESS_NO_PROGRESS_S AND no sync work is in flight
+        # (import/prewarm/snapshot/buffered chunks) AND loop lag is
+        # bounded. Log: liveness at 180s let produce compete with the
+        # very sync/snapshot that could close a 60-block gap, miners
+        # 40->0. Heavier chain still reorgs later.
         try:
             _np = getattr(self.node, "_sync_no_progress", None)
-            if _ahead > 0 and _np and _np[0] == self.node.height and time.time() - _np[1] > 180:
-                logger.warning(f"[SEAL-LIVENESS] peer height {_ahead} ahead but sync stuck at {self.node.height} >180s; sealing local tip")
+            _gap = _ahead - int(self.node.height)
+            _busy = bool(
+                (getattr(self.node, "_import_lock", None) is not None and self.node._import_lock.locked())
+                or int(getattr(self.node, "_r49_prewarm_in_flight", 0) or 0) > 0
+                or getattr(_p2p, "_snapshot_sync_running", False)
+                or getattr(self.node, "_sync_block_buffer", None))
+            _lag = float((getattr(self.node, "_hw_state", None) or {}).get("loop_lag", 0.0) or 0.0)
+            if (_gap >= 3 and _np and _np[0] == self.node.height
+                    and time.time() - _np[1] > SEAL_LIVENESS_NO_PROGRESS_S
+                    and not _busy and _lag < 20.0):
+                if time.monotonic() - float(getattr(self, "_seal_liveness_log_at", 0.0) or 0.0) > 60.0:
+                    self._seal_liveness_log_at = time.monotonic()
+                    logger.warning(f"[SEAL-LIVENESS] peer height {_ahead} ahead gap={_gap} but sync stuck at {self.node.height} >{SEAL_LIVENESS_NO_PROGRESS_S:.0f}s, no sync in flight, lag={_lag:.1f}s; sealing local tip")
                 return 0
         except Exception:
             pass
@@ -29368,6 +29497,18 @@ class PoSWConsensus:
             return False
 
         async with self.node.blockexecutionlock:
+            # FAST-SYNC-1: peer may have advanced while this attempt
+            # waited for the lock / read candidates. Re-check before any
+            # staging/signing work so produce never competes with sync
+            # for a stale tip; aborting here releases the lock at once.
+            if _p2p is not None:
+                _ahead2 = await self._stale_tip_ahead_height()
+                if _ahead2 > block_id:
+                    logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead2} ahead at lock acquire - aborting produce, sync owns resources")
+                    self._produce_stage = "idle-sync"
+                    self._produce_stage_at = time.monotonic()
+                    self.node._next_block_time = max(time.time() + 5.0, self.node._next_block_time)
+                    return False
             # R48-FIX4-LATE-1: a valid signature that arrived after the
             # 60 s signing wait is held on the node (see the
             # block_signed handler and _late_sign_hold). If this block
@@ -29449,7 +29590,7 @@ class PoSWConsensus:
             _r64_excl_idle = 0
             _r64_excl_notready = 0
             _r64_maze_sent = getattr(self.node, "_miner_maze_sent", None)
-            for _row in (await self.maze_repo.get_all() or []):
+            for _row in (await (self.maze_repo.get_candidate_light() if hasattr(self.maze_repo, 'get_candidate_light') else self.maze_repo.get_all()) or []):
                 _mid = str(_row.get("maze_id", "") or "")
                 if not _mid or _mid in _seen:
                     continue
@@ -29479,6 +29620,7 @@ class PoSWConsensus:
                 candidate_rows.append(_row)
                 _seen.add(_mid)
             self._produce_stage = "candidates"
+            self._produce_stage_at = time.monotonic()
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             # AUTO-HEAL: stuck height -> draw only from small,
             # non-failed candidates (see _heal_filter_candidates).
@@ -29784,7 +29926,7 @@ class PoSWConsensus:
                 logger.warning(f"[SEAL-STALL-4] deferral failed ({_ss4_e}) - sealing with full pending")
             _seal_sizes = {}
             try:
-                for _r in (await self.maze_repo.get_all() or []):
+                for _r in (await (self.maze_repo.get_candidate_light() if hasattr(self.maze_repo, 'get_candidate_light') else self.maze_repo.get_all()) or []):
                     try:
                         _seal_sizes[str(_r.get("maze_id", ""))] = int(_r.get("size", 0) or 0)
                     except (TypeError, ValueError):
@@ -30399,6 +30541,7 @@ class PoSWConsensus:
                 logger.warning(f"[SEAL-STALL-2] pre-warm start failed block {block_id}: {_sv_pw_e}")
             self._seal_priority_on(winner_miner_id)
             self._produce_stage = "signing"
+            self._produce_stage_at = time.monotonic()
             logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
             try:
                 future = asyncio.get_event_loop().create_future()
@@ -31116,6 +31259,12 @@ class PoSWConsensus:
                     except Exception:
                         pass
                     self.node._next_block_time = time.time() + 5.0
+                    # FAST-SYNC-1: cancelled attempt must not leave a
+                    # stale stage/stage_at for watchdogs to report for
+                    # 1000s+ (log stage=candidates/start). Lock is
+                    # released by produce_block's async-with on cancel.
+                    self._produce_stage = "idle-cancelled"
+                    self._produce_stage_at = time.monotonic()
 
                 # R34 (d): instrument the tick so a late draw
                 # decomposes exactly: log when the shrink/ghost
@@ -32837,8 +32986,17 @@ class P2PNode:
                     _r66_h_before = int(getattr(self.node, "height", 0) or 0)
                     if hist_fut is not None:
                         hist_fut.set_result(blocks)
+                    elif blocks and (getattr(self, "_snapshot_sync_running", False) or (_r35_ids and min(_r35_ids) > _r66_h_before)):
+                        # FAST-SYNC-1: pipelined future window arrived
+                        # while tip chunk verifies: buffer (bounded),
+                        # warm lookahead, never queue on import lock.
+                        _buf_n = self.node._sync_buffer_blocks(blocks)
+                        self.node._prewarm_lookahead(blocks)
+                        logger.info(f"[FAST-SYNC] buffered {_buf_n} future block(s) ids={min(_r35_ids)}..{max(_r35_ids)} at height {_r66_h_before}")
                     else:
                         await self.node.import_blocks(blocks)
+                        await self.node._drain_sync_buffer()
+                        self.node._note_sync_progress(_r66_h_before, int(getattr(self.node, "height", 0) or 0), int(getattr(peer, "height", 0) or 0))
                         _r66_h_after = int(getattr(self.node, "height", 0) or 0)
                         if blocks and _r66_h_after <= _r66_h_before:
                             _r66_ids = [int(b.get("id", -1)) for b in blocks if isinstance(b, dict)]
@@ -35693,7 +35851,7 @@ class P2PNode:
         self._r66_sync_log_ts[key] = now
         getattr(logger, level)(msg)
 
-    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer], force: bool = False) -> bool:
+    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer], force: bool = False, timeout: float = None) -> bool:
         """R22/R66: attempt a snapshot sync from the best peer.
         Asks ONE peer at a time; timeout/no-response/rejection
         moves to the next peer. The WHOLE attempt is capped at
@@ -35747,11 +35905,12 @@ class P2PNode:
                 logger.warning("[Sync] Snapshot sync: no peer offered a snapshot - caller falls back to block sync")
                 return False
 
+            _attempt_timeout = float(timeout) if timeout else float(SNAPSHOT_ATTEMPT_TIMEOUT)
             try:
-                return await asyncio.wait_for(_attempt(), timeout=SNAPSHOT_ATTEMPT_TIMEOUT)
+                return await asyncio.wait_for(_attempt(), timeout=_attempt_timeout)
             except asyncio.TimeoutError:
                 self._snapshot_consec_failures += 1
-                logger.error(f"[R66] Snapshot sync attempt timed out after {SNAPSHOT_ATTEMPT_TIMEOUT}s (failures={self._snapshot_consec_failures}) - attempt cancelled, caller falls back to verified block sync")
+                logger.error(f"[R66] Snapshot sync attempt timed out after {_attempt_timeout:.0f}s (failures={self._snapshot_consec_failures}) - attempt cancelled, caller falls back to verified block sync")
                 return False
         finally:
             self._snapshot_sync_running = False
@@ -35818,6 +35977,59 @@ class P2PNode:
         if _lock is not None and _lock.locked():
             return True
         return int(getattr(self.node, "_r49_prewarm_in_flight", 0) or 0) > 0
+
+
+    @staticmethod
+    def _fast_sync_windows(start, best_height, peers):
+        """FAST-SYNC-1: up to FAST_SYNC_WINDOWS chunk windows from start,
+        round-robin across peers tall enough for each window. Pure."""
+        ordered = sorted([p for p in (peers or []) if int(getattr(p, "height", 0) or 0) > int(start)],
+                         key=lambda p: (-int(getattr(p, "height", 0) or 0), str(getattr(p, "address", ""))))
+        if not ordered:
+            return []
+        out = []
+        cur = int(start)
+        i = 0
+        while cur < int(best_height) and len(out) < FAST_SYNC_WINDOWS:
+            end = min(int(best_height), cur + SYNC_BATCH_BLOCKS - 1)
+            peer = ordered[i % len(ordered)]
+            if int(getattr(peer, "height", 0) or 0) <= cur:
+                peer = ordered[0]
+            out.append((cur, end, peer))
+            cur = end + 1
+            i += 1
+        return out
+
+    async def _request_fast_sync(self, peers, best_height):
+        """Send pipelined GET_BLOCKS windows (dedupe in-flight <TTL).
+        Replies buffer/import sequentially in MSG_BLOCKS handler."""
+        start = int(getattr(self.node, "height", 0) or 0)
+        windows = self._fast_sync_windows(start, best_height, peers)
+        inflight = getattr(self, "_fast_sync_inflight", None)
+        if inflight is None:
+            inflight = self._fast_sync_inflight = {}
+        now = time.monotonic()
+        for k in [k for k, v in inflight.items() if now - v[2] > FAST_SYNC_WINDOW_TTL_S or k < start]:
+            inflight.pop(k, None)
+        sent = 0
+        for (ws_, we_, peer) in windows:
+            if ws_ in inflight:
+                continue
+            payload = json.dumps({"start": ws_, "end": we_}).encode()
+            await self._send_message(peer, MSG_GET_BLOCKS, payload)
+            inflight[ws_] = (we_, str(getattr(peer, "address", "")), now)
+            sent += 1
+        if sent:
+            try:
+                m = self.node._sync_metrics
+                if not m.get('started_at'):
+                    m['started_at'] = now; m['start_height'] = start; m['blocks'] = 0
+                m['windows_sent'] = int(m.get('windows_sent', 0)) + sent
+                m['peer_height'] = int(best_height)
+            except Exception:
+                pass
+            logger.info(f"[FAST-SYNC] requested {sent} window(s) from height {start} peer={best_height} gap={int(best_height)-start} peers={len(peers or [])}")
+        return sent
 
     async def _sync_loop(self):
         while not self._discovery_stop.is_set():
@@ -35921,8 +36133,9 @@ class P2PNode:
                     break
                 start = self.node.height
                 end = min(best_height, start + SYNC_BATCH_BLOCKS - 1)
-                payload = json.dumps({"start": start, "end": end}).encode()
-                await self._send_message(best_peer, MSG_GET_BLOCKS, payload)
+                # FAST-SYNC-1: pipeline up to 4 windows / peers; fetch
+                # overlaps sequential verify/import of the first chunk.
+                await self._request_fast_sync(peer_list, best_height)
 
                 # R37 (F5): sync-loop patience accounts for in-flight
                 # verify work. The 8 s wait below used to count wall
@@ -36013,7 +36226,7 @@ class P2PNode:
                     if self._r37_import_in_flight() and _r37_deferred < _R37_SYNC_IMPORT_DEFER_CAP_S:
                         logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None) or getattr(self.node, '_r49_prewarm_holder', None)}) after rewind - deferring snapshot to next sync cycle")
                         break
-                    if await self._try_snapshot_sync(best_peer, peer_list):
+                    if await self._try_snapshot_sync(best_peer, peer_list, timeout=(45.0 if best_height - self.node.height <= SNAPSHOT_SYNC_THRESHOLD else None)):
                         self._stuck_cycles = 0
                         self._stuck_peer = None
                         break
@@ -36107,8 +36320,7 @@ class P2PNode:
         if latest is None:
             batch_end = min(best_peer.height, SYNC_BATCH_BLOCKS - 1)
             logger.info(f"[SYNC] Requesting genesis/initial blocks from {best_peer.address} (0 -> {batch_end} of {best_peer.height})")
-            payload = json.dumps({"start": 0, "end": batch_end}).encode()
-            await self._send_message(best_peer, MSG_GET_BLOCKS, payload)
+            await self._request_fast_sync(_sw_peers, best_peer.height)
             await asyncio.sleep(2)
             return
 
@@ -36116,8 +36328,7 @@ class P2PNode:
             return
         batch_end = min(best_peer.height, self.node.height + SYNC_BATCH_BLOCKS - 1)
         logger.info(f"[SYNC] Starting sync from {best_peer.address} (height {self.node.height} -> {batch_end} of {best_peer.height})")
-        payload = json.dumps({"start": self.node.height, "end": batch_end}).encode()
-        await self._send_message(best_peer, MSG_GET_BLOCKS, payload)
+        await self._request_fast_sync(_sw_peers, best_peer.height)
         await asyncio.sleep(2)
 
 class AuxStateError(Exception):
@@ -36261,6 +36472,11 @@ class MicroCoreNode:
         # treats the pre-lock wait as import in flight.
         self._r49_prewarm_in_flight = 0
         self._r49_prewarm_holder = None
+        self._sync_block_buffer = {}  # FAST-SYNC-1: id->block, bounded
+        self._sync_drain_active = False
+        self._sync_metrics = {'started_at': 0.0, 'start_height': 0, 'blocks': 0, 'blocks_per_s': 0.0, 'windows_sent': 0, 'buffered': 0, 'peer_height': 0}
+        self._miner_history_state = {}  # bucket -> incremental state
+        self._miner_history_lock = None
         self.ws_sessions = {}
 
         self.vm_manager = None
@@ -39290,6 +39506,200 @@ class MicroCoreNode:
             except Exception as _re:
                 logger.warning(f"[Relay] Failed to relay verified block {(_blk or {}).get('id')}: {_re}")
 
+
+    # ---- FAST-SYNC-1: pipelined sync buffer / metrics / history ----
+    def _sync_buffer_blocks(self, blocks):
+        """Buffer future blocks (id > height) from pipelined windows so
+        import stays strictly sequential. Bounded: ids beyond
+        height+FAST_SYNC_BUFFER_BLOCKS or excess farthest ids dropped
+        (sync loop re-requests). Returns count buffered."""
+        buf = getattr(self, "_sync_block_buffer", None)
+        if buf is None:
+            buf = self._sync_block_buffer = {}
+        h = int(getattr(self, "height", 0) or 0)
+        n = 0
+        for b in blocks or []:
+            if not isinstance(b, dict):
+                continue
+            try:
+                bid = int(b.get("id", -1))
+            except Exception:
+                continue
+            if bid < h or bid > h + FAST_SYNC_BUFFER_BLOCKS:
+                continue
+            if bid not in buf:
+                buf[bid] = b; n += 1
+        for bid in [k for k in buf if k < h]:
+            buf.pop(bid, None)
+        while len(buf) > FAST_SYNC_BUFFER_BLOCKS:
+            buf.pop(max(buf), None)
+        try:
+            self._sync_metrics['buffered'] = len(buf)
+        except Exception:
+            pass
+        return n
+
+    def _prewarm_lookahead(self, blocks):
+        """Warm maze keys for the next FAST_SYNC_LOOKAHEAD_BLOCKS blocks
+        (bounded 64 keys, size<=30, smallest first) while the tip block
+        verifies. Speculative only; verify unchanged."""
+        try:
+            h = int(getattr(self, "height", 0) or 0)
+            keys = set()
+            for b in blocks or []:
+                if isinstance(b, dict) and h < int(b.get("id", -1)) <= h + FAST_SYNC_LOOKAHEAD_BLOCKS:
+                    keys |= self.consensus._maze_keys_for_block(b)
+            keys = sorted((k for k in keys if int(k[1]) <= 30), key=lambda k: int(k[1]))[:64]
+            keys = [k for k in keys if k not in self.consensus._maze_cache]
+            if keys:
+                self.consensus._prewarm_background(keys, timeout=60.0)
+            return len(keys)
+        except Exception:
+            return 0
+
+    async def _drain_sync_buffer(self):
+        """Import buffered contiguous chunks sequentially (singleflight).
+        Each chunk goes through import_blocks: full verify, fork/reject
+        handling unchanged. Stops on no progress (reject/fork) leaving
+        the rest buffered for snapshot rescue / re-request."""
+        if getattr(self, "_sync_drain_active", False):
+            return 0
+        self._sync_drain_active = True
+        total = 0
+        try:
+            while True:
+                buf = getattr(self, "_sync_block_buffer", {}) or {}
+                h = int(getattr(self, "height", 0) or 0)
+                for _stale in [k for k in buf if k < h]:
+                    buf.pop(_stale, None)
+                if h not in buf:
+                    break
+                chunk = []
+                while len(chunk) < SYNC_BATCH_BLOCKS and (h + len(chunk)) in buf:
+                    chunk.append(buf.pop(h + len(chunk)))
+                self._prewarm_lookahead(chunk)
+                before = int(self.height)
+                await self.import_blocks(chunk)
+                advanced = int(self.height) - before
+                total += max(0, advanced)
+                if advanced < len(chunk):
+                    # Re-buffer the unimported remainder (reject/fork/
+                    # partial): sync loop / snapshot rescue decides next,
+                    # buffered bytes are not silently dropped.
+                    self._sync_buffer_blocks([b for b in chunk if int(b.get("id", -1)) >= int(self.height)])
+                if advanced <= 0:
+                    break
+            return total
+        finally:
+            self._sync_drain_active = False
+            try:
+                self._sync_metrics['buffered'] = len(getattr(self, "_sync_block_buffer", {}) or {})
+            except Exception:
+                pass
+
+    def _note_sync_progress(self, before, after, peer_height=0):
+        try:
+            m = getattr(self, "_sync_metrics", None)
+            if m is None:
+                m = self._sync_metrics = {'started_at': 0.0, 'start_height': int(before), 'blocks': 0, 'blocks_per_s': 0.0, 'windows_sent': 0, 'buffered': 0, 'peer_height': 0}
+            now = time.monotonic()
+            if not m.get('started_at') or int(after) <= int(before):
+                if int(after) > int(before):
+                    m['started_at'] = now; m['start_height'] = int(before); m['blocks'] = 0
+            if int(after) > int(before):
+                if not m.get('started_at'):
+                    m['started_at'] = now; m['start_height'] = int(before)
+                m['blocks'] = int(after) - int(m.get('start_height', before))
+                dt = max(0.001, now - float(m['started_at']))
+                m['blocks_per_s'] = round(m['blocks'] / dt, 2)
+            m['peer_height'] = int(peer_height or m.get('peer_height', 0) or 0)
+            m['buffered'] = len(getattr(self, "_sync_block_buffer", {}) or {})
+            if int(after) > int(before) and now - float(getattr(self, "_fast_sync_log_at", 0.0) or 0.0) >= 5.0:
+                self._fast_sync_log_at = now
+                logger.info(f"[FAST-SYNC] height={int(after)} peer={m['peer_height']} gap={max(0, m['peer_height'] - int(after))} rate={m['blocks_per_s']} blocks/s buffered={m['buffered']} windows_sent={m.get('windows_sent', 0)}")
+            return dict(m)
+        except Exception:
+            return {}
+
+    async def _get_miner_history_points(self, bucket=100):
+        """FAST-SYNC-1: incremental miner history. Per-bucket state is
+        kept across heights; a request only reads/merges blocks after
+        the last processed id (chunked DB reads, parse+merge off-loop),
+        singleflight per node. Full rebuild only on first use, height
+        regression, or anchor-hash mismatch (reorg below processed)."""
+        try:
+            bucket = max(10, min(int(bucket), 1000))
+        except (TypeError, ValueError):
+            bucket = 100
+        lock = getattr(self, "_miner_history_lock", None)
+        if lock is None:
+            lock = self._miner_history_lock = asyncio.Lock()
+        async with lock:
+            tip = int(getattr(self, "height", 0) or 0) - 1
+            states = getattr(self, "_miner_history_state", None)
+            if states is None:
+                states = self._miner_history_state = {}
+            st = states.get(bucket)
+            if st is None:
+                st = states[bucket] = {'processed': -1, 'anchor_hash': '', 'buckets': {}}
+            if tip < st['processed']:
+                st = states[bucket] = {'processed': -1, 'anchor_hash': '', 'buckets': {}}
+            if st['processed'] >= 0 and st.get('anchor_hash'):
+                try:
+                    _q = ("SELECT hash FROM blocks WHERE id = ?" if self.db.db_type == "sqlite"
+                          else "SELECT hash FROM blocks WHERE id = $1")
+                    _row = await self.db.fetchrow(_q, st['processed'])
+                    if _row is not None and str(_row.get('hash') or '') != st['anchor_hash']:
+                        st = states[bucket] = {'processed': -1, 'anchor_hash': '', 'buckets': {}}
+                except Exception:
+                    pass
+            if tip > st['processed']:
+                # Prefer in-memory blocks when they cover the range.
+                mem = [b for b in (getattr(self, "blocks", None) or [])
+                       if isinstance(b, dict) and st['processed'] < int(b.get('id', -1)) <= tip]
+                mem_ids = {int(b['id']) for b in mem}
+                need = set(range(st['processed'] + 1, tip + 1))
+                if need and need <= mem_ids:
+                    light = [{"id": int(b['id']), "ts": b.get('ts'),
+                              "maze_updates": b.get('maze_updates') or []}
+                             for b in sorted(mem, key=lambda x: int(x['id']))]
+                    await _cpu(_miner_history_merge, st['buckets'], light, bucket)
+                    st['processed'] = tip
+                    _tip_b = [b for b in mem if int(b['id']) == tip]
+                    if _tip_b:
+                        st['anchor_hash'] = str(_tip_b[0].get('hash') or '')
+                else:
+                    lo = st['processed'] + 1
+                    while lo <= tip:
+                        hi = min(tip, lo + 99)  # FAST-SYNC-1: 100-row chunks bound sqlite json_extract GIL hold
+                        if self.db.db_type == "sqlite":
+                            rows = await self.db.fetch(
+                                "SELECT id, ts, hash, json_extract(proof, '$.maze_updates') AS mu "
+                                "FROM blocks WHERE id >= ? AND id <= ? ORDER BY id", lo, hi)
+                        else:
+                            rows = await self.db.fetch(
+                                "SELECT id, ts, hash, (proof::jsonb -> 'maze_updates')::text AS mu "
+                                "FROM blocks WHERE id >= $1 AND id <= $2 ORDER BY id", lo, hi)
+                        def _parse_merge(rows=rows, buckets=st['buckets']):
+                            light = []
+                            for _i, r in enumerate(rows):
+                                if _i and _i % 100 == 0:
+                                    time.sleep(0)
+                                light.append({"id": r['id'], "ts": r['ts'],
+                                      "maze_updates": (json.loads(r.get('mu') or '[]') if r.get('mu') else [])})
+                            _miner_history_merge(buckets, light, bucket)
+                            return rows[-1].get('hash') if rows else None
+                        _anchor = await _cpu(_parse_merge)
+                        if rows:
+                            st['processed'] = int(rows[-1]['id'])
+                            if _anchor:
+                                st['anchor_hash'] = str(_anchor)
+                        else:
+                            break
+                        lo = hi + 1
+                        await asyncio.sleep(0)
+            return _miner_history_state_points(st['buckets'])
+
     async def _r49_prewarm_before_import(self, keys, what: str, _r49_stale_max_id=None):
         """R49 (fix 8): await the mazes an import is about to verify
         BEFORE acquiring _import_lock, so the maze wait never holds
@@ -39476,7 +39886,7 @@ class MicroCoreNode:
                         # candidate keys; warming an arbitrary capped
                         # subset of far-future mazes starved the tip
                         # block's keys and thrashed the cache.
-                        if self.height < int(_b.get("id", -1)) <= self.height + 2:
+                        if self.height < int(_b.get("id", -1)) <= self.height + FAST_SYNC_LOOKAHEAD_BLOCKS:
                             _keys |= self.consensus._maze_keys_for_block(_b)
                     except Exception:
                         pass
@@ -39517,7 +39927,10 @@ class MicroCoreNode:
                 # the highest awaited block id.
                 await self._r49_prewarm_before_import(_r49_await, f"import_blocks ids={_r49_what_ids}", _r49_stale_max_id=_r49_h - 1)
             if _keys - _r49_await:
-                self.consensus._prewarm_background(_keys - _r49_await)
+                _la = sorted((k for k in (_keys - _r49_await) if int(k[1]) <= 30),
+                             key=lambda k: int(k[1]))[:64]
+                if _la:
+                    self.consensus._prewarm_background(_la, timeout=60.0)
         except Exception as _e:
             logger.warning(f"[R35] import pre-warm failed ({_e}) — verify will generate in-process")
         _ids = [int(_b.get("id", -1)) for _b in (blocks_data or []) if isinstance(_b, dict)]
@@ -39582,7 +39995,7 @@ class MicroCoreNode:
                 # block this node still has to verify.
                 if _bi + 1 < len(sorted_blocks) and int(sorted_blocks[_bi + 1].get("id", -1)) == int(b.get("id", -2)) + 1 and int(sorted_blocks[_bi + 1].get("id", -1)) >= int(self.height):
                     self.consensus._prewarm_background(
-                        self.consensus._maze_keys_for_block(sorted_blocks[_bi + 1]))
+                        self.consensus._maze_keys_for_block(sorted_blocks[_bi + 1]), timeout=60.0)
             except Exception:
                 pass
             existing = await self.block_repo.get_by_id(b['id'])
@@ -43235,24 +43648,47 @@ class MicroCoreNode:
         return os.environ.get('MCX_HEALTH_WATCHDOG_MARKER') or os.path.join(os.getcwd(), 'health_watchdog_restart.json')
 
     def _hw_write_marker(self, reason, action):
-        path = self._hw_marker_path(); now = time.time(); count = 1
-        try:
-            old = json.loads(open(path).read())
-            if now - float(old.get('ts', 0)) < 3600:
-                count = int(old.get('count_1h', 0)) + 1
-        except Exception:
-            pass
-        data = {'ts': now, 'reason': str(reason), 'action': str(action),
-                'height': int(getattr(self, 'height', 0) or 0), 'count_1h': count,
-                'supervisor': 'restart node.py with same folder/config/DB/genesis/wallet; delete nothing'}
-        try:
-            tmp = path + '.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(data, f)
-            os.replace(tmp, path)
-        except Exception as e:
-            logger.warning(f"[HEALTH-WATCHDOG] marker write failed: {e}")
-        return data
+        """FAST-SYNC-1: hard cap 3 marker writes/hour + 600s cooldown
+        between writes, serialized across async loop + watchdog thread.
+        Log showed restarts_1h=7 max=3: count incremented unbounded and
+        every write could trigger a supervisor restart. When capped or
+        cooling down, the marker file is NOT rewritten (no new restart
+        signal); returned dict has suppressed=True. History is a rolling
+        timestamp list, not anchored to the last write."""
+        lock = getattr(self, '_hw_marker_lock', None)
+        if lock is None:
+            lock = self._hw_marker_lock = threading.Lock()
+        with lock:
+            path = self._hw_marker_path(); now = time.time()
+            hist = []
+            try:
+                old = json.loads(open(path).read())
+                hist = [float(t) for t in (old.get('history_1h') or []) if now - float(t) < 3600]
+                if not hist and old.get('ts') and now - float(old['ts']) < 3600:
+                    hist = [float(old['ts'])] * min(3, int(old.get('count_1h', 1) or 1))
+            except Exception:
+                pass
+            cooldown = self._hw_cfg('health_watchdog_marker_cooldown_s', 600.0)
+            if len(hist) >= 3 or (hist and now - max(hist) < cooldown):
+                data = {'ts': max(hist) if hist else now, 'reason': str(reason),
+                        'action': str(action), 'height': int(getattr(self, 'height', 0) or 0),
+                        'count_1h': len(hist), 'history_1h': hist, 'suppressed': True,
+                        'supervisor': 'restart node.py with same folder/config/DB/genesis/wallet; delete nothing'}
+                logger.error(f"[HEALTH-WATCHDOG] restart marker suppressed restarts_1h={len(hist)} max=3 cooldown={cooldown:.0f}s (marker not rewritten)")
+                return data
+            hist.append(now)
+            data = {'ts': now, 'reason': str(reason), 'action': str(action),
+                    'height': int(getattr(self, 'height', 0) or 0), 'count_1h': len(hist),
+                    'history_1h': hist, 'suppressed': False,
+                    'supervisor': 'restart node.py with same folder/config/DB/genesis/wallet; delete nothing'}
+            try:
+                tmp = path + '.tmp'
+                with open(tmp, 'w') as f:
+                    json.dump(data, f)
+                os.replace(tmp, path)
+            except Exception as e:
+                logger.warning(f"[HEALTH-WATCHDOG] marker write failed: {e}")
+            return data
 
     def _hw_restart_opted_in(self):
         if os.environ.get('MCX_HEALTH_WATCHDOG_RESTART') == '1':
@@ -43302,7 +43738,11 @@ class MicroCoreNode:
             peers = [p for p in peers if int(getattr(p, 'height', 0) or 0) > snap['height']]
             if p2p is not None and peers:
                 best = max(peers, key=lambda p: int(getattr(p, 'height', 0) or 0))
-                if st.get('snapshot_task') is None or st['snapshot_task'].done():
+                if int(getattr(best, 'height', 0) or 0) - snap['height'] <= SNAPSHOT_SYNC_THRESHOLD:
+                    # FAST-SYNC-1: snapshot deferral wedged gap60 sync;
+                    # pipelined block sync owns small gaps.
+                    asyncio.create_task(p2p.sync_with_peers())
+                elif st.get('snapshot_task') is None or st['snapshot_task'].done():
                     st['snapshot_task'] = asyncio.create_task(
                         p2p._try_snapshot_sync(best, peers, force=True))
             elif p2p is not None:
@@ -43324,6 +43764,9 @@ class MicroCoreNode:
                 logger.warning(f"[HEALTH-WATCHDOG] default executor restart failed: {e}")
         elif level >= 4:
             marker = self._hw_write_marker('; '.join(reasons), 'restart_marker')
+            if marker.get('suppressed'):
+                logger.error(f"[HEALTH-WATCHDOG] restart cap/cooldown reached restarts_1h={marker['count_1h']} max=3; staying up, sync/heal continue")
+                return
             if self._hw_restart_opted_in() and marker['count_1h'] <= 3:
                 logger.error("[HEALTH-WATCHDOG] restart opted in; exec same argv, data untouched")
                 for h in logging.getLogger().handlers:
@@ -43371,8 +43814,8 @@ class MicroCoreNode:
                 if age > self._hw_cfg('health_watchdog_loop_frozen_s', 120.0) and now - st['thread_alert_at'] >= 600:
                     st['thread_alert_at'] = now
                     marker = self._hw_write_marker(f'loop_frozen heartbeat_age={age:.0f}s', 'loop_frozen_marker')
-                    logger.error(f"[HEALTH-WATCHDOG] level=4 action=loop_frozen_marker heartbeat_age={age:.0f}s height={getattr(self,'height',0)} restarts_1h={marker['count_1h']} max=3")
-                    if self._hw_restart_opted_in() and marker['count_1h'] <= 3:
+                    logger.error(f"[HEALTH-WATCHDOG] level=4 action=loop_frozen_marker heartbeat_age={age:.0f}s height={getattr(self,'height',0)} restarts_1h={marker['count_1h']} max=3 suppressed={bool(marker.get('suppressed'))}")
+                    if not marker.get('suppressed') and self._hw_restart_opted_in() and marker['count_1h'] <= 3:
                         os._exit(75)
             except Exception:
                 pass
@@ -44426,7 +44869,7 @@ class MicroCoreNode:
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
                 "version": VERSION,
                 "healthy": self.health_checker.get_status().get("healthy", False),
-                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)},
+                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
             }
             return web.json_response(stats)
 
@@ -44448,7 +44891,7 @@ class MicroCoreNode:
                 "errors": status.get("errors", 0),
                 "uptime_seconds": int(time.time() - self._start_time),
                 "producing": bool(self._producing_enabled),
-                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)},
+                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
             }
             return web.json_response(body, status=200 if healthy else 503)
 
@@ -46419,35 +46862,7 @@ class MicroCoreNode:
 
         elif msg_type == "get_miner_history":
             _bucket = data.get("bucket", 100)
-            _cache = getattr(self, "_miner_history_cache", None)
-            if not _cache or _cache[0] != self.height or _cache[1] != _bucket:
-                if self.blocks and int(self.blocks[0].get('id', 0)) == 0:
-                    _pts = _miner_history_points(self.blocks, _bucket)
-                else:
-                    # STARTUP-FAST-1: history from DB in 500-block
-                    # chunks (maze_updates only), yielding between
-                    # chunks; result cached per height/bucket.
-                    _light = []
-                    _tip = int(self.height or 0) - 1
-                    for _lo in range(0, _tip + 1, 100):
-                        _hi = min(_tip, _lo + 99)
-                        if self.db.db_type == "sqlite":
-                            _rows = await self.db.fetch(
-                                "SELECT id, ts, json_extract(proof, '$.maze_updates') AS mu "
-                                "FROM blocks WHERE id >= ? AND id <= ? ORDER BY id", _lo, _hi)
-                        else:
-                            _rows = await self.db.fetch(
-                                "SELECT id, ts, (proof::jsonb -> 'maze_updates')::text AS mu "
-                                "FROM blocks WHERE id >= $1 AND id <= $2 ORDER BY id", _lo, _hi)
-                        _light.extend(await _cpu(lambda rows=_rows: [
-                            {"id": r['id'], "ts": r['ts'],
-                             "maze_updates": (json.loads(r.get('mu') or '[]') if r.get('mu') else [])}
-                            for r in rows]))
-                        await asyncio.sleep(0)
-                    _pts = _miner_history_points(_light, _bucket)
-                self._miner_history_cache = (self.height, _bucket, _pts)
-            else:
-                _pts = _cache[2]
+            _pts = await self._get_miner_history_points(_bucket)
             await ws.send_json({"type": "miner_history",
                                 "data": {"points": _pts, "bucket": _bucket,
                                          "definition": "unique miners in block maze_updates per bucket"}})
