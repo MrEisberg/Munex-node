@@ -5412,6 +5412,13 @@ class _TrieNode:
         self.encoded = encoded
         self.hash = hash_val
 
+_STATE_LEAF_CACHE: Dict[tuple, bytes] = {}
+
+
+class _SealFastSkip(Exception):
+    pass
+
+
 class StateTrie:
     """Hexary Merkle Patricia Trie backed by state_trie_nodes.
     Stores RLP-encoded trie nodes keyed by keccak hash.
@@ -5436,32 +5443,49 @@ class StateTrie:
     async def put(self, key: str, value: Any):
         self._dirty[str(key)] = json.dumps(value, sort_keys=True, separators=(',', ':'))
 
-    def _compute_root(self) -> str:
+    def _compute_root(self, records_out: bool = True):
+        # SEAL-FAST-1: root-only callers discard records; building 2k JSON
+        # records per root was pure waste. Leaf hashes cached by exact
+        # (key, canonical value); encoding/pairing/order unchanged.
         if not self._dirty:
             return STATE_TREE_EMPTY_HASH
         pairs: List[Tuple[bytes, bytes]] = []
+        _cache = _STATE_LEAF_CACHE if not records_out else None
         for key in sorted(self._dirty):
+            _val = self._dirty[key]
+            _ck = (key, _val) if _cache is not None and isinstance(_val, str) else None
+            _lh = _cache.get(_ck) if _ck is not None else None
+            if _lh is not None:
+                pairs.append((_lh, b""))
+                continue
             key_bytes = key.encode()
-            value_bytes = self._dirty[key].encode() if isinstance(self._dirty[key], str) else self._dirty[key]
+            value_bytes = _val.encode() if isinstance(_val, str) else _val
             leaf_rlp = _rlp_encode_list([_rlp_encode_bytes(key_bytes), _rlp_encode_bytes(value_bytes)])
-            pairs.append((_keccak(leaf_rlp), leaf_rlp))
+            _lh = _keccak(leaf_rlp)
+            if _ck is not None:
+                if len(_cache) > 32768:
+                    _cache.clear()
+                _cache[_ck] = _lh
+            pairs.append((_lh, leaf_rlp))
         pairs.sort(key=lambda p: p[0])
         level: List[bytes] = [lh for lh, _ in pairs]
         records: List[Tuple[str, str]] = []
-        for lh, lr in pairs:
-            records.append(('0x' + lh.hex(),
-                            json.dumps({"kind": "leaf", "rlp": lr.hex()}, sort_keys=True)))
+        if records_out:
+            for lh, lr in pairs:
+                records.append(('0x' + lh.hex(),
+                                json.dumps({"kind": "leaf", "rlp": lr.hex()}, sort_keys=True)))
         while len(level) > 1:
             carry = level.pop() if len(level) % 2 == 1 else None
             nxt: List[bytes] = []
             for i in range(0, len(level), 2):
                 parent = _keccak(level[i] + level[i + 1])
                 nxt.append(parent)
-                records.append(('0x' + parent.hex(),
+                if records_out:
+                    records.append(('0x' + parent.hex(),
                                 json.dumps({"kind": "internal",
-                                            "left": '0x' + level[i].hex(),
-                                            "right": '0x' + level[i + 1].hex()},
-                                           sort_keys=True, separators=(',', ':'))))
+                                                "left": '0x' + level[i].hex(),
+                                                "right": '0x' + level[i + 1].hex()},
+                                               sort_keys=True, separators=(',', ':'))))
             if carry is not None:
                 nxt.append(carry)
             level = nxt
@@ -5529,7 +5553,7 @@ def _state_root_from_snapshot(snapshot: dict) -> str:
     identical root, no DB writes, no ordering dependence."""
     _t = StateTrie(None)
     _t._dirty = {k: _canonical_value(v) for k, v in snapshot.items()}
-    return _t._compute_root()[0]
+    return _t._compute_root(records_out=False)[0]
 
 
 async def _cpu(fn, *args):
@@ -6579,6 +6603,7 @@ class Database:
                         ghostz INTEGER
                     );
                     CREATE INDEX IF NOT EXISTS idx_minermazes_minerid ON minermazes(minerid);
+                    CREATE INDEX IF NOT EXISTS idx_minermazes_active_size ON minermazes(lastactiveheight, size);
                     CREATE TABLE IF NOT EXISTS maze_attestations (
                         maze_id TEXT PRIMARY KEY,
                         last_size BIGINT NOT NULL,
@@ -6805,6 +6830,7 @@ class Database:
                     ghostz INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_minermazes_minerid ON minermazes(minerid);
+                    CREATE INDEX IF NOT EXISTS idx_minermazes_active_size ON minermazes(lastactiveheight, size);
                 CREATE TABLE IF NOT EXISTS maze_attestations (
                     maze_id TEXT PRIMARY KEY,
                     last_size INTEGER NOT NULL,
@@ -6909,6 +6935,7 @@ class Database:
                 self.cursor.execute("DROP TABLE IF EXISTS minermazes")
                 self.cursor.execute("ALTER TABLE minermazes_new RENAME TO minermazes")
                 self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_minermazes_minerid ON minermazes(minerid)")
+                self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_minermazes_active_size ON minermazes(lastactiveheight, size)")
                 logger.info("[DB] Migration complete: maze_id is now PRIMARY KEY")
 
             self.cursor.execute("PRAGMA table_info(miners)")
@@ -7812,12 +7839,22 @@ class MinerMazeRepo:
         else:
             return await self.db.fetch("SELECT * FROM minermazes")
 
-    async def get_candidate_light(self) -> list:
-        # FAST-SYNC-1: produce candidate/seal-size scans need only these
-        # columns; SELECT * over every maze row under blockexecutionlock
-        # was unbounded loop/DB work competing with sync.
+    async def get_candidate_light(self, cutoff_height=None) -> list:
+        # SEAL-FAST-1: SQL-filter size/activity (same predicate produce
+        # applied in Python) so ghost rows never materialize.
+        if cutoff_height is None:
+            return await self.db.fetch(
+                "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes WHERE size > ?",
+                int(MIN_MAZE_SIZE)) if self.db.db_type == "sqlite" else await self.db.fetch(
+                "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes WHERE size > $1",
+                int(MIN_MAZE_SIZE))
+        if self.db.db_type == "sqlite":
+            return await self.db.fetch(
+                "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes WHERE size > ? AND lastactiveheight >= ?",
+                int(MIN_MAZE_SIZE), int(cutoff_height))
         return await self.db.fetch(
-            "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes")
+            "SELECT maze_id, minerid, size, lastactiveheight FROM minermazes WHERE size > $1 AND lastactiveheight >= $2",
+            int(MIN_MAZE_SIZE), int(cutoff_height))
 
 class MazeAttestationRepo:
     """Idea 5: per-maze self-attested sizes, rewritten by each winning block.
@@ -26243,14 +26280,22 @@ class PoSWConsensus:
     async def _committed_maze_rows(self) -> list:
         """O5 producer side: every maze row whose committed facts the state
         root will include (i.e. attested mazes). Read-only; no clock."""
-        rows = await self.maze_repo.get_all()
-        attested = {str(r.get("maze_id", "")).lower()
-                    for r in (await self.maze_attestation_repo.get_all() or [])}
-        out = []
-        for _r in (rows or []):
-            if isinstance(_r, dict) and str(_r.get("maze_id", "")).lower() in attested:
-                out.append(_r)
-        return out
+        # SEAL-FAST-1: one joined light query vs two SELECT * scans.
+        # Columns are exactly those _final_maze_rows/_build_maze_state and
+        # the state snapshot consume; attested-maze set identical.
+        try:
+            return await self.db.fetch(
+                "SELECT m.maze_id, m.minerid, m.size, m.walldensityppm, m.seed, "
+                "m.goalx, m.goaly, m.goalz, m.posx, m.posy, m.posz, "
+                "m.turbulenceppm, m.growthcount, m.mazeroot "
+                "FROM minermazes m JOIN maze_attestations a "
+                "ON LOWER(m.maze_id) = LOWER(a.maze_id)") or []
+        except Exception:
+            rows = await self.maze_repo.get_all()
+            attested = {str(r.get("maze_id", "")).lower()
+                        for r in (await self.maze_attestation_repo.get_all() or [])}
+            return [_r for _r in (rows or [])
+                    if isinstance(_r, dict) and str(_r.get("maze_id", "")).lower() in attested]
 
     async def _final_maze_rows(self, pending_updates) -> list:
         """Fix 1 (1a) producer side: the FINAL maze values for the block
@@ -28691,7 +28736,7 @@ class PoSWConsensus:
         }
         _r50_total = time.monotonic() - _r50_t0
         _r50_steps["svf_cert_gen"] = float(getattr(self, "_r50_last_cert_gen_s", 0.0) or 0.0)
-        _r50_msg = (f"[R50-STAGE-TIME] block {block_id} stage total={_r50_total:.1f}s " + " ".join(f"{_k}={_v:.1f}s" for _k, _v in sorted(_r50_steps.items())))
+        _r50_msg = (f"[SEAL-TIMING] block {block_id} stage total={_r50_total:.1f}s " + " ".join(f"{_k}={_v:.1f}s" for _k, _v in sorted(_r50_steps.items())))
         if _r50_total > 2.0:
             logger.info(_r50_msg)
         else:
@@ -29117,13 +29162,16 @@ class PoSWConsensus:
             # without this the counter is never cleared, so after MAX_MISSES
             await self.node.db.execute_dml("UPDATE miners SET consecutive_misses = 0 WHERE miner_id = ?", winner_miner_id)
         height_msg = {"type": "block_height_update", "height": self.node.height, "block_id": block_id}
-        for mid, mws in list(self.node.miner_websockets.items()):
-            try:
-                await mws.send_json(height_msg)
-                _height_bcast_ok("PoSW", mid)
-            except Exception as _le:
-                # seal-path height broadcast must not be silent.
+        _hb = json.dumps(height_msg)
+        _hb_items = list(self.node.miner_websockets.items())
+        _hb_res = await asyncio.gather(*[
+            asyncio.wait_for(mws.send_str(_hb), timeout=2.0)
+            for _mid, mws in _hb_items], return_exceptions=True)
+        for (mid, _mws), _le in zip(_hb_items, _hb_res):
+            if isinstance(_le, BaseException):
                 _height_bcast_failed("PoSW", mid, _le)
+            else:
+                _height_bcast_ok("PoSW", mid)
         # seal, its update never sealed, producer and follower tables
         _r70_snap_ids = {id(_u) for _u in (_pending_snap or [])}
         self._pending_maze_updates[:] = [
@@ -29433,6 +29481,7 @@ class PoSWConsensus:
             return False
 
     async def produce_block(self) -> bool:
+        _seal_t0 = time.monotonic()
         self._produce_stage = "start"
         self._produce_stage_at = time.monotonic()
         now = time.time()
@@ -29590,7 +29639,7 @@ class PoSWConsensus:
             _r64_excl_idle = 0
             _r64_excl_notready = 0
             _r64_maze_sent = getattr(self.node, "_miner_maze_sent", None)
-            for _row in (await (self.maze_repo.get_candidate_light() if hasattr(self.maze_repo, 'get_candidate_light') else self.maze_repo.get_all()) or []):
+            for _row in (await (self.maze_repo.get_candidate_light(_r64_cutoff) if hasattr(self.maze_repo, 'get_candidate_light') else self.maze_repo.get_all()) or []):
                 _mid = str(_row.get("maze_id", "") or "")
                 if not _mid or _mid in _seen:
                     continue
@@ -29621,6 +29670,7 @@ class PoSWConsensus:
                 _seen.add(_mid)
             self._produce_stage = "candidates"
             self._produce_stage_at = time.monotonic()
+            logger.info(f"[SEAL-TIMING] block {block_id} candidates={len(candidate_rows)} scan_ms={(time.monotonic() - _seal_t0) * 1000:.1f}")
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             # AUTO-HEAL: stuck height -> draw only from small,
             # non-failed candidates (see _heal_filter_candidates).
@@ -31221,6 +31271,10 @@ class PoSWConsensus:
                 # O2d — OPERATOR ONLY, no consensus effect. Compare chain time
                 # the O2 window. Never called from a verifier path.
                 try:
+                    _now_loop = time.monotonic()
+                    if _now_loop - float(getattr(self, "_seal_fast_drift_at", 0.0) or 0.0) < 30.0:
+                        raise _SealFastSkip()
+                    self._seal_fast_drift_at = _now_loop
                     _ltip = await self.block_repo.get_latest()
                     if _ltip and _ltip.get('ts'):
                         _chain_t = _median_ancestor_timestamp(
@@ -31236,7 +31290,9 @@ class PoSWConsensus:
                 except Exception:
                     pass
 
-                await self._update_global_shrink_factor()
+                if time.monotonic() - float(getattr(self, "_seal_fast_shrink_at", 0.0) or 0.0) >= 5.0:
+                    self._seal_fast_shrink_at = time.monotonic()
+                    await self._update_global_shrink_factor()
 
                 # FLOOD-VERIFY (log13): produce_block hung >5150s
                 # (R59 fired 3x at 1800s) while auto-heal only pruned
@@ -31286,11 +31342,11 @@ class PoSWConsensus:
                 if now - last_height_broadcast >= BLOCK_TIME and self.node.miner_websockets:
                     last_height_broadcast = now
                     height_msg = {"type": "block_height_update", "height": self.node.height, "block_id": self.node.height - 1}
-                    for mid, mws in list(self.node.miner_websockets.items()):
-                        try:
-                            await mws.send_json(height_msg)
-                        except Exception:
-                            pass
+                    _hb = json.dumps(height_msg)
+                    await asyncio.gather(*[
+                        asyncio.wait_for(mws.send_str(_hb), timeout=2.0)
+                        for _mid, mws in list(self.node.miner_websockets.items())],
+                        return_exceptions=True)
 
                 await asyncio.sleep(0.1)
             except Exception as e:
