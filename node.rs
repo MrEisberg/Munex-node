@@ -17200,8 +17200,8 @@ use tokio_tungstenite::tungstenite::protocol::Message as TungMessage;
 use tracing::{debug, info, warn};
 use url::Url;
 
-const SEND_QUEUE_MAX: usize = 1000;
-const SEND_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SEND_QUEUE_MAX: usize = 256; // MEMLEAK-2
+const SEND_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024; // MEMLEAK-2: was 32MB/peer x256 peers
 const LOW_PRIO_SOFT_CAP: usize = 32;
 const LOW_PRIO_MAX_BYTES: usize = 1024 * 1024;
 const MOVE_GOSSIP_MAX_PER_SEC: usize = 15;
@@ -17736,6 +17736,21 @@ impl MinerHub {
         rx
     }
 
+    /// MEMLEAK-2: insert-if-absent so duplicate sign_req cannot pile
+    /// 50s waiter tasks or overwrite another waiter's sender.
+    pub fn try_register_sign_waiter(
+        &self,
+        miner_id: &str,
+    ) -> Option<oneshot::Receiver<Value>> {
+        let mut map = self.sign_waiters.lock();
+        if map.contains_key(miner_id) {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        map.insert(miner_id.to_string(), tx);
+        Some(rx)
+    }
+
     pub fn cancel_sign_waiter(&self, miner_id: &str) {
         self.sign_waiters.lock().remove(miner_id);
     }
@@ -17925,7 +17940,14 @@ impl PrioritySendQueue {
     }
 
     pub fn close(&self) {
-        self.state.lock().closed = true;
+        // MEMLEAK-2: close must free queued frames, not just flag.
+        let mut guard = self.state.lock();
+        guard.closed = true;
+        guard.heap.clear();
+        guard.heap.shrink_to_fit();
+        guard.bytes = 0;
+        guard.low_bytes = 0;
+        drop(guard);
         self.notify.notify_waiters();
     }
 }
@@ -18805,8 +18827,8 @@ impl P2pManager {
         };
 
         let (mut ws_sink, mut ws_stream) = ws.split();
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
 
         let pump_in = tokio::spawn(async move {
             while let Some(item) = ws_stream.next().await {
@@ -19053,8 +19075,8 @@ impl P2pManager {
         };
 
         let (mut ws_sink, mut ws_read) = ws_stream.split();
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
 
         let pump_in = tokio::spawn(async move {
             while let Some(item) = ws_read.next().await {
@@ -21584,7 +21606,10 @@ impl P2pManager {
             return;
         }
 
-        let rx = self.miner_hub.register_sign_waiter(miner_id);
+        let Some(rx) = self.miner_hub.try_register_sign_waiter(miner_id) else {
+            send_err("signing already in flight for miner", true);
+            return;
+        };
         let delivered = self.miner_hub.send_json_to_miner(
             miner_id,
             &json!({
@@ -21671,6 +21696,10 @@ impl P2pManager {
         let expires = now + (self.config.p2p.ban_duration as f64);
         {
             let mut bp = self.banned_peers.lock();
+            if bp.len() > 4096 {
+                bp.retain(|_, e| *e > now);
+                if bp.len() > 4096 { bp.clear(); }
+            }
             bp.entry(address.to_string())
                 .and_modify(|e| {
                     if *e <= now {
@@ -21681,6 +21710,10 @@ impl P2pManager {
         }
         if let Some(nid) = node_id {
             let mut bn = self.banned_node_ids.lock();
+            if bn.len() > 4096 {
+                bn.retain(|_, e| *e > now);
+                if bn.len() > 4096 { bn.clear(); }
+            }
             bn.entry(nid.to_string())
                 .and_modify(|e| {
                     if *e <= now {
@@ -21760,9 +21793,11 @@ impl P2pManager {
     }
 
     fn note_dial_backoff_fixed(&self, addr: &str, secs: f64) {
-        self.dial_backoff
-            .lock()
-            .insert(addr.to_string(), (1, unix_now_f64() + secs));
+        let mut guard = self.dial_backoff.lock();
+        if guard.len() >= 5000 && !guard.contains_key(addr) {
+            guard.clear();
+        }
+        guard.insert(addr.to_string(), (1, unix_now_f64() + secs));
     }
 
     fn note_dial_result(&self, addr: &str, ok: bool) {
@@ -21822,6 +21857,9 @@ impl P2pManager {
         if hash.is_empty() {
             return true;
         }
+        if hash.len() > 128 {
+            return false; // MEMLEAK-2: oversized hash field, drop
+        }
         let mut set = self.seen_blocks_set.lock();
         if set.contains(hash) {
             return false;
@@ -21842,7 +21880,7 @@ impl P2pManager {
     }
 
     fn mark_rejected_block(&self, hash: &str) {
-        if hash.is_empty() {
+        if hash.is_empty() || hash.len() > 128 {
             return;
         }
         let mut map = self.rejected_blocks.lock();
@@ -21864,6 +21902,9 @@ impl P2pManager {
     fn mark_seen_tx(&self, hash: &str) -> bool {
         if hash.is_empty() {
             return true;
+        }
+        if hash.len() > 128 {
+            return false; // MEMLEAK-2: oversized hash field, drop
         }
         let mut set = self.seen_txs_set.lock();
         if set.contains(hash) {
@@ -30060,12 +30101,12 @@ async fn flush_outbound(
     ws_sink: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
     out_rx: &mut MinerOutboundReceiver,
 ) -> bool {
-    let mut had_pending = false;
+    // MEMLEAK-2: send+flush per message; feed-all moved bytes into
+    // tungstenite's unbounded write buffer, bypassing MinerOutbound cap.
     while let Some(text) = out_rx.try_recv() {
-        had_pending = true;
         match tokio::time::timeout(
             Duration::from_secs(15),
-            ws_sink.feed(WsMessage::Text(text.to_string().into())),
+            ws_sink.send(WsMessage::Text(text.to_string().into())),
         )
         .await
         {
@@ -30073,14 +30114,7 @@ async fn flush_outbound(
             _ => return false,
         }
     }
-    if had_pending {
-        matches!(
-            tokio::time::timeout(Duration::from_secs(15), ws_sink.flush()).await,
-            Ok(Ok(()))
-        )
-    } else {
-        true
-    }
+    true
 }
 
 async fn send_ws_timeout(
@@ -31867,13 +31901,16 @@ async fn handle_miner_ws(
                 // (full rows) for any client using it.
                 let limit = val.get("limit").and_then(value_as_u64)
                     .unwrap_or(10).clamp(1, 500) as usize;
+                // MEMLEAK-2: full-row range capped 25 (proof ~360KB ea);
+                // light page path below keeps 500.
+                let range_limit = limit.min(25);
                 if let Some(start) = val.get("start").or_else(|| val.get("from"))
                     .and_then(value_as_u64)
                 {
                     let blocks = state.db.get_blocks_range(
                         start,
-                        start.saturating_add(limit as u64).saturating_sub(1),
-                        limit,
+                        start.saturating_add(range_limit as u64).saturating_sub(1),
+                        range_limit,
                     ).unwrap_or_default();
                     send_val(&out_tx, &json!({
                         "type": "blocks",
