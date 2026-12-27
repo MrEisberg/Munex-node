@@ -28126,6 +28126,30 @@ fn maze_bound_to_active_other(state: &WsAppState, miner_id: &str, maze_id: &str)
     false
 }
 
+/// Python exact duplicate-id rejection. Old PC miner keys its
+/// retry/bump path off the "already connected" substring.
+fn already_connected_reply(miner_id: &str) -> Value {
+    let base = match miner_id.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => miner_id,
+    };
+    json!({
+        "type": "registration_failed",
+        "error": format!(
+            "miner_id already connected from another device - use --miner-id {base}_2 for a second miner on this wallet"
+        ),
+    })
+}
+
+/// Python exact maze-owner rejection (`_finish_registration`).
+/// Old PC/ESP/web miners only rotate to a fresh maze key on this
+/// exact type+message; a `registration_failed` with different
+/// wording makes them retry the same foreign maze forever
+/// (live genius_2 loop, 2026-12-27).
+fn maze_in_use_reply() -> Value {
+    json!({"type": "error", "message": "Maze already in use by another miner"})
+}
+
 fn build_maze_bits_b64(state: &WsAppState, maze: &MazeRow) -> Option<String> {
     let sz = maze.size.max(5) as usize;
     let dens = maze.walldensityppm.max(0) as u32;
@@ -28749,7 +28773,12 @@ async fn handle_miner_ws(
             .unwrap_or("")
             .trim();
 
-        let rate_ok = if matches!(msg_type, "maze_move" | "move" | "ctm_move_batch") {
+        // Python rate-exempts memory_challenge_response: a queued
+        // registration must never be shed by the generic bucket
+        // (pace backoff is move pacing, not registration).
+        let rate_ok = if matches!(msg_type, "memory_challenge_response" | "memory_response") {
+            true
+        } else if matches!(msg_type, "maze_move" | "move" | "ctm_move_batch") {
             move_bucket.allow()
         } else {
             msg_bucket.allow()
@@ -28962,10 +28991,7 @@ async fn handle_miner_ws(
                 }
 
                 if state.miner_hub.is_held_by_other(&miner_id, conn_id) {
-                    send_val(
-                        &out_tx,
-                        &json!({"type": "registration_failed", "error": "miner_id already connected from another device"}),
-                    );
+                    send_val(&out_tx, &already_connected_reply(&miner_id));
                     continue;
                 }
 
@@ -29031,6 +29057,18 @@ async fn handle_miner_ws(
                         block_signing_pub: effective_bsp,
                     };
 
+                    // Duplicate/maze-owner recheck at completion
+                    // (Python R15/R24), before writing the miner row:
+                    // a rejected genius_2 must not leave a ghost row
+                    // bound to the active miner's maze key.
+                    if state.miner_hub.is_held_by_other(&miner_id, conn_id) {
+                        send_val(&out_tx, &already_connected_reply(&miner_id));
+                        continue;
+                    }
+                    if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
+                        send_val(&out_tx, &maze_in_use_reply());
+                        continue;
+                    }
                     if let Err(e) = state.db.upsert_miner(&row) {
                         send_val(
                             &out_tx,
@@ -29038,21 +29076,6 @@ async fn handle_miner_ws(
                         );
                         continue;
                     }
-
-                    if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
-                        send_val(
-                            &out_tx,
-                            &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
-                        );
-                        continue;
-                    }
-                    if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
-                    send_val(
-                        &out_tx,
-                        &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
-                    );
-                    continue;
-                }
                 let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
                         Ok(m) => m,
                         Err(e) => {
@@ -29109,6 +29132,7 @@ async fn handle_miner_ws(
                         "height": height,
                         "block_id": height,
                         "balance": bal,
+                        "confirmed_balance": bal,
                         "nonce": nonce,
                         "version": VERSION,
                     });
@@ -29146,10 +29170,17 @@ async fn handle_miner_ws(
                 // AUTH-CHALLENGE-1: verify against THIS session's seed
                 // (AUTH-RACE-1), 120s expiry, then complete registration.
                 let Some(pend) = pending_reg.take() else {
-                    send_val(&out_tx, &json!({"type": "error", "message": "No challenge pending", "code": "auth_pending"}));
+                    send_val(&out_tx, &json!({"type": "error", "message": "No challenge pending"}));
                     continue;
                 };
                 let resp_miner = val.get("miner_id").and_then(Value::as_str).unwrap_or("");
+                if resp_miner != pend.miner_id {
+                    // Python exact: mismatch does not consume the
+                    // session challenge; correct reply can still land.
+                    send_val(&out_tx, &json!({"type": "error", "message": "Miner ID mismatch"}));
+                    pending_reg = Some(pend);
+                    continue;
+                }
                 let resp_seed = val.get("seed").and_then(Value::as_str).unwrap_or("");
                 let resp_commit = val.get("commitment").and_then(Value::as_str).unwrap_or("");
                 let ok = resp_miner == pend.miner_id
@@ -29166,7 +29197,23 @@ async fn handle_miner_ws(
                         }
                     };
                 if !ok {
-                    send_val(&out_tx, &json!({"type": "registration_failed", "error": "Memory challenge failed"}));
+                    send_val(&out_tx, &json!({"type": "registration_failed", "error": "Challenge failed"}));
+                    continue;
+                }
+                // Python R15 recheck after challenge: two sockets can
+                // both pass register while the first is answering.
+                if state.miner_hub.is_held_by_other(&pend.miner_id, conn_id) {
+                    send_val(&out_tx, &already_connected_reply(&pend.miner_id));
+                    continue;
+                }
+                // Python R24: maze owned by an active other miner.
+                // Exact error shape is what makes old miners mint a
+                // fresh maze key instead of retrying genius_2 with
+                // the same foreign maze forever. Check before the
+                // miner-row upsert so no ghost row is left bound to
+                // the active miner's maze key.
+                if maze_bound_to_active_other(&state, &pend.miner_id, &pend.effective_maze_id) {
+                    send_val(&out_tx, &maze_in_use_reply());
                     continue;
                 }
                 let miner_id = pend.miner_id.clone();
@@ -29217,13 +29264,6 @@ async fn handle_miner_ws(
                     continue;
                 }
 
-                if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
-                    send_val(
-                        &out_tx,
-                        &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
-                    );
-                    continue;
-                }
                 let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
                     Ok(m) => m,
                     Err(e) => {
@@ -29272,6 +29312,7 @@ async fn handle_miner_ws(
                     "height": height,
                     "block_id": height,
                     "balance": bal,
+                    "confirmed_balance": bal,
                     "nonce": nonce,
                     "version": VERSION,
                 });
