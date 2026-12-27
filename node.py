@@ -6171,17 +6171,19 @@ class Database:
             async with self._pool.acquire() as conn:
                 return await conn.fetch(query, *args)
         else:
+            def _exec():
+                self.cursor.execute(query, args)
+                out = []
+                while True:
+                    rows = self.cursor.fetchmany(256)
+                    if not rows:
+                        break
+                    out.extend(rows)
+                    time.sleep(0)  # yield GIL to event loop between chunks
+                return out
+            if _sqlite_in_tx.get():
+                return await self._run_sqlite(_exec)
             async with self._sqlite_lock:
-                def _exec():
-                    self.cursor.execute(query, args)
-                    out = []
-                    while True:
-                        rows = self.cursor.fetchmany(256)
-                        if not rows:
-                            break
-                        out.extend(rows)
-                        time.sleep(0)  # yield GIL to event loop between chunks
-                    return out
                 return await self._run_sqlite(_exec)
 
     async def execute_dml(self, query, *args):
@@ -6302,7 +6304,29 @@ class Database:
                             _r50_tn = "?"
                         logger.warning(f"[R50-STAGE-TIME] _sqlite_lock acquire waited {_r50_aq_dt:.1f}s (task={_r50_tn})")
                     _sqlite_in_tx.set(True)
-                    await self._db._run_sqlite(lambda: self._db.conn.execute("BEGIN IMMEDIATE"))
+                    try:
+                        await self._db._run_sqlite(lambda: self._db.conn.execute("BEGIN IMMEDIATE"))
+                    except Exception as _be:
+                        # SEAL-FAST-PROOF: an orphan implicit transaction
+                        # (leaked by a cancelled/abandoned writer) made
+                        # BEGIN fail here; __aexit__ never runs after a
+                        # failed __aenter__, so the sqlite lock + context
+                        # leaked and every later import queued forever
+                        # (mini B stuck at height 12, holder [12,25)).
+                        # Roll the orphan back and retry once; on any
+                        # failure clear context + release lock.
+                        if "cannot start a transaction" not in str(_be).lower():
+                            _sqlite_in_tx.set(False)
+                            self._db._sqlite_lock.release()
+                            raise
+                        logger.warning("[DB] orphan sqlite transaction rolled back before BEGIN")
+                        try:
+                            await self._db._run_sqlite(self._db.conn.rollback)
+                            await self._db._run_sqlite(lambda: self._db.conn.execute("BEGIN IMMEDIATE"))
+                        except Exception:
+                            _sqlite_in_tx.set(False)
+                            self._db._sqlite_lock.release()
+                            raise
                     self._nested = False
                 else:
                     self._nested = True
@@ -6310,14 +6334,24 @@ class Database:
         async def __aexit__(self, exc_type, exc_val, exc_tb):
             if self._db.db_type == "sqlite":
                 if not self._nested:
+                    _cancelled = False
                     try:
-                        if exc_type:
-                            await self._db._run_sqlite(self._db.conn.rollback)
-                        else:
-                            await self._db._run_sqlite(self._db.conn.commit)
+                        # Shield commit/rollback: a wait_for timeout
+                        # cancelling here must not release the lock
+                        # while the connection is still in a
+                        # transaction (next BEGIN then fails/leaks).
+                        _fin = self._db.conn.rollback if exc_type else self._db.conn.commit
+                        while True:
+                            try:
+                                await asyncio.shield(self._db._run_sqlite(_fin))
+                                break
+                            except asyncio.CancelledError:
+                                _cancelled = True
                     finally:
                         _sqlite_in_tx.set(False)
                         self._db._sqlite_lock.release()
+                    if _cancelled:
+                        raise asyncio.CancelledError()
             return False
 
     class _pg_transaction:
@@ -6612,6 +6646,8 @@ class Database:
                         pubkey TEXT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_maze_attestations_last_block ON maze_attestations(last_block);
+                    CREATE INDEX IF NOT EXISTS idx_minermazes_maze_lower ON minermazes(LOWER(maze_id));
+                    CREATE INDEX IF NOT EXISTS idx_maze_attestations_maze_lower ON maze_attestations(LOWER(maze_id));
                     CREATE TABLE IF NOT EXISTS maze_proofs (
                         maze_id TEXT NOT NULL,
                         new_size BIGINT NOT NULL,
@@ -6839,6 +6875,8 @@ class Database:
                     pubkey TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_maze_attestations_last_block ON maze_attestations(last_block);
+                CREATE INDEX IF NOT EXISTS idx_minermazes_maze_lower ON minermazes(LOWER(maze_id));
+                CREATE INDEX IF NOT EXISTS idx_maze_attestations_maze_lower ON maze_attestations(LOWER(maze_id));
                 CREATE TABLE IF NOT EXISTS maze_proofs (
                     maze_id TEXT NOT NULL,
                     new_size INTEGER NOT NULL,
@@ -26288,8 +26326,8 @@ class PoSWConsensus:
                 "SELECT m.maze_id, m.minerid, m.size, m.walldensityppm, m.seed, "
                 "m.goalx, m.goaly, m.goalz, m.posx, m.posy, m.posz, "
                 "m.turbulenceppm, m.growthcount, m.mazeroot "
-                "FROM minermazes m JOIN maze_attestations a "
-                "ON LOWER(m.maze_id) = LOWER(a.maze_id)") or []
+                "FROM minermazes m WHERE LOWER(m.maze_id) IN "
+                "(SELECT LOWER(maze_id) FROM maze_attestations)") or []
         except Exception:
             rows = await self.maze_repo.get_all()
             attested = {str(r.get("maze_id", "")).lower()
