@@ -1001,8 +1001,96 @@ pub struct NodeConfig {
     pub peers_cache_path: PathBuf,
     pub genesis_path: PathBuf,
     pub config_path: PathBuf,
+    pub svf_key_file: Option<PathBuf>,
     /// Password from CLI or `MCX_PASSWORD` env (never logged).
     wallet_password: Option<String>,
+}
+
+
+/// SVF-GATE-1: validate svf.key_file like Python `_svf_load_key_file`
+/// (chain/test/ceremony/group-key/template shape; G1 subgroup check is
+/// Python-only — Rust has no BLS G1 validator, recorded as a gap).
+/// Never logs test_seed.
+pub fn validate_svf_key_file(path: &PathBuf) -> Result<(), String> {
+    let disp = path.display();
+    let meta = fs::metadata(path)
+        .map_err(|_| format!("SVF key file not found: {disp}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o044 != 0 {
+            return Err(format!(
+                "SVF key file permissions are too open (group/other read): {disp}: chmod 0600 the key file"
+            ));
+        }
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("SVF key file unreadable or invalid JSON: {disp}: {e}"))?;
+    let raw: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("SVF key file unreadable or invalid JSON: {disp}: {e}"))?;
+    let obj = raw.as_object()
+        .ok_or_else(|| format!("SVF key file must be a JSON object: {disp}"))?;
+    let chain_id = obj.get("chain_id").and_then(Value::as_i64)
+        .ok_or_else(|| format!("SVF key file chain_id must be an integer: {disp}"))?;
+    if chain_id != CHAIN_ID as i64 {
+        return Err(format!(
+            "SVF key file chain_id {chain_id} does not equal running chain id {CHAIN_ID}: {disp}"
+        ));
+    }
+    let test = obj.get("test").and_then(Value::as_bool)
+        .ok_or_else(|| format!("SVF key file test must be a boolean: {disp}"))?;
+    if test {
+        if chain_id != 6621 {
+            return Err(format!("SVF test key file chain_id must be 6621 (testnet): {disp}"));
+        }
+    } else {
+        if chain_id == 6621 {
+            return Err(format!("SVF real key file chain_id must not be 6621 (testnet): {disp}"));
+        }
+        if obj.contains_key("test_seed") {
+            return Err(format!("SVF real key file must not contain test_seed: {disp}"));
+        }
+        let cer = obj.get("ceremony_record").and_then(Value::as_str).unwrap_or("");
+        if cer.trim().is_empty() {
+            return Err(format!("SVF real key file ceremony_record must be non-empty: {disp}"));
+        }
+    }
+    let gpk = obj.get("group_public_key").and_then(Value::as_str)
+        .ok_or_else(|| format!("SVF key file group_public_key must be a hex string: {disp}"))?;
+    let gpk_bytes = hex::decode(gpk.trim())
+        .map_err(|_| format!("SVF key file group_public_key is not valid hex: {disp}"))?;
+    if gpk_bytes.len() != 96 {
+        return Err(format!("SVF key file group_public_key must be 96 bytes: {disp}"));
+    }
+    let templates = obj.get("template_hashes").and_then(Value::as_array)
+        .ok_or_else(|| format!("SVF key file template_hashes must be a list: {disp}"))?;
+    let mut names = std::collections::HashSet::new();
+    let mut hashes = std::collections::HashSet::new();
+    for t in templates {
+        let t = t.as_object()
+            .ok_or_else(|| format!("SVF key file template entry must be an object: {disp}"))?;
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.trim().is_empty() {
+            return Err(format!("SVF key file template name must be a non-empty string: {disp}"));
+        }
+        let sha = t.get("sha256").and_then(Value::as_str)
+            .ok_or_else(|| format!("SVF key file template sha256 must be a hex string: {disp}"))?;
+        let sha_norm = sha.trim().to_ascii_lowercase();
+        if sha_norm.len() != 64 || hex::decode(&sha_norm).is_err() {
+            return Err(format!("SVF key file template sha256 must be 32 bytes (64 hex chars): {disp}"));
+        }
+        if t.get("audit_ref").and_then(Value::as_str).is_none() {
+            return Err(format!("SVF key file template audit_ref must be a string: {disp}"));
+        }
+        if !hashes.insert(sha_norm) {
+            return Err(format!("SVF key file template hashes must be unique: {disp}"));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(format!("SVF key file template names must be unique: {disp}"));
+        }
+    }
+    eprintln!("[SVF] key file validated: {disp} chain_id={chain_id} test={test} templates={}", templates.len());
+    Ok(())
 }
 
 impl NodeConfig {
@@ -1139,6 +1227,12 @@ impl NodeConfig {
             cfg.p2p.allow_private_peers = true;
         }
 
+        // TRAPPED/API-1: migrate loopback binds AFTER CLI overrides too.
+        // Live seed systemd/CLI restored 127.0.0.1:8085 after the YAML
+        // migration, stranding registry/proxy/explorer while :8080
+        // miners kept sealing. Token gate still protects remote RPC.
+        cfg.migrate_loopback_binds();
+
         // Seed mode: high max_peers (>= 256) by default
         if cfg.seed_mode && cfg.p2p.max_peers < 256 {
             cfg.p2p.max_peers = 256;
@@ -1219,6 +1313,15 @@ impl NodeConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        // SVF-GATE-1 (Python _svf_load_key_file parity): a configured
+        // svf.key_file must exist and validate, or startup fails naming
+        // the file (main returns Err -> exit 1). Unset = wait for SVF
+        // parameters from genesis, exactly as Python. test_seed is
+        // never logged.
+        if let Some(ref kf) = cfg.svf_key_file.clone() {
+            validate_svf_key_file(kf)?;
+        }
+
         Ok(cfg)
     }
 
@@ -1245,6 +1348,7 @@ impl NodeConfig {
             peers_cache_path,
             genesis_path,
             config_path,
+            svf_key_file: None,
             wallet_password: None,
         }
     }
@@ -1254,8 +1358,8 @@ impl NodeConfig {
     /// the API/WS/P2P listeners on 127.0.0.1. That silently broke the
     /// registry probe (:8085/health), proxy RPC (:8085/rpc) and peer
     /// crawl while miners on :8080 kept sealing. Migrate in memory on
-    /// every load (file untouched, no hand edit needed); explicit CLI
-    /// bind overrides are applied after this and are respected.
+    /// every load (file untouched, no hand edit needed); CLI
+    /// overrides are re-migrated after application (see from_cli).
     /// Remote RPC stays behind the bearer-token gate on :8085/rpc.
     fn migrate_loopback_binds(&mut self) {
         for (key, slot) in [
@@ -1275,6 +1379,12 @@ impl NodeConfig {
     }
 
     fn apply_yaml_value(&mut self, root: &Value) {
+        if let Some(v) = root.get("svf").and_then(|x| x.get("key_file")).and_then(Value::as_str) {
+            let v = v.trim();
+            if !v.is_empty() {
+                self.svf_key_file = Some(PathBuf::from(v));
+            }
+        }
         if let Some(n) = root.get("node").and_then(Value::as_object) {
             if let Some(v) = n.get("ws_port").and_then(Value::as_u64) {
                 self.node.ws_port = v as u16;
@@ -1686,9 +1796,30 @@ pub fn verify_genesis_value(raw: Value) -> Result<GenesisData, String> {
                 if c != CHAIN_ID { return Err(format!("genesis chain_id mismatch: {c}")); }
             }
         }
-        for (k, expect) in [("gas_price", crate::types::GAS_PRICE), ("gas_base_cost", crate::types::GAS_BASE_COST), ("gas_create_cost", crate::types::GAS_CREATE_COST), ("max_block_gas", crate::types::MAX_BLOCK_GAS), ("initial_block_reward", crate::types::INITIAL_BLOCK_REWARD), ("halving_interval", crate::types::HALVING_INTERVAL), ("subs", crate::types::SUBS), ("min_maze_size", crate::types::MIN_MAZE_SIZE as u64)] {
+        // GENESIS-RULESET-1: every fixed Python _fixed_consensus_params /
+        // _consensus_record_from_config field present in genesis must
+        // exact-match local constants (svf_fee_create/prune_blocks exempt
+        // per FEE-IMMEDIATE-1). Absent fields = older genesis, tolerated
+        // as before; present-but-different = refuse.
+        for (k, expect) in [("gas_price", crate::types::GAS_PRICE), ("gas_base_cost", crate::types::GAS_BASE_COST), ("gas_create_cost", crate::types::GAS_CREATE_COST), ("max_block_gas", crate::types::MAX_BLOCK_GAS), ("initial_block_reward", crate::types::INITIAL_BLOCK_REWARD), ("halving_interval", crate::types::HALVING_INTERVAL), ("subs", crate::types::SUBS), ("min_maze_size", crate::types::MIN_MAZE_SIZE as u64), ("gas_limit_default", crate::types::GAS_LIMIT_DEFAULT), ("max_bytecode", crate::types::MAX_BYTECODE as u64), ("max_block_txs", crate::types::MAX_BLOCK_TXS as u64), ("gas_per_zero_byte", crate::types::GAS_PER_ZERO_BYTE), ("gas_per_nonzero_byte", crate::types::GAS_PER_NONZERO_BYTE), ("gas_code_deposit_per_byte", crate::types::GAS_CODE_DEPOSIT_PER_BYTE), ("genesis_supply", crate::types::GENESIS_SUPPLY), ("max_supply", crate::types::MAX_SUPPLY), ("active_miner_window", crate::types::ACTIVE_MINER_WINDOW_BLOCKS as u64), ("block_future_skew", crate::types::BLOCK_FUTURE_SKEW), ("max_misses", crate::types::MAX_MISSES as u64), ("ban_duration", crate::types::BAN_DURATION_SEC as u64), ("slot_timeout", crate::types::SLOT_TIMEOUT), ("token_transfer_fee_per_byte", 1), ("svf_fee_per_byte", 1), ("svf_fee_base", 1000), ("token_transfer_sig_wire_bytes", 65), ("max_token_burn_bps", 1000), ("ruleset_version", 13)] {
             if let Some(v) = cons.get(k).and_then(Value::as_u64) {
                 if v != expect { return Err(format!("genesis ruleset mismatch {k}: genesis={v} local={expect}")); }
+            }
+        }
+        if let Some(v) = cons.get("wall_density_3d").and_then(Value::as_f64) {
+            if (v - crate::types::WALL_DENSITY_3D).abs() > 1e-12 {
+                return Err(format!("genesis ruleset mismatch wall_density_3d: genesis={v} local={}", crate::types::WALL_DENSITY_3D));
+            }
+        }
+        if let Some(v) = cons.get("htlc_v1_enabled").and_then(Value::as_bool) {
+            if v { return Err("genesis ruleset mismatch htlc_v1_enabled: genesis=true local=false".to_string()); }
+        }
+        if let Some(v) = cons.get("lottery_scale") {
+            // 2^249 exceeds u64; compare decimal string (arbitrary_precision).
+            let expect = "904625697166532776746648320380374280103671755200316906558262375061821325312";
+            let got = v.to_string();
+            if got != expect {
+                return Err(format!("genesis ruleset mismatch lottery_scale: genesis={got} local=2^249"));
             }
         }
     }
@@ -4717,6 +4848,7 @@ impl ConsensusEngine {
                 .lock()
                 .insert(maze_id.to_string(), (wall_seed.clone(), difficulty, unix_now_f64()));
 
+            let mut wall_ghost_shrunk = false;
             if let Some(gpos) = row.ghost_tuple() {
                 let steps = {
                     let mut acc = self.r64_ghost_acc2.lock();
@@ -4738,6 +4870,7 @@ impl ConsensusEngine {
                                 let old_row = row.clone();
                                 if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
                                     row = restarted;
+                                    wall_ghost_shrunk = true;
                                     self.append_shrink_update(&old_row, &row);
                                 }
                             }
@@ -4766,6 +4899,14 @@ impl ConsensusEngine {
                     "mazeroot": row.mazeroot,
                     "walldensityppm": row.walldensityppm,
                     "turbulenceppm": row.turbulenceppm,
+                    "shrink": wall_ghost_shrunk,
+                    "ghost_caught": wall_ghost_shrunk,
+                    "newsize": row.size,
+                    "newspawn": [row.posx, row.posy, row.posz],
+                    "newgoal": [row.goalx, row.goaly, row.goalz],
+                    "new_growthcount": row.growthcount,
+                    "new_movenonce": row.movenonce,
+                    "seed": row.seed,
                 }),
                 gossip_payload: None,
             });
@@ -4937,6 +5078,16 @@ impl ConsensusEngine {
                             obj.insert("size".to_string(), Value::from(row.size));
                             obj.insert("position".to_string(), json!([row.posx, row.posy, row.posz]));
                             obj.insert("goal".to_string(), json!([row.goalx, row.goaly, row.goalz]));
+                            obj.insert("shrink".to_string(), Value::Bool(true));
+                            obj.insert("newsize".to_string(), Value::from(row.size));
+                            obj.insert("newspawn".to_string(), json!([row.posx, row.posy, row.posz]));
+                            obj.insert("newgoal".to_string(), json!([row.goalx, row.goaly, row.goalz]));
+                            obj.insert("new_growthcount".to_string(), Value::from(row.growthcount));
+                            obj.insert("new_movenonce".to_string(), Value::from(row.movenonce));
+                            obj.insert("seed".to_string(), Value::String(row.seed.clone()));
+                            obj.insert("mazeroot".to_string(), Value::String(row.mazeroot.clone()));
+                            obj.insert("walldensityppm".to_string(), Value::from(row.walldensityppm));
+                            obj.insert("turbulenceppm".to_string(), Value::from(row.turbulenceppm));
                         }
                     }
                 }
@@ -5039,6 +5190,16 @@ impl ConsensusEngine {
                                                             "goal".to_string(),
                                                             json!([row.goalx, row.goaly, row.goalz]),
                                                         );
+                                                        obj.insert("shrink".to_string(), Value::Bool(true));
+                                                        obj.insert("newsize".to_string(), Value::from(row.size));
+                                                        obj.insert("newspawn".to_string(), json!([row.posx, row.posy, row.posz]));
+                                                        obj.insert("newgoal".to_string(), json!([row.goalx, row.goaly, row.goalz]));
+                                                        obj.insert("new_growthcount".to_string(), Value::from(row.growthcount));
+                                                        obj.insert("new_movenonce".to_string(), Value::from(row.movenonce));
+                                                        obj.insert("seed".to_string(), Value::String(row.seed.clone()));
+                                                        obj.insert("mazeroot".to_string(), Value::String(row.mazeroot.clone()));
+                                                        obj.insert("walldensityppm".to_string(), Value::from(row.walldensityppm));
+                                                        obj.insert("turbulenceppm".to_string(), Value::from(row.turbulenceppm));
                                                     }
                                                 }
                                             }
@@ -26312,8 +26473,8 @@ use crate::consensus::{
     ConsensusEngine, RawBatchMove,
 };
 use crate::crypto::{
-    constant_time_eq, hash_tx, pubkey_to_address, verify_miner_register_sig, verify_takeover_sig,
-    CachedVerifyingKey, MoveAuthTemplate,
+    constant_time_eq, hash_tx, pubkey_to_address, sha256, verify_miner_register_sig,
+    verify_takeover_sig, CachedVerifyingKey, MoveAuthTemplate,
 };
 use crate::db::Database;
 use crate::mempool::{
@@ -26917,6 +27078,45 @@ fn build_maze_state_payload(
     })
 }
 
+
+/// AUTH-CHALLENGE-1: session-bound memory challenge (Python
+/// MemoryChallengeManager parity). Registration is deferred until the
+/// miner answers; challenge is the FIRST reply (PC miner only answers
+/// during its registration wait). CTM turbo slot exempt (friend miner
+/// has no challenge handler; Python has no CTM slot).
+struct PendingReg {
+    miner_id: String,
+    wallet: String,
+    pub_key: String,
+    miner_type: String,
+    effective_maze_id: String,
+    effective_bsp: Option<String>,
+    existing: Option<MinerRow>,
+    ctm_compact_in: bool,
+    ctm_binary_in: bool,
+    seed_b64: String,
+    seed: [u8; 32],
+    mem_size: usize,
+    at: f64,
+}
+
+fn memory_challenge_commitment(seed: &[u8; 32], mem_size: usize) -> [u8; 32] {
+    // Python _fill_and_hash: sha256 over sha256(seed||counter_be64)
+    // blocks until produced >= mem_size. Incremental equivalent:
+    // PC miner hashes while 32*counter < mem_size (same block count).
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut counter: u64 = 0;
+    while (counter as usize) * 32 < mem_size {
+        let mut block_in = [0u8; 40];
+        block_in[..32].copy_from_slice(seed);
+        block_in[32..].copy_from_slice(&counter.to_be_bytes());
+        h.update(sha256(&block_in));
+        counter += 1;
+    }
+    h.finalize().into()
+}
+
 async fn handle_miner_ws(
     state: WsAppState,
     socket: WebSocket,
@@ -26936,6 +27136,7 @@ async fn handle_miner_ws(
     let mut bound_tpl: Option<Arc<MoveAuthTemplate>> = None;
     let mut ctm_compact = false;
     let mut _ctm_binary = false;
+    let mut pending_reg: Option<PendingReg> = None;
 
     let send_val = |tx: &mpsc::UnboundedSender<String>, v: &Value| {
         if let Ok(s) = serde_json::to_string(v) {
@@ -27171,6 +27372,20 @@ async fn handle_miner_ws(
                                     "shrink": outcome.shrink,
                                     "wall_hit": outcome.wall_hit,
                                     "error": outcome.error,
+                                    "state": {
+                                        "caught": outcome.caught,
+                                        "shrink": outcome.shrink,
+                                        "size": r.size,
+                                        "newsize": r.size,
+                                        "position": [r.posx, r.posy, r.posz],
+                                        "newspawn": [r.posx, r.posy, r.posz],
+                                        "goal": [r.goalx, r.goaly, r.goalz],
+                                        "newgoal": [r.goalx, r.goaly, r.goalz],
+                                        "growthcount": r.growthcount,
+                                        "new_growthcount": r.growthcount,
+                                        "movenonce": r.movenonce,
+                                        "new_movenonce": r.movenonce,
+                                    },
                                 });
                                 if outcome.caught || outcome.shrink {
                                     if let Some(obj) = ack.as_object_mut() {
@@ -27443,6 +27658,201 @@ async fn handle_miner_ws(
                     continue;
                 }
 
+                if !is_ctm_slot {
+                    // AUTH-CHALLENGE-1: defer registration until the
+                    // session-bound memory challenge is answered.
+                    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+                    use rand::RngCore as _;
+                    let mut seed = [0u8; 32];
+                    rand::rngs::OsRng.fill_bytes(&mut seed);
+                    let seed_b64 = B64.encode(seed);
+                    let mem_size: usize = 8 * 1024 * 1024;
+                    pending_reg = Some(PendingReg {
+                        miner_id: miner_id.clone(),
+                        wallet: wallet.clone(),
+                        pub_key: pub_key.clone(),
+                        miner_type: miner_type.clone(),
+                        effective_maze_id: effective_maze_id.clone(),
+                        effective_bsp: effective_bsp.clone(),
+                        existing: existing.clone(),
+                        ctm_compact_in: val.get("ctm_compact").and_then(Value::as_bool).unwrap_or(false),
+                        ctm_binary_in: val.get("ctm_binary").and_then(Value::as_bool).unwrap_or(false),
+                        seed_b64: seed_b64.clone(),
+                        seed,
+                        mem_size,
+                        at: unix_now_f64(),
+                    });
+                    send_val(&out_tx, &json!({
+                        "type": "memory_challenge_request",
+                        "seed": seed_b64,
+                        "memory_size": mem_size,
+                        "timestamp": unix_now_f64() as i64,
+                    }));
+                } else {
+                    let now = unix_now_f64();
+                    let row = MinerRow {
+                        miner_id: miner_id.clone(),
+                        wallet: wallet.clone(),
+                        pub_key: pub_key.clone(),
+                        rewards: existing.as_ref().map(|e| e.rewards).unwrap_or(0),
+                        blocks: existing.as_ref().map(|e| e.blocks).unwrap_or(0),
+                        slashes: existing.as_ref().map(|e| e.slashes).unwrap_or(0),
+                        uptime: existing.as_ref().map(|e| e.uptime).unwrap_or(0),
+                        today_uptime: existing.as_ref().map(|e| e.today_uptime).unwrap_or(0),
+                        miner_type,
+                        liquidity: existing.as_ref().map(|e| e.liquidity).unwrap_or(0),
+                        fees: existing.as_ref().map(|e| e.fees).unwrap_or(0),
+                        last_ping: now,
+                        banned_until: existing.as_ref().map(|e| e.banned_until).unwrap_or(0.0),
+                        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+                        last_block: existing.as_ref().map(|e| e.last_block).unwrap_or(0),
+                        consecutive_misses: 0,
+                        total_uptime: existing.as_ref().map(|e| e.total_uptime).unwrap_or(0),
+                        ip_address: client_ip.clone(),
+                        node_id: state.p2p.node_id().to_string(),
+                        version: VERSION.to_string(),
+                        active: true,
+                        confirmed_balance: state.db.get_balance_cached(&wallet).unwrap_or(0),
+                        password_hash: String::new(),
+                        private_key_encrypted: String::new(),
+                        gas_collected: existing.as_ref().map(|e| e.gas_collected).unwrap_or(0),
+                        maze_wins: existing.as_ref().map(|e| e.maze_wins).unwrap_or(0),
+                        block_signing_pub: effective_bsp,
+                    };
+
+                    if let Err(e) = state.db.upsert_miner(&row) {
+                        send_val(
+                            &out_tx,
+                            &json!({"type": "error", "message": format!("DB error: {e}")}),
+                        );
+                        continue;
+                    }
+
+                    let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            send_val(
+                                &out_tx,
+                                &json!({"type": "error", "message": format!("Maze init failed: {e}")}),
+                            );
+                            continue;
+                        }
+                    };
+
+                    state.miner_hub.register_connection(
+                        miner_id.clone(),
+                        maze.maze_id.clone(),
+                        wallet.clone(),
+                        out_tx.clone(),
+                        conn_id,
+                    );
+                    bound_miner_id = Some(miner_id.clone());
+                    bound_maze_id = Some(maze.maze_id.clone());
+                    bound_pub_key = Some(pub_key.clone());
+                    bound_vk = CachedVerifyingKey::from_pub_hex(&pub_key).map(Arc::new);
+                    bound_tpl = Some(Arc::new(MoveAuthTemplate::new(
+                        CHAIN_ID,
+                        &miner_id,
+                        &maze.maze_id,
+                    )));
+                    ctm_compact = is_ctm_slot
+                        && val
+                            .get("ctm_compact")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    _ctm_binary = is_ctm_slot
+                        && val
+                            .get("ctm_binary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    state
+                        .miner_hub
+                        .set_miner_ctm_compact(&miner_id, ctm_compact);
+
+                    // Gossip local maze registration to P2P peers.
+                    state.p2p.send_local_reg(&miner_id);
+
+                    let height = state.consensus.height();
+                    let bal = state.db.get_balance_cached(&wallet).unwrap_or(0);
+                    let nonce = state.db.get_account_nonce(&wallet).unwrap_or(0);
+
+                    let mut reg_reply = json!({
+                        "type": "registered",
+                        "miner_id": miner_id,
+                        "wallet": wallet,
+                        "maze_id": maze.maze_id,
+                        "height": height,
+                        "block_id": height,
+                        "balance": bal,
+                        "nonce": nonce,
+                        "version": VERSION,
+                    });
+                    if is_ctm_slot {
+                        if let Some(obj) = reg_reply.as_object_mut() {
+                            obj.insert("ctm_slot".to_string(), json!(true));
+                            obj.insert("ctm_turbo".to_string(), json!(true));
+                            obj.insert(
+                                "ctm_batch_max".to_string(),
+                                json!(state.config.node.ctm_batch_max),
+                            );
+                            obj.insert("ctm_compact".to_string(), json!(ctm_compact));
+                            obj.insert("ctm_binary".to_string(), json!(_ctm_binary));
+                            obj.insert(
+                                "ctm_sig_mode".to_string(),
+                                json!(state.config.node.ctm_sig_mode.as_str()),
+                            );
+                        }
+                        info!(
+                            "[CTM SLOT] registered {} (compact={ctm_compact}, binary={_ctm_binary}, sig_mode={}, batch_max={}) from {client_ip}",
+                            &miner_id[..miner_id.len().min(20)],
+                            state.config.node.ctm_sig_mode.as_str(),
+                            state.config.node.ctm_batch_max
+                        );
+                    }
+                    send_val(&out_tx, &reg_reply);
+                    send_val(
+                        &out_tx,
+                        &build_maze_init_payload(&state, &maze, height, bal, nonce, ctm_compact),
+                    );
+                }
+            }
+
+            "memory_challenge_response" | "memory_response" => {
+                // AUTH-CHALLENGE-1: verify against THIS session's seed
+                // (AUTH-RACE-1), 120s expiry, then complete registration.
+                let Some(pend) = pending_reg.take() else {
+                    send_val(&out_tx, &json!({"type": "error", "message": "No challenge pending", "code": "auth_pending"}));
+                    continue;
+                };
+                let resp_miner = val.get("miner_id").and_then(Value::as_str).unwrap_or("");
+                let resp_seed = val.get("seed").and_then(Value::as_str).unwrap_or("");
+                let resp_commit = val.get("commitment").and_then(Value::as_str).unwrap_or("");
+                let ok = resp_miner == pend.miner_id
+                    && resp_seed == pend.seed_b64
+                    && unix_now_f64() - pend.at <= 120.0
+                    && {
+                        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+                        match B64.decode(resp_commit) {
+                            Ok(c) if c.len() == 32 => {
+                                let expect = memory_challenge_commitment(&pend.seed, pend.mem_size);
+                                constant_time_eq(&c, &expect)
+                            }
+                            _ => false,
+                        }
+                    };
+                if !ok {
+                    send_val(&out_tx, &json!({"type": "registration_failed", "error": "Memory challenge failed"}));
+                    continue;
+                }
+                let miner_id = pend.miner_id.clone();
+                let wallet = pend.wallet.clone();
+                let pub_key = pend.pub_key.clone();
+                let miner_type = pend.miner_type.clone();
+                let effective_maze_id = pend.effective_maze_id.clone();
+                let effective_bsp = pend.effective_bsp.clone();
+                let existing = pend.existing.clone();
+                let ctm_compact_in = pend.ctm_compact_in;
+                let ctm_binary_in = pend.ctm_binary_in;
                 let now = unix_now_f64();
                 let row = MinerRow {
                     miner_id: miner_id.clone(),
@@ -27509,16 +27919,8 @@ async fn handle_miner_ws(
                     &miner_id,
                     &maze.maze_id,
                 )));
-                ctm_compact = is_ctm_slot
-                    && val
-                        .get("ctm_compact")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                _ctm_binary = is_ctm_slot
-                    && val
-                        .get("ctm_binary")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                ctm_compact = is_ctm_slot && ctm_compact_in;
+                _ctm_binary = is_ctm_slot && ctm_binary_in;
                 state
                     .miner_hub
                     .set_miner_ctm_compact(&miner_id, ctm_compact);
@@ -27567,13 +27969,6 @@ async fn handle_miner_ws(
                 send_val(
                     &out_tx,
                     &build_maze_init_payload(&state, &maze, height, bal, nonce, ctm_compact),
-                );
-            }
-
-            "memory_challenge_response" | "memory_response" => {
-                send_val(
-                    &out_tx,
-                    &json!({"type": "memory_challenge_result", "accepted": true}),
                 );
             }
 
@@ -27753,14 +28148,12 @@ async fn handle_miner_ws(
                             if !ghost.is_null() {
                                 state_obj.insert("ghost".to_string(), ghost.clone());
                             }
-                            if caught {
+                            if caught || ghost_caught {
                                 state_obj.insert("newsize".to_string(), json!(size));
                                 state_obj.insert("newgoal".to_string(), new_goal.clone());
                                 state_obj.insert("newspawn".to_string(), new_spawn.clone());
                                 state_obj.insert("new_growthcount".to_string(), json!(growthcount));
                                 state_obj.insert("new_movenonce".to_string(), json!(new_movenonce));
-                            } else if ghost_caught {
-                                state_obj.insert("goal".to_string(), new_goal.clone());
                             }
 
                             let mut ack = json!({
@@ -27770,6 +28163,9 @@ async fn handle_miner_ws(
                                 "movenonce": if caught { new_movenonce } else { req_movenonce },
                                 "growthcount": growthcount,
                                 "ghost": ghost,
+                                "caught": caught,
+                                "shrink": ghost_caught,
+                                "ghost_caught": ghost_caught,
                                 "sealed_walls": [],
                                 "state": Value::Object(state_obj),
                             });
@@ -27795,15 +28191,11 @@ async fn handle_miner_ws(
                                             st.insert("size".to_string(), json!(cur_row.size));
                                             st.insert("growthcount".to_string(), json!(cur_row.growthcount));
                                             st.insert("movenonce".to_string(), json!(cur_row.movenonce));
-                                            if caught {
-                                                st.insert("newsize".to_string(), json!(cur_row.size));
-                                                st.insert("newspawn".to_string(), start_arr);
-                                                st.insert("newgoal".to_string(), goal_arr);
-                                                st.insert("new_growthcount".to_string(), json!(cur_row.growthcount));
-                                                st.insert("new_movenonce".to_string(), json!(cur_row.movenonce));
-                                            } else {
-                                                st.insert("goal".to_string(), goal_arr);
-                                            }
+                                            st.insert("newsize".to_string(), json!(cur_row.size));
+                                            st.insert("newspawn".to_string(), start_arr);
+                                            st.insert("newgoal".to_string(), goal_arr);
+                                            st.insert("new_growthcount".to_string(), json!(cur_row.growthcount));
+                                            st.insert("new_movenonce".to_string(), json!(cur_row.movenonce));
                                         }
                                     }
                                 }
@@ -27870,6 +28262,20 @@ async fn handle_miner_ws(
                                             "movenonce".to_string(),
                                             json!(cur_row.movenonce),
                                         );
+                                        obj.insert("shrink".to_string(), json!(true));
+                                        obj.insert("state".to_string(), json!({
+                                            "shrink": true,
+                                            "size": cur_row.size,
+                                            "newsize": cur_row.size,
+                                            "position": [cur_row.posx, cur_row.posy, cur_row.posz],
+                                            "newspawn": [cur_row.posx, cur_row.posy, cur_row.posz],
+                                            "goal": [cur_row.goalx, cur_row.goaly, cur_row.goalz],
+                                            "newgoal": [cur_row.goalx, cur_row.goaly, cur_row.goalz],
+                                            "growthcount": cur_row.growthcount,
+                                            "new_growthcount": cur_row.growthcount,
+                                            "movenonce": cur_row.movenonce,
+                                            "new_movenonce": cur_row.movenonce,
+                                        }));
                                     }
                                 }
                             }
@@ -28011,6 +28417,20 @@ async fn handle_miner_ws(
                             "shrink": outcome.shrink,
                             "wall_hit": outcome.wall_hit,
                             "error": outcome.error,
+                            "state": {
+                                "caught": outcome.caught,
+                                "shrink": outcome.shrink,
+                                "size": r.size,
+                                "newsize": r.size,
+                                "position": [r.posx, r.posy, r.posz],
+                                "newspawn": [r.posx, r.posy, r.posz],
+                                "goal": [r.goalx, r.goaly, r.goalz],
+                                "newgoal": [r.goalx, r.goaly, r.goalz],
+                                "growthcount": r.growthcount,
+                                "new_growthcount": r.growthcount,
+                                "movenonce": r.movenonce,
+                                "new_movenonce": r.movenonce,
+                            },
                         });
                         if outcome.caught || outcome.shrink {
                             if let Some(obj) = ack.as_object_mut() {
@@ -29417,6 +29837,94 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // HEALTH-WATCHDOG-1 (Python ae703ecb parity, diagnostic level):
+    // 5s async check + external thread heartbeat. Signals: height
+    // stuck >=180s with miners connected, peer ahead >=3 for >=120s,
+    // miner drop >=50% from peak. Action: loud [WATCHDOG] log +
+    // marker file in data_dir (hard cap 3/hour, Python L4 marker
+    // parity) — no auto-restart/exit in Rust (operator/systemd owns
+    // restart; recorded gap vs Python opt-in exit75).
+    let wd_consensus = Arc::clone(&consensus);
+    let wd_p2p = Arc::clone(&p2p);
+    let wd_hub = Arc::clone(&miner_hub);
+    let wd_data_dir = config.data_dir.clone();
+    let wd_heartbeat = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wd_hb_thread = Arc::clone(&wd_heartbeat);
+    std::thread::spawn(move || {
+        let mut last = 0u64;
+        let mut frozen_since: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let cur = wd_hb_thread.load(std::sync::atomic::Ordering::Relaxed);
+            if cur != last {
+                last = cur;
+                frozen_since = None;
+            } else if cur > 0 {
+                let since = *frozen_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > Duration::from_secs(120) {
+                    eprintln!("[WATCHDOG] async loop frozen >120s (heartbeat {cur})");
+                    frozen_since = Some(std::time::Instant::now());
+                }
+            }
+        }
+    });
+    let mut wd_shutdown = shutdown_rx.clone();
+    let wd_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut last_height = wd_consensus.height();
+        let mut height_since = std::time::Instant::now();
+        let mut peer_ahead_since: Option<std::time::Instant> = None;
+        let mut peak_miners = 0usize;
+        let mut marker_times: Vec<std::time::Instant> = Vec::new();
+        let mut tick = 0u64;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    tick += 1;
+                    wd_heartbeat.store(tick, std::sync::atomic::Ordering::Relaxed);
+                    let height = wd_consensus.height();
+                    if height != last_height {
+                        last_height = height;
+                        height_since = std::time::Instant::now();
+                    }
+                    let miners = wd_hub.active_miner_ids().len();
+                    if miners > peak_miners { peak_miners = miners; }
+                    let peer_max = wd_p2p.peer_max_height();
+                    let mut signal: Option<String> = None;
+                    if miners > 0 && height_since.elapsed() > Duration::from_secs(180) {
+                        signal = Some(format!("height stuck {height} for {}s miners={miners}", height_since.elapsed().as_secs()));
+                    }
+                    if peer_max >= height + 3 {
+                        let since = *peer_ahead_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() > Duration::from_secs(120) && signal.is_none() {
+                            signal = Some(format!("peer ahead peer_max={peer_max} height={height} for {}s", since.elapsed().as_secs()));
+                        }
+                    } else {
+                        peer_ahead_since = None;
+                    }
+                    if peak_miners >= 10 && miners * 2 < peak_miners && signal.is_none() {
+                        signal = Some(format!("miner drop peak={peak_miners} now={miners}"));
+                    }
+                    if let Some(sig) = signal {
+                        warn!("[WATCHDOG] {sig}");
+                        let now = std::time::Instant::now();
+                        marker_times.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+                        if marker_times.len() < 3 {
+                            marker_times.push(now);
+                            let marker = wd_data_dir.join("watchdog.marker");
+                            let _ = std::fs::write(&marker, format!("{sig}\nheight={height} miners={miners} peer_max={peer_max}\n"));
+                        }
+                        // Re-arm height timer so log/marker do not spam every 5s.
+                        height_since = std::time::Instant::now();
+                        peer_ahead_since = None;
+                        peak_miners = miners;
+                    }
+                }
+                _ = wd_shutdown.changed() => break,
+            }
+        }
+    });
+
     // Wait for Ctrl+C.
     tokio::signal::ctrl_c().await?;
     info!("[SHUTDOWN] signal received, stopping services...");
@@ -29429,6 +29937,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = api_task.await;
         let _ = ghost_task.await;
         let _ = prod_task.await;
+        let _ = wd_task.await;
     })
     .await;
 
