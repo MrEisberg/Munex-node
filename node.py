@@ -32931,13 +32931,17 @@ class P2PNode:
             claimed = int(claimed)
         except (TypeError, ValueError):
             return 0
-        # R24 (F1): clamp to local+101, not local — a peer
-        # more than 100 ahead must stay VISIBLE as a sync
-        # target (the gap saturates just above the snapshot
-        # threshold), or the sync loop sees best==local and
-        # never starts syncing.
-        if claimed > self.node.height + 100:
-            claimed = self.node.height + 101
+        # R24 (F1): clamp to local+threshold+1, not local — a peer
+        # far ahead must stay VISIBLE as a sync target (the gap
+        # saturates just above the snapshot threshold), or the
+        # sync loop sees best==local and never starts syncing.
+        # SNAP-WINDOW-1: FAST-SYNC-1 raised the threshold 100->200
+        # but this clamp stayed at +101, so a height learned from
+        # ping/status/blocks (not handshake) could never trigger
+        # snapshot-first and a fresh node block-synced from height
+        # 1 against a top-blocks-only seed forever.
+        if claimed > self.node.height + SNAPSHOT_SYNC_THRESHOLD:
+            claimed = self.node.height + SNAPSHOT_SYNC_THRESHOLD + 1
         else:
             claimed = max(0, claimed)
         # R50 (fork-seal): remember the highest peer height ever seen,
@@ -35260,8 +35264,26 @@ class P2PNode:
         fut = loop.create_future()
         self._pending_snapshot_requests[peer.address] = fut
         try:
-            await self._send_message(peer, MSG_GET_SNAPSHOT, b"")
-            await asyncio.wait({fut}, timeout=timeout)
+            # SNAP-WINDOW-1: same reconnect resend as snapshot
+            # history -- the seed connection often drops around a
+            # snapshot request; a one-shot request into the dead
+            # connection timed out even though the peer reconnected
+            # within seconds (connection fails, rescue never runs).
+            _sent_peer = self.peers.get(peer.address) or peer
+            await self._send_message(_sent_peer, MSG_GET_SNAPSHOT, b"")
+            _deadline = time.monotonic() + timeout
+            while not fut.done():
+                _remain = _deadline - time.monotonic()
+                if _remain <= 0:
+                    break
+                await asyncio.wait({fut}, timeout=min(2.0, _remain))
+                if fut.done():
+                    break
+                _cur_peer = self.peers.get(peer.address)
+                if _cur_peer is not None and _cur_peer is not _sent_peer:
+                    _sent_peer = _cur_peer
+                    logger.info(f"[Sync] Snapshot request resending to reconnected peer {peer.address}")
+                    await self._send_message(_cur_peer, MSG_GET_SNAPSHOT, b"")
         except Exception as e:
             logger.warning(f"[Sync] Snapshot request to {peer.address} failed: {e}")
             return None
@@ -35349,16 +35371,20 @@ class P2PNode:
         logger.warning(f"[Sync] Tip cross-check: no majority among {total} answering peers (votes={votes})")
         return None
 
-    async def _fetch_snapshot_history(self, H: int, tip: Dict, peer: EncryptedPeer) -> Optional[List[Dict]]:
+    async def _fetch_snapshot_history(self, H: int, tip: Dict, peer: EncryptedPeer,
+                                      start_override: int = None,
+                                      end_override: int = None) -> Optional[List[Dict]]:
         """R20: fetch the last SNAPSHOT_WINDOW blocks before the tip
         (H-99..H-1) that the node does not already have, 50 at a
         time via MSG_GET_BLOCKS. Verifies each block's hash
         recomputes and the phash chain links back to the tip.
         Returns the fetched blocks (sorted by id) or None on
         failure. Does NOT store them — the caller stores after
-        verifying the tip."""
-        start = max(1, H - SNAPSHOT_WINDOW + 1)
-        end = H - 1
+        verifying the tip. SNAP-WINDOW-1: start/end overrides fetch
+        an older extension window (provenance for tip parent roots)
+        with the same hash/phash verification."""
+        start = max(1, H - SNAPSHOT_WINDOW + 1) if start_override is None else max(1, int(start_override))
+        end = H - 1 if end_override is None else int(end_override)
         if end < start:
             return []
         # SNAP-FORK-1 (2026-12-26, live height 8892): fetch the
@@ -35478,7 +35504,22 @@ class P2PNode:
                 for b in blocks:
                     if isinstance(b, dict) and "id" in b:
                         fetched[int(b["id"])] = b
-                cur = chunk_end + 1
+                # SNAP-WINDOW-1: a frame-budgeted seed may trim a
+                # chunk reply to a prefix (Rust build_blocks_response
+                # halves the batch over its byte budget). The old
+                # code advanced past the whole chunk anyway, so the
+                # trimmed tail was never fetched and the window was
+                # rejected incomplete. Continue from the first
+                # missing id instead; no contiguous progress at all
+                # still fails the snapshot (never loops).
+                _cur_before = cur
+                while cur <= chunk_end and cur in fetched:
+                    cur += 1
+                if cur == _cur_before:
+                    logger.warning(f"[Sync] Snapshot history fetch [{cur},{chunk_end}] from {peer.address} made no progress ({len(blocks)} blocks) — rejecting snapshot")
+                    return None
+                if cur <= chunk_end:
+                    logger.info(f"[Sync] Snapshot history partial chunk [{_cur_before},{chunk_end}] -> got to {cur - 1}; continuing at {cur}")
         got = [fetched[i] for i in sorted(fetched.keys()) if start <= i <= end]
         if len(got) != end - start + 1:
             logger.warning("[Sync] Snapshot history: incomplete window "
@@ -35825,6 +35866,51 @@ class P2PNode:
             # not skip stored-but-unapplied blocks forever.
             await self._rollback_snapshot_added(added, replaced)
             raise
+        if not ok:
+            # SNAP-WINDOW-1: tip verify can fail only because a
+            # parent-root provenance entry (PARENT-ROOT-1 proven
+            # walk) sits before the 100-block snapshot window --
+            # the seed serves top blocks only, so a fresh node has
+            # nothing older. Fetch ONE older extension window
+            # (hash/phash verified, linked to the window start),
+            # store it, and retry the full tip verify once. Verify
+            # itself is unchanged; a still-failing tip rolls back
+            # exactly as before.
+            _win_start = max(1, H - SNAPSHOT_WINDOW + 1)
+            _ext_end = _win_start - 1
+            _ext_start = max(1, _ext_end - SNAPSHOT_WINDOW + 1)
+            if _ext_end >= 1:
+                try:
+                    logger.warning(f"[Sync] Snapshot tip {H} verify failed; fetching extension window [{_ext_start},{_ext_end}] for parent-root provenance and retrying once")
+                    _ext = await self._fetch_snapshot_history(
+                        H, tip, peer, start_override=_ext_start,
+                        end_override=_ext_end)
+                    _link_ok = bool(_ext) and (
+                        (hist and hist[0].get("phash") == _ext[-1].get("hash"))
+                        or (not hist and tip.get("phash") == _ext[-1].get("hash")))
+                    if _link_ok:
+                        for b in _ext:
+                            _bid = int(b["id"])
+                            _existing = await self.node.block_repo.get_by_id(_bid)
+                            if _existing is None:
+                                await self.node.block_repo.create(b)
+                                added.append(_bid)
+                            elif str(_existing.get("hash", "")) != str(b.get("hash", "")):
+                                replaced.setdefault(_bid, _existing)
+                                await self.node.db.execute_dml(
+                                    "DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite"
+                                    else "DELETE FROM blocks WHERE id = $1", _bid)
+                                await self.node.block_repo.create(b)
+                        ok = await asyncio.wait_for(
+                            self.node.verify_block_proof(tip, _snap_att=_snap_att),
+                            timeout=(600 if self.node.consensus._pool_is_disabled() else SNAPSHOT_TIP_VERIFY_TIMEOUT))
+                        logger.info(f"[Sync] Snapshot tip {H} verify after extension window: {'PASS' if ok else 'FAIL'}")
+                except asyncio.CancelledError:
+                    await self._rollback_snapshot_added(added, replaced)
+                    raise
+                except Exception as _ext_e:
+                    logger.warning(f"[Sync] Snapshot extension window failed: {_ext_e}")
+                    ok = False
         if not ok:
             logger.warning(f"[Sync] Snapshot sync rejected: tip block {H} failed verify_block_proof")
             await self._rollback_snapshot_added(added, replaced)
@@ -37236,6 +37322,231 @@ class MicroCoreNode:
                     return _sz
         return None
 
+    @staticmethod
+    def _proven_parent_entry(entry, maze_id, miner_id, parent_mazeroot, parent_size):
+        """Exact provenance match for a parent maze: same maze, the
+        entry's own mazeroot IS the claimed parent root, and its
+        new_size IS the parent size. Returns (seed, density, turb)
+        generation params or None. No fuzzy matching: density/size
+        must be the sealed entry's exact values."""
+        if not isinstance(entry, dict):
+            return None
+        _em = str(entry.get("maze_id") or "")
+        _en = str(entry.get("miner_id") or "")
+        if maze_id and _em and _em.lower() != str(maze_id).lower():
+            return None
+        if not _em and miner_id and _en != str(miner_id):
+            return None
+        if not _em and not _en:
+            return None
+        if str(entry.get("mazeroot") or "").lower() != str(parent_mazeroot or "").lower():
+            return None
+        if _valid_maze_size(entry.get("new_size")) != int(parent_size):
+            return None
+        _seed = entry.get("seed")
+        if not _seed or not isinstance(_seed, str):
+            return None
+        try:
+            _dens = int(entry.get("new_density"))
+            _turb = int(entry.get("turbulenceppm"))
+        except (TypeError, ValueError):
+            return None
+        return (_seed, _dens, _turb)
+
+    async def _proven_parent_params(self, maze_id, miner_id, parent_mazeroot,
+                                    parent_size, upto_id, block=None):
+        """PARENT-ROOT-1: exact parent-maze generation params from
+        sealed provenance (proven walk).
+
+        Live Rust-sealed blocks 11170/11191/11192: a growth update
+        after a ghost shrink carries parent_mazeroot/parent_size/
+        parent_turbulence from the post-shrink maze but parent_seed
+        (and usually parent_density) from the pre-shrink row, so
+        regenerating from the claimed fields never reproduces the
+        parent root and Python verify rejects the block forever;
+        snapshot rescue then rolls a fresh node back to height 1.
+        The post-shrink maze itself was sealed earlier (its shrink
+        update: mazeroot == parent_mazeroot, new_size ==
+        parent_size, exact seed/density/turbulence). This walk
+        finds that entry -- same block first, then sealed blocks
+        below upto_id (LIKE-prefiltered on the root, bounded
+        2000 blocks back) -- and the caller accepts ONLY if
+        regenerating from those exact params reproduces the
+        claimed parent root bit-for-bit. The root check is not
+        weakened: a params tuple that hashes to the claimed root
+        proves the parent maze contents regardless of which sealed
+        entry carried it. Returns (seed, density, turb, src_id)
+        or None."""
+        _root = str(parent_mazeroot or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", _root):
+            return None
+        try:
+            _psize = int(parent_size)
+            _upto = int(upto_id)
+        except (TypeError, ValueError):
+            return None
+        _cache = getattr(self, "_proven_parent_cache", None)
+        if _cache is None:
+            _cache = self._proven_parent_cache = {}
+        _ckey = (str(maze_id or miner_id or "").lower(), _root, _psize)
+        if _ckey in _cache:
+            return _cache[_ckey]
+        _found = None
+        # Same block first: a shrink sealed in this block's pending
+        # updates can be the parent of a growth later in the block.
+        if isinstance(block, dict):
+            for _src in ("maze_updates", "attestation_proof"):
+                for _e in reversed(list(block.get(_src) or [])):
+                    _p = self._proven_parent_entry(
+                        _e, maze_id, miner_id, _root, _psize)
+                    if _p is not None:
+                        _found = (_p[0], _p[1], _p[2], _upto)
+                        break
+                if _found is not None:
+                    break
+        if _found is None:
+            try:
+                if self.db.db_type == "sqlite":
+                    _rows = await self.db.fetch(
+                        "SELECT id, proof FROM blocks WHERE id < ? AND id >= ? "
+                        "AND proof LIKE ? ORDER BY id DESC LIMIT 25",
+                        _upto, max(0, _upto - 2000), f"%{_root}%")
+                else:
+                    _rows = await self.db.fetch(
+                        "SELECT id, proof FROM blocks WHERE id < $1 AND id >= $2 "
+                        "AND proof LIKE $3 ORDER BY id DESC LIMIT 25",
+                        _upto, max(0, _upto - 2000), f"%{_root}%")
+            except Exception:
+                _rows = []
+            for _r in (_rows or []):
+                try:
+                    _rp = _r.get("proof")
+                    if isinstance(_rp, str):
+                        _rp = json.loads(_rp or "{}")
+                    if not isinstance(_rp, dict):
+                        continue
+                    _bid = int(_r.get("id"))
+                except Exception:
+                    continue
+                for _src in ("maze_updates", "attestation_proof"):
+                    for _e in reversed(list(_rp.get(_src) or [])):
+                        _p = self._proven_parent_entry(
+                            _e, maze_id, miner_id, _root, _psize)
+                        if _p is not None:
+                            _found = (_p[0], _p[1], _p[2], _bid)
+                            break
+                    if _found is not None:
+                        break
+                if _found is not None:
+                    break
+        if _found is not None:
+            if len(_cache) > 512:
+                _cache.clear()
+            _cache[_ckey] = _found
+        return _found
+
+    async def _parent_maze_root_ok(self, block, maze_id, miner_id,
+                                   parent_seed, parent_size, parent_density,
+                                   parent_turbulence, parent_mazeroot):
+        """True iff the parent maze regenerates to parent_mazeroot
+        exactly -- from the claimed fields, or (PARENT-ROOT-1) from
+        sealed proven-walk params for the same root/size/maze.
+        Empty root keeps the pre-existing behaviour (no root claim
+        to check). Generation errors propagate to the caller."""
+        if not parent_mazeroot:
+            return True
+        _loop = asyncio.get_running_loop()
+        _pmaze = await self.consensus._ensure_maze_cached(
+            parent_seed, parent_size, parent_density, parent_turbulence,
+            wait_pool=True)
+        _actual = await _loop.run_in_executor(
+            self.consensus._move_executor,
+            self.consensus._calculate_maze_root, _pmaze)
+        if _actual == parent_mazeroot:
+            return True
+        _proven = await self._proven_parent_params(
+            maze_id, miner_id, parent_mazeroot, parent_size,
+            int(block.get("id", 0)) if isinstance(block, dict) else 0,
+            block=block)
+        if _proven is None:
+            return False
+        _pseed, _pdens, _pturb, _src_id = _proven
+        if (_pseed, _pdens, _pturb) == (parent_seed, parent_density,
+                                        parent_turbulence):
+            return False
+        _pmaze2 = await self.consensus._ensure_maze_cached(
+            _pseed, parent_size, _pdens, _pturb, wait_pool=True)
+        _actual2 = await _loop.run_in_executor(
+            self.consensus._move_executor,
+            self.consensus._calculate_maze_root, _pmaze2)
+        if _actual2 == parent_mazeroot:
+            logger.info(
+                f"[Verify] Block {block.get('id') if isinstance(block, dict) else '?'} "
+                f"parent maze root proven by sealed walk "
+                f"(block {_src_id}, size {parent_size}, density {_pdens}) "
+                f"for {str(miner_id)[:16]} -- claimed parent seed/density "
+                f"were stale producer fields, root exact")
+            return True
+        return False
+
+    async def _same_block_proven_prior(self, block, miner_id, maze_key,
+                                       needed_size):
+        """PARENT-ROOT-1b: proven prior size from THIS block.
+
+        Live block 11192: PC_1EFD's last sealed update is a
+        nonce-less ghost shrink 16->15, but the newest prior
+        sealed update is size 14 (the miner grew 14->15->16 in
+        this block's pending updates), so the shrink read as
+        unproven growth 14->15 and the block was rejected.
+        A same-block catch record proves the prior size exactly:
+        an attestation_proof entry for the maze (validated in
+        full by the proof loop below -- root, parent, +1 jump,
+        candidate size -- so trusting it here cannot accept a
+        block that loop would reject), or an earlier maze_update
+        growth whose new root AND parent root both regenerate
+        exactly here. Returns a proven size >= needed_size or
+        None. Bare old_size claims never count."""
+        if not isinstance(block, dict):
+            return None
+        for _pe in (block.get("attestation_proof") or []):
+            if not isinstance(_pe, dict) or _pe.get("caught_at_nonce") is None:
+                continue
+            _pm = str(_pe.get("maze_id") or "")
+            _pn = str(_pe.get("miner_id") or "")
+            if (_pm and maze_key and _pm.lower() == str(maze_key).lower()) \
+                    or (_pn and _pn == str(miner_id)):
+                _sz = _valid_maze_size(_pe.get("new_size"))
+                if _sz is not None and _sz >= int(needed_size):
+                    return int(_sz)
+        for _u in (block.get("maze_updates") or []):
+            if not isinstance(_u, dict) or _u.get("caught_at_nonce") is None:
+                continue
+            if str(_u.get("miner_id") or "") != str(miner_id):
+                continue
+            _sz = _valid_maze_size(_u.get("new_size"))
+            _psz = _valid_maze_size(_u.get("parent_size"))
+            if _sz is None or _psz is None or _sz < int(needed_size) \
+                    or _sz != _psz + 1:
+                continue
+            try:
+                _maze = await self.consensus._ensure_maze_cached(
+                    _u.get("seed", ""), _sz, _u.get("new_density", 0),
+                    _u.get("turbulenceppm", 0), wait_pool=True)
+                _root = await asyncio.get_running_loop().run_in_executor(
+                    self.consensus._move_executor,
+                    self.consensus._calculate_maze_root, _maze)
+                if _u.get("mazeroot") and _root != _u.get("mazeroot"):
+                    continue
+                if await self._parent_maze_root_ok(
+                        block, _u.get("maze_id") or maze_key, miner_id,
+                        _u.get("parent_seed", ""), _psz,
+                        _u.get("parent_density", 0),
+                        _u.get("parent_turbulence", 0),
+                        _u.get("parent_mazeroot", "")):
+                    return int(_sz)
+            except Exception:
+                continue
+        return None
 
     async def _resolve_actual_maze_size(self, att_mid, block, _proven_base=None, _snap_att=None, _reorg_mode=False, _fallback_to_min=True, _expected_size=None):
         """R29: resolve the ACTUAL size of a maze from sealed/proven state.
@@ -39009,6 +39320,13 @@ class MicroCoreNode:
                 if _valid_maze_size(_sv) is not None:
                     _prior_size = max(_prior_size, int(_sv))
             if new_size > _prior_size and update.get("caught_at_nonce") is None:
+                # PARENT-ROOT-1b: same-block catch-proven growth
+                # (live 11192 shrink-last 16->15, sealed prior 14).
+                _sb_prior = await self._same_block_proven_prior(
+                    block, mid, _maze_key, new_size)
+                if _sb_prior is not None:
+                    _prior_size = max(_prior_size, int(_sb_prior))
+            if new_size > _prior_size and update.get("caught_at_nonce") is None:
                 logger.warning(f"[Verify] Block {block['id']} grows maze {mid[:16]} ({_prior_size}->{new_size}) without a catch proof — reject")
                 return False
             caught_at_nonce = update.get("caught_at_nonce")
@@ -39042,13 +39360,12 @@ class MicroCoreNode:
                     return False
 
                 try:
-                    # R37 (F3): pool single-flight (see _ensure_maze_cached).
-                    parent_maze = await self.consensus._ensure_maze_cached(
-                        parent_seed, parent_size, parent_density, parent_turbulence, wait_pool=True)
-                    # R62: maze-root keccak off the event loop (see Edit 8 header).
-                    actual_parent_root = await asyncio.get_running_loop().run_in_executor(
-                        self.consensus._move_executor, self.consensus._calculate_maze_root, parent_maze)
-                    if parent_mazeroot and actual_parent_root != parent_mazeroot:
+                    # PARENT-ROOT-1: claimed fields first, then sealed
+                    # proven-walk params; either must regenerate the
+                    # claimed parent root exactly.
+                    if not await self._parent_maze_root_ok(
+                            block, _maze_key, mid, parent_seed, parent_size,
+                            parent_density, parent_turbulence, parent_mazeroot):
                         logger.warning(f"[Verify] Block {block['id']} parent maze root mismatch for {mid[:16]}")
                         return False
                     px, py, pz = parent_pos
@@ -39166,13 +39483,11 @@ class MicroCoreNode:
                     logger.warning(f"[Verify] Block {block['id']} attestation_proof size jump {_ppsz_v} -> {_psz} != +1 — rejected")
                     return False
                 try:
-                    # R37 (F3): pool single-flight (see _ensure_maze_cached).
-                    _pparent = await self.consensus._ensure_maze_cached(
-                        _pps, _ppsz_v, _ppd, _ppt, wait_pool=True)
-                    # R62: maze-root keccak off the event loop (see Edit 8 header).
-                    _pactual = await asyncio.get_running_loop().run_in_executor(
-                        self.consensus._move_executor, self.consensus._calculate_maze_root, _pparent)
-                    if _ppm and _pactual != _ppm:
+                    # PARENT-ROOT-1: same exact proven-walk rule as
+                    # the maze_updates loop above.
+                    if not await self._parent_maze_root_ok(
+                            block, _pe.get("maze_id"), _pe.get("miner_id") or _pmid,
+                            _pps, _ppsz_v, _ppd, _ppt, _ppm):
                         logger.warning(f"[Verify] Block {block['id']} attestation_proof parent maze root mismatch — rejected")
                         return False
                     _px, _py, _pz = _ppp
@@ -40355,6 +40670,10 @@ class MicroCoreNode:
             _rv_ok = await self.verify_block_proof(block_data)
             logger.info(f"[IMPORT] verify block {block_data.get('id')} took {time.time() - _rv0:.1f}s")
             if not _rv_ok:
+                # SNAP-WINDOW-1: record like import_blocks does, or
+                # a tip block arriving only via MSG_NEW_BLOCK never
+                # triggers the sync loop's snapshot rescue.
+                self._last_import_reject = (int(block_data.get('id', self.height)), "verify", time.time())
                 logger.warning(f"[Block] Rejected block {block_data.get('id')} – invalid proof")
                 return "rejected"
         else:
