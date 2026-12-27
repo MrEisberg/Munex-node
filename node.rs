@@ -3952,13 +3952,36 @@ impl ConsensusEngine {
             }
             let snap = dry_snap.ok_or_else(|| "failed to build post-apply dry-run snapshot".to_string())?;
             first_chk_r66 = dry_first_chk;
-            let check = crate::state::state_root_maze_case_match(
+            let mut check = crate::state::state_root_maze_case_match(
                 &snap,
                 claimed_root,
                 reward_wallet,
                 reward,
                 &dry_inserted,
+                &BTreeMap::new(),
             );
+            if !check.matched {
+                // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
+                let att_cands =
+                    crate::state::mazeatt_addition_candidates(&self.db, block, &snap);
+                if !att_cands.is_empty() {
+                    check = crate::state::state_root_maze_case_match(
+                        &snap,
+                        claimed_root,
+                        reward_wallet,
+                        reward,
+                        &dry_inserted,
+                        &att_cands,
+                    );
+                    if check.matched && check.label.contains("mazeatt-inclusion-add") {
+                        crate::state::persist_proven_mazeatts(
+                            &self.db,
+                            &att_cands,
+                            &check.snapshot,
+                        );
+                    }
+                }
+            }
             if !check.matched {
                 return Err(format!(
                     "state_root mismatch on block {block_id}: claimed={claimed_root}"
@@ -4121,13 +4144,36 @@ impl ConsensusEngine {
                 }
                 snap.insert(format!("bal:{rw_lower}"), Value::from(total));
             }
-            let check = crate::state::state_root_maze_case_match(
+            let mut check = crate::state::state_root_maze_case_match(
                 &snap,
                 claimed_root,
                 reward_wallet,
                 reward,
                 &inserted_maze_entries,
+                &BTreeMap::new(),
             );
+            if !check.matched {
+                // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
+                let att_cands =
+                    crate::state::mazeatt_addition_candidates(&self.db, block, &snap);
+                if !att_cands.is_empty() {
+                    check = crate::state::state_root_maze_case_match(
+                        &snap,
+                        claimed_root,
+                        reward_wallet,
+                        reward,
+                        &inserted_maze_entries,
+                        &att_cands,
+                    );
+                    if check.matched && check.label.contains("mazeatt-inclusion-add") {
+                        crate::state::persist_proven_mazeatts(
+                            &self.db,
+                            &att_cands,
+                            &check.snapshot,
+                        );
+                    }
+                }
+            }
             if !check.matched {
                 return Err(format!(
                     "state_root mismatch on block {block_id}: claimed={claimed_root}"
@@ -9505,6 +9551,63 @@ impl Database {
         }
         let out = map.get(maze_id).copied();
         *self.proven_scan_cache.write() = Some((upto_id, tip_hash, map));
+        out
+    }
+
+    /// STATE-ROOT-LOCAL-2: newest sealed maze_attestation (last win)
+    /// per requested maze_id in blocks with id < upto_id, scanning at
+    /// most 5000 blocks newest-first via json_extract (mismatch path
+    /// only). Returns maze_id -> snapshot mazeatt value.
+    pub fn last_maze_attestations(
+        &self,
+        want: &std::collections::HashSet<String>,
+        upto_id: u64,
+    ) -> std::collections::HashMap<String, Value> {
+        let mut out: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        if want.is_empty() {
+            return out;
+        }
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let conn = self.conn.lock();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, hash, json_extract(proof, '$.maze_attestation') FROM blocks \
+                 WHERE id < ?1 AND proof IS NOT NULL ORDER BY id DESC LIMIT 5000",
+            ) else {
+                return out;
+            };
+            let Ok(mapped) = stmt.query_map(params![upto_id as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            }) else {
+                return out;
+            };
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+        for (bid, hash, att_raw) in rows {
+            if out.len() >= want.len() {
+                break;
+            }
+            let Some(att_raw) = att_raw else { continue };
+            let Ok(att) = serde_json::from_str::<Value>(&att_raw) else {
+                continue;
+            };
+            let mid = att.get("maze_id").and_then(Value::as_str).unwrap_or("");
+            if mid.is_empty() || !want.contains(mid) || out.contains_key(mid) {
+                continue;
+            }
+            out.insert(
+                mid.to_string(),
+                serde_json::json!({
+                    "last_size": att.get("size").and_then(Value::as_i64).unwrap_or(0),
+                    "last_block": bid,
+                    "last_block_hash": hash,
+                    "pubkey": att.get("pubkey").and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or(mid),
+                }),
+            );
+        }
         out
     }
 
@@ -24890,6 +24993,7 @@ pub fn state_root_maze_case_match(
     winner_wallet: &str,
     reward: i64,
     inserted_maze_entries: &BTreeMap<String, Value>,
+    inserted_att_candidates: &BTreeMap<String, Vec<Value>>,
 ) -> CaseRootMatch {
     // SNAP-MAZE-1: producer snapshot includes maze:{id} only when its
     // local DB held the attested row; a snapshot-joined follower may
@@ -24897,7 +25001,7 @@ pub fn state_root_maze_case_match(
     // Accept exact sealed root under either inclusion of those
     // block-carried entries (values fixed by block); other keys exact.
     let base = state_root_case_match(snapshot, sealed_root, winner_wallet, reward);
-    if base.matched || inserted_maze_entries.is_empty() {
+    if base.matched || (inserted_maze_entries.is_empty() && inserted_att_candidates.is_empty()) {
         return base;
     }
     let entries: Vec<(&String, &Value)> = inserted_maze_entries.iter().collect();
@@ -24920,7 +25024,192 @@ pub fn state_root_maze_case_match(
             return CaseRootMatch { matched: true, label: format!("maze-inclusion+{}", m.label), snapshot: m.snapshot };
         }
     }
+    // STATE-ROOT-LOCAL-2 (issue #3, block 11745): block-carried ids
+    // missing BOTH maze:{id} and mazeatt:{id} in the follower
+    // snapshot -- producer held historical last-win attestation rows
+    // this follower never received. Try ADDING mazeatt candidates
+    // (per-id ordered variants from sealed history / block proof;
+    // exact sealed root still required). Uniform-rule attempts
+    // first, then single-id; bounded 256.
+    let att: Vec<(&String, &Vec<Value>)> = inserted_att_candidates
+        .iter()
+        .filter(|(id, vals)| !vals.is_empty() && !snapshot.contains_key(&format!("mazeatt:{id}")))
+        .collect();
+    if !att.is_empty() {
+        let rules = att.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        let mut attempts: Vec<Vec<(&String, &Value, bool)>> = Vec::new();
+        for ri in 0..rules {
+            for with_maze in [true, false] {
+                attempts.push(
+                    att.iter()
+                        .map(|(id, vals)| (*id, &vals[ri.min(vals.len() - 1)], with_maze))
+                        .collect(),
+                );
+            }
+        }
+        for (id, vals) in &att {
+            for val in vals.iter() {
+                attempts.push(vec![(*id, val, true)]);
+                attempts.push(vec![(*id, val, false)]);
+            }
+        }
+        for attempt in attempts.iter().take(256) {
+            let mut v = snapshot.clone();
+            for (id, val, with_maze) in attempt {
+                if *with_maze {
+                    if let Some(entry) = inserted_maze_entries.get(&format!("maze:{id}")) {
+                        v.insert(format!("maze:{id}"), entry.clone());
+                    }
+                }
+                v.insert(format!("mazeatt:{id}"), (*val).clone());
+            }
+            let m = state_root_case_match(&v, sealed_root, winner_wallet, reward);
+            if m.matched {
+                return CaseRootMatch {
+                    matched: true,
+                    label: format!("mazeatt-inclusion-add+{}", m.label),
+                    snapshot: m.snapshot,
+                };
+            }
+        }
+    }
     base
+}
+
+/// STATE-ROOT-LOCAL-2: per-id mazeatt addition candidate values for
+/// block-carried maze ids absent from the follower snapshot.
+/// Ordered: sealed-history last win, winner post value, proof
+/// variants, last-update variant. Deduped. Mismatch path only.
+pub fn mazeatt_addition_candidates(
+    db: &Database,
+    block: &Value,
+    snapshot: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Vec<Value>> {
+    let block_id = block.get("id").map(value_as_i64).unwrap_or(0);
+    let mut ids: Vec<String> = Vec::new();
+    for field in ["maze_state", "attestation_proof", "maze_updates"] {
+        if let Some(arr) = block.get(field).and_then(Value::as_array) {
+            for e in arr {
+                let mid = e
+                    .get("maze_id")
+                    .or_else(|| e.get("miner_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !mid.is_empty() && !ids.iter().any(|x| x == mid) {
+                    ids.push(mid.to_string());
+                }
+            }
+        }
+    }
+    let watt = block.get("maze_attestation").cloned().unwrap_or(Value::Null);
+    let watt_id = watt.get("maze_id").and_then(Value::as_str).unwrap_or("");
+    if !watt_id.is_empty() && !ids.iter().any(|x| x == watt_id) {
+        ids.push(watt_id.to_string());
+    }
+    let missing: Vec<String> = ids
+        .into_iter()
+        .filter(|id| !snapshot.contains_key(&format!("mazeatt:{id}")))
+        .collect();
+    if missing.is_empty() {
+        return BTreeMap::new();
+    }
+    let want: std::collections::HashSet<String> = missing.iter().cloned().collect();
+    let hist = db.last_maze_attestations(&want, block_id.max(0) as u64);
+    let block_hash = block.get("hash").and_then(Value::as_str).unwrap_or("");
+    let phash = block.get("phash").and_then(Value::as_str).unwrap_or("");
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for mid in &missing {
+        let mut vars: Vec<Value> = Vec::new();
+        if let Some(h) = hist.get(mid) {
+            vars.push(h.clone());
+        }
+        if watt_id == mid {
+            vars.push(json!({
+                "last_size": watt.get("size").map(value_as_i64).unwrap_or(0),
+                "last_block": block_id,
+                "last_block_hash": block_hash,
+                "pubkey": watt.get("pubkey").and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or(mid),
+            }));
+        }
+        if let Some(arr) = block.get("attestation_proof").and_then(Value::as_array) {
+            if let Some(pu) = arr.iter().rev().find(|e| {
+                e.get("maze_id").or_else(|| e.get("miner_id")).and_then(Value::as_str)
+                    == Some(mid.as_str())
+            }) {
+                if let Some(ns) = pu.get("new_size").map(value_as_i64) {
+                    let ph = pu.get("height").map(value_as_i64).unwrap_or(block_id);
+                    for (lb, lh) in [
+                        (ph, block_hash),
+                        (ph, phash),
+                        (block_id, block_hash),
+                        (block_id - 1, phash),
+                    ] {
+                        vars.push(json!({
+                            "last_size": ns,
+                            "last_block": lb,
+                            "last_block_hash": lh,
+                            "pubkey": mid,
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(arr) = block.get("maze_updates").and_then(Value::as_array) {
+            if let Some(uu) = arr.iter().rev().find(|e| {
+                e.get("maze_id").or_else(|| e.get("miner_id")).and_then(Value::as_str)
+                    == Some(mid.as_str())
+            }) {
+                if let Some(ns) = uu.get("new_size").map(value_as_i64) {
+                    vars.push(json!({
+                        "last_size": ns,
+                        "last_block": uu.get("height").map(value_as_i64).unwrap_or(block_id),
+                        "last_block_hash": block_hash,
+                        "pubkey": mid,
+                    }));
+                }
+            }
+        }
+        let mut ded: Vec<Value> = Vec::new();
+        for v in vars {
+            if !ded.contains(&v) {
+                ded.push(v);
+            }
+        }
+        if !ded.is_empty() {
+            out.insert(mid.clone(), ded);
+        }
+    }
+    out
+}
+
+/// STATE-ROOT-LOCAL-2: persist exact-root-proven mazeatt rows so the
+/// next snapshot includes maze + mazeatt naturally.
+pub fn persist_proven_mazeatts(
+    db: &Database,
+    candidates: &BTreeMap<String, Vec<Value>>,
+    matched_snapshot: &BTreeMap<String, Value>,
+) {
+    for mid in candidates.keys() {
+        if let Some(v) = matched_snapshot.get(&format!("mazeatt:{mid}")) {
+            let row = MazeAttestation {
+                maze_id: mid.clone(),
+                last_size: v.get("last_size").map(value_as_i64).unwrap_or(0),
+                last_block: v.get("last_block").map(value_as_i64).unwrap_or(0),
+                last_block_hash: v
+                    .get("last_block_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                pubkey: v
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or(mid)
+                    .to_string(),
+            };
+            let _ = db.upsert_maze_attestation(&row);
+        }
+    }
 }
 
 pub fn build_state_snapshot(

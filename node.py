@@ -6227,7 +6227,8 @@ async def _state_root_with_credit(db, node, block_id: int, credit_wallet: str,
 def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
                                 winner_wallet: str = "", reward: int = 0,
                                 candidate_maze_keys=(),
-                                inserted_maze_entries=None):
+                                inserted_maze_entries=None,
+                                inserted_att_candidates=None):
     """SNAP-MAZE-1: producer snapshot includes maze:{id} only when its
     local DB held the attested row; snapshot-joined follower post-apply
     snapshot includes it after _apply_maze_state creates the row.
@@ -6261,6 +6262,41 @@ def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
                 _v, sealed_root, winner_wallet, reward)
             if _ok:
                 return True, f"maze-inclusion-add+{_label}", _snap
+    # STATE-ROOT-LOCAL-2 (issue #3, block 11745): 21 block-carried
+    # maze_state ids were missing BOTH maze:{id} and mazeatt:{id} in
+    # the follower snapshot -- the producer DB held attestation rows
+    # (historical last-win rows) this follower never received, so
+    # maze-only addition could never reach the sealed root. Try
+    # ADDING mazeatt:{id} candidates too (per-id ordered value
+    # variants fixed by sealed history / block-carried proof data;
+    # exact sealed-root equality still required, balances/other
+    # keys exact). Uniform-rule attempts first (same variant index
+    # for every id), then single-id attempts; bounded.
+    _att = {str(k): list(v) for k, v in dict(inserted_att_candidates or {}).items()
+            if v and f"mazeatt:{k}" not in snapshot}
+    if _att:
+        _ids = sorted(_att)
+        _attempts = []
+        _rules = max(len(_att[i]) for i in _ids)
+        for _ri in range(_rules):
+            _attempts.append([(_i, _att[_i][min(_ri, len(_att[_i]) - 1)], True)
+                              for _i in _ids])
+            _attempts.append([(_i, _att[_i][min(_ri, len(_att[_i]) - 1)], False)
+                              for _i in _ids])
+        for _i in _ids:
+            for _val in _att[_i]:
+                _attempts.append([(_i, _val, True)])
+                _attempts.append([(_i, _val, False)])
+        for _att_list in _attempts[:256]:
+            _v = dict(snapshot)
+            for _i, _val, _with_maze in _att_list:
+                if _with_maze and f"maze:{_i}" in _ins:
+                    _v[f"maze:{_i}"] = _ins[f"maze:{_i}"]
+                _v[f"mazeatt:{_i}"] = _val
+            _ok, _label, _snap = _state_root_case_match(
+                _v, sealed_root, winner_wallet, reward)
+            if _ok:
+                return True, f"mazeatt-inclusion-add+{_label}", _snap
     keys = [k for k in dict.fromkeys(candidate_maze_keys) if k in snapshot]
     if not keys:
         return ok, label, snap
@@ -43061,6 +43097,128 @@ class MicroCoreNode:
                     _post_snap, str(block.get('state_root', '')),
                     str(block.get('reward_wallet') or ''),
                     int(block.get('reward', 0) or 0), _cand_maze_keys, _ins_maze)
+                _att_missing = []
+                if not _case_ok:
+                    # STATE-ROOT-LOCAL-2: block-carried ids with no
+                    # local mazeatt row may still have producer
+                    # attestation rows (historical last-win). Build
+                    # per-id candidate values from sealed history
+                    # (newest maze_attestation win below this block)
+                    # plus block-carried proof variants, then retry
+                    # exact-root acceptance. Mismatch path only.
+                    _att_ids = []
+                    for _src in (block.get("maze_state") or [],
+                                 block.get("attestation_proof") or [],
+                                 block.get("maze_updates") or []):
+                        for _e in _src:
+                            if isinstance(_e, dict) and (_e.get("maze_id") or _e.get("miner_id")):
+                                _att_ids.append(str(_e.get("maze_id") or _e.get("miner_id")))
+                    _watt = block.get("maze_attestation") or {}
+                    if isinstance(_watt, dict) and _watt.get("maze_id"):
+                        _att_ids.append(str(_watt["maze_id"]))
+                    _att_missing = [i for i in dict.fromkeys(_att_ids)
+                                    if f"mazeatt:{i}" not in _post_snap]
+                    if _att_missing:
+                        _hist = {}
+                        try:
+                            _want = set(_att_missing)
+                            _hrows = await self.db.fetch(
+                                "SELECT id, hash, json_extract(proof, '$.maze_attestation') AS att FROM blocks WHERE id < ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 5000"
+                                if self.db.db_type == "sqlite" else
+                                "SELECT id, hash, proof->'maze_attestation' AS att FROM blocks WHERE id < $1 AND proof IS NOT NULL ORDER BY id DESC LIMIT 5000",
+                                int(block['id']))
+                            for _hr in (_hrows or []):
+                                if not _want:
+                                    break
+                                _ha = _hr.get("att")
+                                if isinstance(_ha, str):
+                                    try:
+                                        _ha = json.loads(_ha or "null")
+                                    except Exception:
+                                        continue
+                                if not isinstance(_ha, dict):
+                                    continue
+                                _hm = str(_ha.get("maze_id") or "")
+                                if _hm in _want:
+                                    _hist[_hm] = {
+                                        "last_size": int(_ha.get("size", 0) or 0),
+                                        "last_block": int(_hr.get("id", 0) or 0),
+                                        "last_block_hash": str(_hr.get("hash", "") or ""),
+                                        "pubkey": str(_ha.get("pubkey", "") or _hm),
+                                    }
+                                    _want.discard(_hm)
+                        except Exception as _he:
+                            logger.warning(f"[Block] mazeatt history walk failed: {_he}")
+                        _proof_by_id = {}
+                        for _pu in (block.get("attestation_proof") or []):
+                            if isinstance(_pu, dict) and (_pu.get("maze_id") or _pu.get("miner_id")):
+                                _proof_by_id[str(_pu.get("maze_id") or _pu.get("miner_id"))] = _pu
+                        _upd_by_id = {}
+                        for _uu in (block.get("maze_updates") or []):
+                            if isinstance(_uu, dict) and (_uu.get("maze_id") or _uu.get("miner_id")):
+                                _upd_by_id[str(_uu.get("maze_id") or _uu.get("miner_id"))] = _uu
+                        _ins_att = {}
+                        for _mid in _att_missing:
+                            _vars = []
+                            if _mid in _hist:
+                                _vars.append(_hist[_mid])
+                            if isinstance(_watt, dict) and str(_watt.get("maze_id") or "") == _mid:
+                                _vars.append({"last_size": int(_watt.get("size", 0) or 0),
+                                              "last_block": int(block['id']),
+                                              "last_block_hash": str(block.get('hash', '') or ''),
+                                              "pubkey": str(_watt.get("pubkey", "") or _mid)})
+                            _pu = _proof_by_id.get(_mid)
+                            if isinstance(_pu, dict) and _pu.get("new_size") is not None:
+                                _ph = int(_pu.get("height", block['id']) or block['id'])
+                                for _lb, _lh in ((_ph, str(block.get('hash', '') or '')),
+                                                 (_ph, str(block.get('phash', '') or '')),
+                                                 (int(block['id']), str(block.get('hash', '') or '')),
+                                                 (int(block['id']) - 1, str(block.get('phash', '') or ''))):
+                                    _vars.append({"last_size": int(_pu["new_size"]),
+                                                  "last_block": _lb,
+                                                  "last_block_hash": _lh,
+                                                  "pubkey": _mid})
+                            _uu = _upd_by_id.get(_mid)
+                            if isinstance(_uu, dict) and _uu.get("new_size") is not None:
+                                _vars.append({"last_size": int(_uu["new_size"]),
+                                              "last_block": int(_uu.get("height", block['id']) or block['id']),
+                                              "last_block_hash": str(block.get('hash', '') or ''),
+                                              "pubkey": _mid})
+                            _seen = set()
+                            _ded = []
+                            for _v in _vars:
+                                _vk = json.dumps(_v, sort_keys=True)
+                                if _vk not in _seen:
+                                    _seen.add(_vk)
+                                    _ded.append(_v)
+                            if _ded:
+                                _ins_att[_mid] = _ded
+                        if _ins_att:
+                            _case_ok, _case_label, _case_snap = await _cpu(
+                                _state_root_maze_case_match,
+                                _post_snap, str(block.get('state_root', '')),
+                                str(block.get('reward_wallet') or ''),
+                                int(block.get('reward', 0) or 0), _cand_maze_keys,
+                                _ins_maze, _ins_att)
+                            if _case_ok and "mazeatt-inclusion-add" in _case_label:
+                                # Exact root proved these attestation
+                                # rows are producer state; persist them
+                                # so the next snapshot includes maze +
+                                # mazeatt naturally instead of relying
+                                # on addition acceptance every block.
+                                for _mid in _att_missing:
+                                    _pv = _case_snap.get(f"mazeatt:{_mid}")
+                                    if isinstance(_pv, dict):
+                                        try:
+                                            await self.maze_attestation_repo.upsert({
+                                                "maze_id": _mid,
+                                                "last_size": int(_pv.get("last_size", 0) or 0),
+                                                "last_block": int(_pv.get("last_block", 0) or 0),
+                                                "last_block_hash": str(_pv.get("last_block_hash", "") or ""),
+                                                "pubkey": str(_pv.get("pubkey", "") or _mid),
+                                            })
+                                        except Exception as _pe:
+                                            logger.warning(f"[Block] proven mazeatt persist failed for {_mid[:16]}: {_pe}")
                 if _case_ok:
                     _post_root = str(block.get('state_root', ''))
                 if _case_ok and _case_label != "as-is":
