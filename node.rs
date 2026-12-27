@@ -72,10 +72,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use tracing::info;
@@ -86,7 +87,9 @@ use crate::db::Database;
 use crate::mempool::Mempool;
 use crate::p2p::{HealthTracker, MinerHub, P2pManager};
 use crate::seed::SeedManager;
+use crate::crypto::constant_time_eq;
 use crate::types::{CHAIN_ID, SUBS, VERSION};
+use crate::ws_server::{json_rpc_handler, WsAppState};
 
 #[derive(Clone)]
 pub struct ApiAppState {
@@ -103,6 +106,8 @@ pub struct ApiAppState {
 pub fn build_api_router(state: ApiAppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/stats", get(health_handler))
+        .route("/rpc", post(api_rpc_handler))
         .route("/healthz", get(health_handler))
         .route("/status", get(status_handler))
         .route("/peers", get(peers_handler))
@@ -144,12 +149,63 @@ pub async fn run_api_server(
     info!("[API] listening on http://{addr} (/health, /status, /peers, /miners, /blocks, /seed, /metrics)");
 
     let router = build_api_router(state);
-    axum::serve(listener, router)
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
         })
         .await
         .map_err(|e| format!("api server error: {e}"))
+}
+
+/// Python parity: JSON-RPC lives on :8085/rpc (proxy worker posts
+/// there with the seed bearer token). It only existed on :8080 in
+/// Rust, so every proxied RPC failed even before the loopback bind.
+/// Gate mirrors Python _rpc_remote_authorized: loopback trusted
+/// (unless rpc_trust_loopback=false), non-loopback needs the
+/// configured bearer token, no token configured = remote denied.
+async fn api_rpc_handler(
+    State(state): State<ApiAppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let loopback_ok = addr.ip().is_loopback() && state.config.node.rpc_trust_loopback;
+    let want = state.config.node.rpc_token.trim();
+    let bearer_ok = !want.is_empty()
+        && headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                let v = v.trim();
+                v.get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                    .map(|_| v[7..].trim())
+            })
+            .map(|got| constant_time_eq(got.as_bytes(), want.as_bytes()))
+            .unwrap_or(false);
+    if !loopback_ok && !bearer_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"success": false, "error": "Unauthorized: non-loopback clients must present the configured bearer token"})),
+        )
+            .into_response();
+    }
+    let ws_state = WsAppState {
+        config: state.config.clone(),
+        db: state.db.clone(),
+        consensus: state.consensus.clone(),
+        mempool: state.mempool.clone(),
+        p2p: state.p2p.clone(),
+        miner_hub: state.miner_hub.clone(),
+        health: state.health.clone(),
+        seed: state.seed.clone(),
+    };
+    json_rpc_handler(State(ws_state), axum::Json(req))
+        .await
+        .into_response()
 }
 
 async fn health_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
@@ -590,12 +646,22 @@ use std::path::{Path, PathBuf};
 
 // --- CLI Arguments --------------------------------------------------------
 
+pub fn is_loopback_bind_value(value: &str) -> bool {
+    let v = value.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if matches!(v.as_str(), "localhost" | "ip6-localhost" | "ipv6-localhost") {
+        return true;
+    }
+    v.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
     version = crate::types::VERSION,
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
+
 pub struct CliArgs {
     /// Run with full seed-node enhancements (high max_peers >= 256, hot snapshot cache, peer directory).
     #[arg(long, default_value_t = false)]
@@ -971,6 +1037,7 @@ impl NodeConfig {
             let yaml_val = parse_yaml_to_json(&text)
                 .map_err(|e| format!("failed to parse YAML {}: {e}", config_path.display()))?;
             cfg.apply_yaml_value(&yaml_val);
+            cfg.migrate_loopback_binds();
         }
 
         // Apply CLI overrides
@@ -1179,6 +1246,31 @@ impl NodeConfig {
             genesis_path,
             config_path,
             wallet_password: None,
+        }
+    }
+
+    /// R68 parity: config.yaml is node-written; a stale loopback bind
+    /// from an older default (or a Python-era config) must not strand
+    /// the API/WS/P2P listeners on 127.0.0.1. That silently broke the
+    /// registry probe (:8085/health), proxy RPC (:8085/rpc) and peer
+    /// crawl while miners on :8080 kept sealing. Migrate in memory on
+    /// every load (file untouched, no hand edit needed); explicit CLI
+    /// bind overrides are applied after this and are respected.
+    /// Remote RPC stays behind the bearer-token gate on :8085/rpc.
+    fn migrate_loopback_binds(&mut self) {
+        for (key, slot) in [
+            ("rpc_bind_ip", &mut self.node.rpc_bind_ip),
+            ("ws_bind_ip", &mut self.node.ws_bind_ip),
+            ("bind_ip", &mut self.node.bind_ip),
+        ] {
+            if is_loopback_bind_value(slot) {
+                eprintln!(
+                    "[CONFIG] node.{key} was {slot:?} (loopback only) in config.yaml; \
+                     migrated to 0.0.0.0 automatically so the listener is reachable \
+                     from the network. Remote RPC still requires the bearer token."
+                );
+                *slot = "0.0.0.0".to_string();
+            }
         }
     }
 
@@ -1854,6 +1946,20 @@ fn unquote_yaml(s: &str) -> String {
     t.to_string()
 }
 
+#[cfg(test)]
+mod loopback_bind_tests {
+    use super::is_loopback_bind_value;
+    #[test]
+    fn loopback_values_migrate() {
+        for v in ["127.0.0.1", "127.0.0.53", "::1", "[::1]", "localhost", " LOCALHOST "] {
+            assert!(is_loopback_bind_value(v), "{v}");
+        }
+        for v in ["0.0.0.0", "::", "62.83.173.198", "192.168.1.5", "", "example.com"] {
+            assert!(!is_loopback_bind_value(v), "{v}");
+        }
+    }
+}
+
 }
 pub mod consensus {
 //! Munex `64.3-PoSW` (`CHAIN_ID = 6621`) consensus engine:
@@ -2196,6 +2302,149 @@ pub fn select_spawn(
     (x as i32, y as i32, z as i32)
 }
 
+/// TRAPPED-MAZE-1 self-heal, mirroring Python `_load_or_create_maze`:
+/// returns `Some((spawn, goal))` only when the current pos/goal cannot
+/// be mined (out of bounds, inside a wall, pos == goal, or no BFS path
+/// pos -> goal). Relocation is deterministic from the maze seed
+/// (`_select_spawn` keeps an open prev pos, else the seeded open cell;
+/// `_select_open_cell` picks the seeded goal excluding spawn), and the
+/// result is verified to have a path: on a disconnected maze the goal
+/// falls back to the farthest cell reachable from spawn, so a repaired
+/// miner always has a route. Committed fields (seed, size, density,
+/// turbulence, growthcount, movenonce) are never touched here; only
+/// local pos/goal move, exactly as Python's heal.
+pub fn repair_spawn_goal(
+    maze: &MazeData,
+    pos: (i32, i32, i32),
+    goal: (i32, i32, i32),
+    seed_bytes: &[u8],
+) -> Option<((i32, i32, i32), (i32, i32, i32))> {
+    let pos_ok = maze.is_open(pos.0, pos.1, pos.2);
+    let goal_ok = maze.is_open(goal.0, goal.1, goal.2);
+    if pos_ok && goal_ok && pos != goal {
+        let p = (pos.0 as usize, pos.1 as usize, pos.2 as usize);
+        let g = (goal.0 as usize, goal.1 as usize, goal.2 as usize);
+        if maze.bfs_path(p, g).is_some() {
+            return None;
+        }
+    }
+    let size = maze.size as i32;
+    let prev = if pos.0 >= 0 && pos.1 >= 0 && pos.2 >= 0 && pos.0 < size && pos.1 < size && pos.2 < size {
+        Some(pos)
+    } else {
+        None
+    };
+    let spawn = select_spawn(maze, prev, seed_bytes);
+    let mut new_goal = select_open_cell(maze, seed_bytes, Some(spawn));
+    let sp = (spawn.0 as usize, spawn.1 as usize, spawn.2 as usize);
+    let reachable = |g: (i32, i32, i32)| {
+        g != spawn
+            && maze.is_open(g.0, g.1, g.2)
+            && maze
+                .bfs_path(sp, (g.0 as usize, g.1 as usize, g.2 as usize))
+                .is_some()
+    };
+    if !reachable(new_goal) {
+        // Disconnected maze (generation guarantees this cannot happen;
+        // belt-and-braces for imported rows): farthest reachable cell.
+        let dist = maze.bfs_distances(sp);
+        let s = maze.size;
+        let mut best: Option<(i32, (i32, i32, i32))> = None;
+        for (idx, &d) in dist.iter().enumerate() {
+            if d <= 0 {
+                continue;
+            }
+            let cell = (
+                (idx % s) as i32,
+                ((idx / s) % s) as i32,
+                (idx / (s * s)) as i32,
+            );
+            if best.map_or(true, |(bd, _)| d > bd) {
+                best = Some((d, cell));
+            }
+        }
+        new_goal = best.map(|(_, c)| c)?;
+    }
+    Some((spawn, new_goal))
+}
+
+/// Outcome of `repair_maze_row`: `changed` = row was mutated and must
+/// be persisted; `relocated` = pos/goal moved, so a miner acting on the
+/// old coordinates must resync before its next move is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MazeRepair {
+    pub changed: bool,
+    pub relocated: bool,
+}
+
+/// Repair one maze row against its generated maze: bounds/walled/
+/// no-path pos+goal relocation, ghost reset (missing/OOB/walled/on
+/// miner or goal at size > 5, cleared at size 5), empty mazeroot
+/// filled from the generated maze (snapshot/sync rows carry ""), and
+/// size clamped to the generated maze. Seed/density/turbulence/
+/// growthcount/movenonce/minerid/maze_id are preserved verbatim.
+pub fn repair_maze_row(row: &mut MazeRow, maze: &MazeData) -> MazeRepair {
+    let mut changed = false;
+    let mut relocated = false;
+    if row.size != maze.size as i64 {
+        row.size = maze.size as i64;
+        changed = true;
+    }
+    let seed_bytes = hex::decode(&row.seed).unwrap_or_else(|_| keccak256(row.seed.as_bytes()).to_vec());
+    let pos = (row.posx, row.posy, row.posz);
+    let goal = (row.goalx, row.goaly, row.goalz);
+    if let Some((spawn, new_goal)) = repair_spawn_goal(maze, pos, goal, &seed_bytes) {
+        if spawn != pos || new_goal != goal {
+            relocated = true;
+        }
+        row.posx = spawn.0;
+        row.posy = spawn.1;
+        row.posz = spawn.2;
+        row.goalx = new_goal.0;
+        row.goaly = new_goal.1;
+        row.goalz = new_goal.2;
+        changed = true;
+    }
+    let pos = (row.posx, row.posy, row.posz);
+    let goal = (row.goalx, row.goaly, row.goalz);
+    if maze.size <= MIN_MAZE_SIZE {
+        if row.ghost_tuple().is_some() {
+            row.set_ghost(None);
+            changed = true;
+        }
+    } else {
+        let ghost_bad = match row.ghost_tuple() {
+            None => true,
+            Some(g) => !maze.is_open(g.0, g.1, g.2) || g == pos || g == goal,
+        };
+        if ghost_bad {
+            let maxc = (maze.size - 1) as i32;
+            let corners = [(0, 0, 0), (maxc, maxc, maxc), (maxc, 0, 0), (0, maxc, maxc)];
+            let pick = corners
+                .iter()
+                .copied()
+                .find(|&c| c != pos && c != goal && maze.is_open(c.0, c.1, c.2))
+                .or_else(|| {
+                    maze.open_cells()
+                        .into_iter()
+                        .map(|(x, y, z)| (x as i32, y as i32, z as i32))
+                        .find(|&c| c != pos && c != goal)
+                });
+            if let Some(g) = pick {
+                if row.ghost_tuple() != Some(g) {
+                    row.set_ghost(Some(g));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if row.mazeroot.is_empty() {
+        row.mazeroot = maze.root_hex.clone();
+        changed = true;
+    }
+    MazeRepair { changed, relocated }
+}
+
 pub fn derive_expected_miner_prefix(att_pub: &str) -> Result<String, String> {
     let addr = pubkey_to_address(att_pub)?;
     let hash = sha256_hex(format!("{addr}_mcx_miner").as_bytes());
@@ -2302,6 +2551,8 @@ pub struct GhostTickOutcome {
     pub walldensityppm: i64,
     pub turbulenceppm: i64,
     pub movenonce: i64,
+    pub growthcount: i64,
+    pub repaired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2349,6 +2600,8 @@ pub struct ConsensusEngine {
     ghost_step_nonce: Mutex<HashMap<String, i64>>,
     r64_ghost_acc2: Mutex<HashMap<String, u32>>,
     goal_flee_cooldown: Mutex<HashMap<String, i64>>,
+    goal_prev_pos: Mutex<HashMap<String, (i32, i32, i32)>>,
+    goal_recent: Mutex<HashMap<String, VecDeque<(i32, i32, i32)>>>,
     sealed_walls: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
     maze_visited: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
     hot_mazes: RwLock<HashMap<String, (MazeRow, bool)>>,
@@ -2393,6 +2646,8 @@ impl ConsensusEngine {
             ghost_step_nonce: Mutex::new(HashMap::new()),
             r64_ghost_acc2: Mutex::new(HashMap::new()),
             goal_flee_cooldown: Mutex::new(HashMap::new()),
+            goal_prev_pos: Mutex::new(HashMap::new()),
+            goal_recent: Mutex::new(HashMap::new()),
             sealed_walls: Mutex::new(HashMap::new()),
             maze_visited: Mutex::new(HashMap::new()),
             hot_mazes: RwLock::new(HashMap::new()),
@@ -3937,19 +4192,120 @@ impl ConsensusEngine {
 
     // --- Miner Maze Init, Moves, Wall PoW, Ghost Chase --------------------
 
+    /// TRAPPED-MAZE-1: generate the row's maze, repair bounds/walled/
+    /// no-path pos+goal (plus ghost/empty-root), persist + hot-cache
+    /// when changed. Caller must hold the per-maze lock (or be the
+    /// register path, which takes it in `ensure_miner_maze`).
+    pub fn repair_row_persist(&self, row: &mut MazeRow) -> Result<MazeRepair, String> {
+        let size = valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE);
+        let density = row.walldensityppm.clamp(0, 1_000_000) as u32;
+        let turb = row.turbulenceppm.clamp(0, 1_000_000) as u32;
+        let maze = self
+            .maze_cache
+            .get_or_generate(&row.seed, size, density, turb)?;
+        let old_pos = (row.posx, row.posy, row.posz);
+        let old_goal = (row.goalx, row.goaly, row.goalz);
+        let repair = repair_maze_row(row, &maze);
+        if repair.changed {
+            row.updatedat = unix_now_f64();
+            self.db.upsert_maze(row)?;
+            self.hot_mazes
+                .write()
+                .insert(row.maze_id.clone(), (row.clone(), false));
+            if repair.relocated {
+                info!(
+                    "[MAZE-SELF-HEAL] {} pos {:?} -> ({},{},{}) goal {:?} -> ({},{},{}) size {}",
+                    row.maze_id,
+                    old_pos,
+                    row.posx,
+                    row.posy,
+                    row.posz,
+                    old_goal,
+                    row.goalx,
+                    row.goaly,
+                    row.goalz,
+                    row.size
+                );
+            }
+        }
+        Ok(repair)
+    }
+
+    /// Seal a ghost-shrink into pending maze_updates (Python appends on
+    /// every shrink: move inline/wall/direct and tick). Without this,
+    /// followers keep the stale size/seed and later hand the miner a
+    /// walled/no-path row. Also resets the ghost step gate so owed
+    /// pre-shrink steps cannot double-count onto the new maze.
+    fn append_shrink_update(&self, old: &MazeRow, new: &MazeRow) {
+        let upd = PendingMazeUpdate {
+            maze_id: new.maze_id.clone(),
+            miner_id: old.minerid.clone(),
+            height: self.height(),
+            old_size: old.size,
+            new_size: new.size,
+            old_density: old.walldensityppm,
+            new_density: new.walldensityppm,
+            seed: new.seed.clone(),
+            mazeroot: new.mazeroot.clone(),
+            goal: [new.goalx, new.goaly, new.goalz],
+            spawn: [new.posx, new.posy, new.posz],
+            turbulenceppm: new.turbulenceppm,
+            caught_at_nonce: None,
+            extra: Default::default(),
+        };
+        if let Ok(upd_json) = serde_json::to_string(&upd) {
+            let _ = self.db.put_pending_maze_update(
+                self.height() as i64 + 1,
+                &old.minerid,
+                &upd_json,
+            );
+            let _ = self.db.upsert_maze_proof(
+                &new.maze_id,
+                new.size,
+                &upd_json,
+                self.height() as i64,
+            );
+        }
+        let mut q = self.pending_maze_updates.lock();
+        q.push_back(upd);
+        while q.len() > 1024 {
+            q.pop_front();
+        }
+        drop(q);
+        self.ghost_step_nonce
+            .lock()
+            .insert(new.maze_id.clone(), new.movenonce);
+        self.r64_ghost_acc2.lock().remove(&new.maze_id);
+        self.goal_prev_pos.lock().remove(&new.maze_id);
+        self.goal_recent.lock().remove(&new.maze_id);
+    }
+
     pub fn ensure_miner_maze(&self, miner_id: &str, maze_id: &str) -> Result<MazeRow, String> {
-        if let Some(existing) = self.get_maze_hot_or_db(miner_id, maze_id)? {
+        if let Some(mut existing) = self.get_maze_hot_or_db(miner_id, maze_id)? {
+            // Register/state self-heal (Python `_load_or_create_maze`):
+            // synced rows routinely carry walled/OOB/no-path pos/goal.
+            let lock = self.lock_for_maze(maze_id);
+            let _guard = lock.lock();
+            if let Some(fresh) = self.get_maze_hot_or_db(miner_id, maze_id)? {
+                existing = fresh;
+            }
+            self.repair_row_persist(&mut existing)?;
             return Ok(existing);
         }
+        // Python new maze: size 5, MIN_WALL_DENSITY_PPM, turb 0,
+        // seed keccak(b"MCXPOGSEEDV1" + maze_id), seeded random spawn.
         let sz = MIN_MAZE_SIZE;
-        let density = BASE_DENSITY_PPM;
+        let density = MIN_WALL_DENSITY_PPM;
         let turb = 0u32;
-        let seed_bytes = keccak256(format!("MCXINITV1|{maze_id}|{miner_id}").as_bytes());
+        let mut seed_pre = Vec::with_capacity(12 + maze_id.len());
+        seed_pre.extend_from_slice(b"MCXPOGSEEDV1");
+        seed_pre.extend_from_slice(maze_id.as_bytes());
+        let seed_bytes = keccak256(&seed_pre);
         let seed_hex = hex::encode(seed_bytes);
         let maze = self
             .maze_cache
             .get_or_generate(&seed_hex, sz, density, turb)?;
-        let spawn = select_spawn(&maze, Some((0, 0, 0)), &seed_bytes);
+        let spawn = select_spawn(&maze, None, &seed_bytes);
         let goal = select_open_cell(&maze, &seed_bytes, Some(spawn));
         let now = unix_now_f64();
         let row = MazeRow {
@@ -4071,6 +4427,97 @@ impl ConsensusEngine {
         Ok(Some(updated))
     }
 
+    /// Python `_maybe_flee_goal`: target = a farthest-from-miner open
+    /// cell (recent targets excluded, pool index `move_nonce % len`),
+    /// goal steps to the open neighbour minimising BFS distance to the
+    /// target, never onto the miner, never back to the previous goal.
+    fn maybe_flee_goal(
+        &self,
+        row: &MazeRow,
+        maze: &MazeData,
+        move_nonce: u64,
+    ) -> Option<(i32, i32, i32)> {
+        let size = maze.size;
+        let pos = (row.posx, row.posy, row.posz);
+        let goal = (row.goalx, row.goaly, row.goalz);
+        if pos.0 < 0 || pos.1 < 0 || pos.2 < 0 {
+            return None;
+        }
+        let dist = maze.bfs_distances((pos.0 as usize, pos.1 as usize, pos.2 as usize));
+        let mut pool: Vec<(i32, i32, i32)> = Vec::new();
+        let mut best_d = -1i32;
+        for (idx, &d) in dist.iter().enumerate() {
+            if d <= 0 {
+                continue;
+            }
+            let cell = (
+                (idx % size) as i32,
+                ((idx / size) % size) as i32,
+                (idx / (size * size)) as i32,
+            );
+            if d > best_d {
+                best_d = d;
+                pool.clear();
+                pool.push(cell);
+            } else if d == best_d {
+                pool.push(cell);
+            }
+        }
+        if pool.is_empty() {
+            return None;
+        }
+        let recent: Vec<(i32, i32, i32)> = self
+            .goal_recent
+            .lock()
+            .get(&row.maze_id)
+            .map(|dq| dq.iter().copied().collect())
+            .unwrap_or_default();
+        let fresh: Vec<(i32, i32, i32)> =
+            pool.iter().copied().filter(|c| !recent.contains(c)).collect();
+        let choices = if fresh.is_empty() { &pool } else { &fresh };
+        let target = choices[(move_nonce as usize) % choices.len()];
+        if goal == target {
+            return None;
+        }
+        let tdist = maze.bfs_distances((target.0 as usize, target.1 as usize, target.2 as usize));
+        let prev_goal = self.goal_prev_pos.lock().get(&row.maze_id).copied();
+        let mut best: Option<(i32, (i32, i32, i32))> = None;
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            let n = (goal.0 + dx, goal.1 + dy, goal.2 + dz);
+            if n == pos || Some(n) == prev_goal {
+                continue;
+            }
+            if !maze.is_open(n.0, n.1, n.2) {
+                continue;
+            }
+            let d = tdist[(n.2 as usize) * size * size + (n.1 as usize) * size + n.0 as usize];
+            if d < 0 {
+                continue;
+            }
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, n));
+            }
+        }
+        let (_, next_goal) = best?;
+        self.goal_prev_pos
+            .lock()
+            .insert(row.maze_id.clone(), goal);
+        let mut rec = self.goal_recent.lock();
+        let dq = rec.entry(row.maze_id.clone()).or_default();
+        dq.push_back(target);
+        while dq.len() > 4 {
+            dq.pop_front();
+        }
+        Some(next_goal)
+    }
+
     pub fn process_move(
         &self,
         miner_id: &str,
@@ -4169,6 +4616,35 @@ impl ConsensusEngine {
             });
         }
 
+        // TRAPPED-MAZE-1: repair walled/OOB/no-path pos+goal before the
+        // move is applied (Python `_load_or_create_maze` heal on the
+        // move path). A relocation invalidates the direction the miner
+        // planned from its old position, so the nonce is NOT consumed
+        // and the miner resyncs from the repaired maze in the reply.
+        let repair = self.repair_row_persist(&mut row)?;
+        if repair.relocated {
+            return Ok(MoveOutcome {
+                accepted: false,
+                reason: "Maze repaired; resync".to_string(),
+                response: json!({
+                    "type": "error",
+                    "code": "maze_repaired",
+                    "message": "Maze repaired; resync",
+                    "movenonce": row.movenonce,
+                    "position": [row.posx, row.posy, row.posz],
+                    "goal": [row.goalx, row.goaly, row.goalz],
+                    "ghost": row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
+                    "size": row.size,
+                    "growthcount": row.growthcount,
+                    "seed": row.seed,
+                    "mazeroot": row.mazeroot,
+                    "walldensityppm": row.walldensityppm,
+                    "turbulenceppm": row.turbulenceppm,
+                }),
+                gossip_payload: None,
+            });
+        }
+
         // Check pending wall PoW
         {
             let mut pow_map = self.pending_pow.lock();
@@ -4259,8 +4735,10 @@ impl ConsensusEngine {
                             let new_gpos = (last.0 as i32, last.1 as i32, last.2 as i32);
                             row.set_ghost(Some(new_gpos));
                             if adv.contains(&spos_u) {
+                                let old_row = row.clone();
                                 if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
                                     row = restarted;
+                                    self.append_shrink_update(&old_row, &row);
                                 }
                             }
                         }
@@ -4268,6 +4746,9 @@ impl ConsensusEngine {
                 }
             }
             self.db.upsert_maze(&row)?;
+            self.hot_mazes
+                .write()
+                .insert(row.maze_id.clone(), (row.clone(), false));
             let ghost_json = row.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
             return Ok(MoveOutcome {
                 accepted: false,
@@ -4278,9 +4759,13 @@ impl ConsensusEngine {
                     "difficulty": difficulty,
                     "ghost": ghost_json,
                     "position": [row.posx, row.posy, row.posz],
+                    "goal": [row.goalx, row.goaly, row.goalz],
                     "size": row.size,
                     "movenonce": row.movenonce,
                     "growthcount": row.growthcount,
+                    "mazeroot": row.mazeroot,
+                    "walldensityppm": row.walldensityppm,
+                    "turbulenceppm": row.turbulenceppm,
                 }),
                 gossip_payload: None,
             });
@@ -4439,15 +4924,135 @@ impl ConsensusEngine {
             self.ghost_step_nonce.lock().insert(row.maze_id.clone(), row.movenonce);
         } else {
             // Check direct collision with ghost
+            let mut ghost_shrunk = false;
             if let Some(gpos) = row.ghost_tuple() {
                 if gpos == (nx, ny, nz) && gpos != (row.goalx, row.goaly, row.goalz) {
+                    let old_row = row.clone();
                     if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
                         row = restarted;
+                        ghost_shrunk = true;
+                        self.append_shrink_update(&old_row, &row);
                         if let Some(obj) = response.as_object_mut() {
                             obj.insert("ghost_caught".to_string(), Value::Bool(true));
                             obj.insert("size".to_string(), Value::from(row.size));
                             obj.insert("position".to_string(), json!([row.posx, row.posy, row.posz]));
                             obj.insert("goal".to_string(), json!([row.goalx, row.goaly, row.goalz]));
+                        }
+                    }
+                }
+            }
+            if !ghost_shrunk {
+                // Python goal flee: every max(5, 2*size) moves the goal
+                // steps toward a farthest-from-miner target.
+                let flee_period = (2 * size).max(5) as u64;
+                if move_nonce % flee_period == 0 {
+                    if let Some(new_goal) = self.maybe_flee_goal(&row, &maze, move_nonce) {
+                        if new_goal != (row.goalx, row.goaly, row.goalz)
+                            && new_goal != (nx, ny, nz)
+                        {
+                            row.goalx = new_goal.0;
+                            row.goaly = new_goal.1;
+                            row.goalz = new_goal.2;
+                            if let Some(obj) = response.as_object_mut() {
+                                obj.insert("goal_moved".to_string(), Value::Bool(true));
+                                obj.insert(
+                                    "goal".to_string(),
+                                    json!([new_goal.0, new_goal.1, new_goal.2]),
+                                );
+                            }
+                        }
+                    }
+                }
+                // Python R64 inline ghost advance: every 5th move, owed
+                // steps from the ghost_step_nonce gate at the exact
+                // size-scaled half-step rate, uncapped. The 3s tick is
+                // only a backstop and shares the same gate, so steps
+                // are never double-counted.
+                if move_nonce % 5 == 0 {
+                    if let Some(gpos) = row.ghost_tuple() {
+                        if gpos != (row.goalx, row.goaly, row.goalz) && size > MIN_MAZE_SIZE {
+                            let gate = {
+                                let mut g = self.ghost_step_nonce.lock();
+                                *g.entry(row.maze_id.clone())
+                                    .or_insert((move_nonce as i64 - 5).max(0))
+                            };
+                            let delta = (move_nonce as i64 - gate).max(0) as u64;
+                            if delta > 0 {
+                                let half = r64_ghost_avg_half_steps(
+                                    size,
+                                    row.growthcount.max(0) as u64,
+                                ) as u64;
+                                let (steps, rem) = {
+                                    let acc = *self
+                                        .r64_ghost_acc2
+                                        .lock()
+                                        .get(&row.maze_id)
+                                        .unwrap_or(&0) as u64;
+                                    let total = acc + delta * half;
+                                    ((total / 2) as usize, (total % 2) as u32)
+                                };
+                                let gpos_u = (
+                                    gpos.0.max(0) as usize,
+                                    gpos.1.max(0) as usize,
+                                    gpos.2.max(0) as usize,
+                                );
+                                let spos_u = (nx as usize, ny as usize, nz as usize);
+                                if steps > 0 {
+                                    if let Some(path) = maze.bfs_path(gpos_u, spos_u) {
+                                        // Commit acc/gate only with a path
+                                        // (Python peek/commit).
+                                        self.r64_ghost_acc2
+                                            .lock()
+                                            .insert(row.maze_id.clone(), rem);
+                                        self.ghost_step_nonce
+                                            .lock()
+                                            .insert(row.maze_id.clone(), move_nonce as i64);
+                                        if !path.is_empty() {
+                                            let adv = &path[..steps.min(path.len())];
+                                            let last = *adv.last().unwrap();
+                                            row.set_ghost(Some((
+                                                last.0 as i32,
+                                                last.1 as i32,
+                                                last.2 as i32,
+                                            )));
+                                            if adv.contains(&spos_u) {
+                                                let old_row = row.clone();
+                                                if let Some(restarted) =
+                                                    self.restart_on_ghost_catch(&row, size)?
+                                                {
+                                                    row = restarted;
+                                                    self.append_shrink_update(&old_row, &row);
+                                                    if let Some(obj) = response.as_object_mut() {
+                                                        obj.insert(
+                                                            "ghost_caught".to_string(),
+                                                            Value::Bool(true),
+                                                        );
+                                                        obj.insert(
+                                                            "size".to_string(),
+                                                            Value::from(row.size),
+                                                        );
+                                                        obj.insert(
+                                                            "position".to_string(),
+                                                            json!([row.posx, row.posy, row.posz]),
+                                                        );
+                                                        obj.insert(
+                                                            "goal".to_string(),
+                                                            json!([row.goalx, row.goaly, row.goalz]),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.r64_ghost_acc2
+                                        .lock()
+                                        .insert(row.maze_id.clone(), rem);
+                                    self.ghost_step_nonce
+                                        .lock()
+                                        .insert(row.maze_id.clone(), move_nonce as i64);
+                                }
+                            }
                         }
                     }
                 }
@@ -4696,6 +5301,21 @@ impl ConsensusEngine {
             return Err("Maze not owned by signer".to_string());
         }
 
+        // TRAPPED-MAZE-1: repair before applying any batched move; a
+        // relocation resyncs via the shrink-style ack (full maze).
+        if self.repair_row_persist(&mut row)?.relocated {
+            return Ok(BatchMoveOutcome {
+                accepted: 0,
+                total: moves.len(),
+                row,
+                caught: false,
+                shrink: true,
+                wall_hit: None,
+                error: Some("maze_repaired".to_string()),
+                gossip_payload: None,
+            });
+        }
+
         // Size guard: reject stale pipelined batches immediately after ghost shrink/growth.
         if expected_size.is_some_and(|es| es > 0 && es as i64 != row.size) {
             return Ok(BatchMoveOutcome {
@@ -4937,11 +5557,13 @@ impl ConsensusEngine {
                                 let new_gpos = (last.0 as i32, last.1 as i32, last.2 as i32);
                                 row.set_ghost(Some(new_gpos));
                                 if adv.contains(&spos_u) {
+                                    let old_row = row.clone();
                                     if let Some(restarted) =
                                         self.restart_on_ghost_catch(&row, size)?
                                     {
                                         row = restarted;
                                         shrink = true;
+                                        self.append_shrink_update(&old_row, &row);
                                     }
                                 }
                             }
@@ -5115,9 +5737,11 @@ impl ConsensusEngine {
 
             if let Some(gpos) = row.ghost_tuple() {
                 if gpos == (nx, ny, nz) && gpos != (row.goalx, row.goaly, row.goalz) {
+                    let old_row = row.clone();
                     if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
                         row = restarted;
                         shrink = true;
+                        self.append_shrink_update(&old_row, &row);
                         break;
                     }
                 }
@@ -5341,6 +5965,34 @@ impl ConsensusEngine {
             if mz.size <= MIN_MAZE_SIZE as i64 {
                 continue;
             }
+            // TRAPPED-MAZE-1: heal walled/no-path rows on the tick too;
+            // a relocation resyncs the miner and skips this ghost step.
+            match self.repair_row_persist(&mut mz) {
+                Ok(repair) if repair.relocated => {
+                    self.ghost_step_nonce
+                        .lock()
+                        .insert(mz.maze_id.clone(), mz.movenonce);
+                    outcomes.push(GhostTickOutcome {
+                        miner_id: mz.minerid.clone(),
+                        maze_id: mz.maze_id.clone(),
+                        caught: false,
+                        old_size: mz.size,
+                        new_size: mz.size,
+                        ghost: mz.ghost_tuple(),
+                        position: (mz.posx, mz.posy, mz.posz),
+                        goal: (mz.goalx, mz.goaly, mz.goalz),
+                        seed: mz.seed.clone(),
+                        mazeroot: mz.mazeroot.clone(),
+                        walldensityppm: mz.walldensityppm,
+                        turbulenceppm: mz.turbulenceppm,
+                        movenonce: mz.movenonce,
+                        growthcount: mz.growthcount,
+                        repaired: true,
+                    });
+                    continue;
+                }
+                _ => {}
+            }
             let Some(gpos) = mz.ghost_tuple() else {
                 continue;
             };
@@ -5386,9 +6038,11 @@ impl ConsensusEngine {
             let mut caught = false;
 
             if adv.contains(&mpos_u) {
+                let old_row = mz.clone();
                 if let Ok(Some(restarted)) = self.restart_on_ghost_catch(&mz, sz) {
                     mz = restarted;
                     caught = true;
+                    self.append_shrink_update(&old_row, &mz);
                 }
             } else {
                 mz.set_ghost(Some(new_gpos));
@@ -5414,6 +6068,8 @@ impl ConsensusEngine {
                 walldensityppm: mz.walldensityppm,
                 turbulenceppm: mz.turbulenceppm,
                 movenonce: mz.movenonce,
+                growthcount: mz.growthcount,
+                repaired: false,
             });
         }
         outcomes
@@ -6905,7 +7561,7 @@ use crate::pg::{PgBackend, SqlVal};
 use crate::types::{
     FinalityCheckpoint, MazeAttestation, MazeProofRow, MazeRow, MinerRow, PeerBanRow,
     RichListEntry, RichListResponse, StateSnapshotRow, TokenRow, Transaction, TransactionReceipt,
-    ACTIVE_MINER_WINDOW_BLOCKS, BLOCK_PROOF_KEYS, MIN_MAZE_SIZE, SCHEMA_VERSION,
+    ACTIVE_MINER_WINDOW_BLOCKS, BLOCK_PROOF_KEYS, MIN_MAZE_SIZE, SCHEMA_VERSION, SUBS,
 };
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -7765,6 +8421,103 @@ impl Database {
             out.push(r.map_err(|e| format!("get_blocks_range row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Python get_blocks page: newest-first light rows
+    /// {height,timestamp,miners(count),reward(whole MCX),hash}.
+    pub fn get_blocks_page_desc(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool), String> {
+        let conn = self.conn.lock();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, miners, hash, reward FROM blocks \
+                 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| format!("get_blocks_page_desc prepare failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], |row| {
+                let id: i64 = row.get(0)?;
+                let ts: f64 = row.get(1)?;
+                let miners_raw: String =
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let hash: String = row.get(3)?;
+                let reward: i64 = row.get(4)?;
+                let miners = if miners_raw.is_empty() {
+                    0
+                } else {
+                    miners_raw.split(',').filter(|s| !s.is_empty()).count()
+                };
+                Ok(serde_json::json!({
+                    "height": id,
+                    "timestamp": ts,
+                    "miners": miners,
+                    "reward": reward / SUBS as i64,
+                    "hash": hash,
+                }))
+            })
+            .map_err(|e| format!("get_blocks_page_desc query failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("get_blocks_page_desc row failed: {e}"))?);
+        }
+        let has_more = (offset + limit) < total.max(0) as usize;
+        Ok((out, has_more))
+    }
+
+    /// Python _miner_history_points: per bucket of `bucket` blocks,
+    /// {t: last ts, height: last id, miners: unique maze_updates
+    /// miner_ids in bucket}. Full scan; callers run it blocking.
+    pub fn miner_history_points(&self, bucket: u64) -> Result<Vec<Value>, String> {
+        let bucket = bucket.clamp(10, 1000) as i64;
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, json_extract(proof, '$.maze_updates') \
+                 FROM blocks ORDER BY id",
+            )
+            .map_err(|e| format!("miner_history prepare failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("miner_history query failed: {e}"))?;
+        let mut buckets: BTreeMap<i64, (std::collections::HashSet<String>, f64, i64)> =
+            BTreeMap::new();
+        for r in rows {
+            let (id, ts, mu) = r.map_err(|e| format!("miner_history row failed: {e}"))?;
+            let ent = buckets.entry(id / bucket).or_default();
+            if let Some(mu) = mu {
+                if let Ok(Value::Array(updates)) = serde_json::from_str::<Value>(&mu) {
+                    for u in updates {
+                        if let Some(mid) = u.get("miner_id").and_then(Value::as_str) {
+                            if !mid.is_empty() {
+                                ent.0.insert(mid.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if id >= ent.2 {
+                ent.1 = ts;
+                ent.2 = id;
+            }
+        }
+        Ok(buckets
+            .into_values()
+            .map(|(ids, ts, h)| {
+                serde_json::json!({ "t": ts, "height": h, "miners": ids.len() })
+            })
+            .collect())
     }
 
     pub fn get_recent_timestamps(&self, up_to_id: u64, count: usize) -> Result<Vec<f64>, String> {
@@ -11481,6 +12234,18 @@ fn wall_keeps_connected(
     }
 
     loop {
+        // TRAPPED-MAZE-1: a root whose frontier exhausts first is NOT
+        // proof of disconnection. Its cells are tagged, so its own
+        // expansion stops at cells another root already claimed, while
+        // that other root may still be expanding toward this root's
+        // tagged cells and merge on contact. Returning false here
+        // rejected walls Python's exact articulation test keeps, so
+        // the Rust maze/root diverged from the Python/miner-drawn maze
+        // for the same (seed,size,density): synced pos/goal could sit
+        // in walls of the Rust maze. Only when a full round pops
+        // nothing (every remaining component exhausted, still >1
+        // component) is the candidate an articulation point.
+        let mut progressed = false;
         for r in 0..nbr_len {
             if parent[r] != r {
                 continue;
@@ -11496,11 +12261,9 @@ fn wall_keeps_connected(
             }
             let (m, cur) = match popped {
                 Some(v) => v,
-                None => {
-                    grid[c] = 0;
-                    return false;
-                }
+                None => continue,
             };
+            progressed = true;
 
             let my_root = uf_find(&mut parent, m);
             let my_tag = s_shifted | (my_root as u32);
@@ -11541,6 +12304,10 @@ fn wall_keeps_connected(
             expand!(cur + p);
             expand!(cur - p2);
             expand!(cur + p2);
+        }
+        if !progressed {
+            grid[c] = 0;
+            return false;
         }
     }
 }
@@ -11829,6 +12596,56 @@ impl MazeData {
             }
         }
         out
+    }
+
+    /// Python R54 sparse wire form: open cells as `[x, y, z]` triples in
+    /// z/y/x scan order (`_open_list_from_sparse`). PC, ESP (streaming
+    /// sparse parser) and web miners all rebuild the dense maze from
+    /// this; it is the only maze form Python node.py sends.
+    pub fn open_list(&self) -> Vec<[usize; 3]> {
+        self.open_cells()
+            .into_iter()
+            .map(|(x, y, z)| [x, y, z])
+            .collect()
+    }
+
+    /// BFS distances from `start` over open cells, flat-indexed like
+    /// `flat`; -1 = unreachable/wall. Exact `DIRS_3D` neighbour order.
+    pub fn bfs_distances(&self, start: (usize, usize, usize)) -> Vec<i32> {
+        let s = self.size;
+        let mut dist = vec![-1i32; s * s * s];
+        if start.0 >= s || start.1 >= s || start.2 >= s || self.is_wall(start.0, start.1, start.2) {
+            return dist;
+        }
+        let s2 = s * s;
+        let src = start.2 * s2 + start.1 * s + start.0;
+        dist[src] = 0;
+        let mut q = VecDeque::new();
+        q.push_back(src);
+        let sm1 = s - 1;
+        while let Some(c) = q.pop_front() {
+            let cz = c / s2;
+            let rem = c - cz * s2;
+            let cy = rem / s;
+            let cx = rem - cy * s;
+            let d = dist[c] + 1;
+            macro_rules! step {
+                ($n:expr) => {{
+                    let n = $n;
+                    if dist[n] < 0 && self.flat[n] == 0 {
+                        dist[n] = d;
+                        q.push_back(n);
+                    }
+                }};
+            }
+            if cx < sm1 { step!(c + 1); }
+            if cx > 0 { step!(c - 1); }
+            if cy < sm1 { step!(c + s); }
+            if cy > 0 { step!(c - s); }
+            if cz < sm1 { step!(c + s2); }
+            if cz > 0 { step!(c - s2); }
+        }
+        dist
     }
 
     pub fn dense_bool_grid(&self) -> Vec<Vec<Vec<bool>>> {
@@ -25833,6 +26650,12 @@ fn value_as_u64(v: &Value) -> Option<u64> {
     }
 }
 
+/// Python R54 sparse wire form `{"open": [[x,y,z],...], "size": N}` —
+/// the only maze form Python node.py sends, and the form the ESP
+/// streaming sparse parser, PC `_maze_from_wire` and web
+/// `mcxMazeFromWire` all rebuild from. (The dense bool grid Rust used
+/// to send is accepted by PC/web but is not the Python contract, and
+/// sending both would break the ESP first-`"maze"`-key scan.)
 fn build_maze_grid_json(state: &WsAppState, maze: &MazeRow) -> Value {
     let sz = maze.size.max(5) as usize;
     let dens = maze.walldensityppm.max(0) as u32;
@@ -25842,9 +26665,65 @@ fn build_maze_grid_json(state: &WsAppState, maze: &MazeRow) -> Value {
         .maze_cache
         .get_or_generate(&maze.seed, sz, dens, turb)
     {
-        Ok(md) => serde_json::to_value(md.dense_bool_grid()).unwrap_or(Value::Null),
+        Ok(md) => json!({
+            "open": md.open_list(),
+            "size": md.size,
+        }),
         Err(_) => Value::Null,
     }
+}
+
+/// Insert the maze body into a payload object: compact CTM clients get
+/// `maze_bits_b64`, everyone else the Python sparse `maze.open` form.
+fn insert_maze_wire(
+    state: &WsAppState,
+    obj: &mut serde_json::Map<String, Value>,
+    maze: &MazeRow,
+    compact: bool,
+) {
+    if compact {
+        if let Some(b64) = build_maze_bits_b64(state, maze) {
+            obj.insert("maze_bits_b64".to_string(), Value::String(b64));
+        }
+    } else {
+        obj.insert("maze".to_string(), build_maze_grid_json(state, maze));
+    }
+}
+
+/// Every density/turb/root/seed alias the miners read, on every maze
+/// payload. PC/ESP/web self-draw key off `density_ppm`+`turb_ppm` in
+/// maze_init/ack and `walldensityppm`+`turbulenceppm`+`mazeroot` in
+/// maze_state; a missing key silently defaults density to 500000 and
+/// the self-drawn maze/root mismatches (trapped/no-path symptom).
+fn insert_maze_aliases(obj: &mut serde_json::Map<String, Value>, maze: &MazeRow) {
+    obj.insert("seed".to_string(), Value::String(maze.seed.clone()));
+    obj.insert("seed_hex".to_string(), Value::String(maze.seed.clone()));
+    obj.insert("density_ppm".to_string(), Value::from(maze.walldensityppm));
+    obj.insert(
+        "wall_density_ppm".to_string(),
+        Value::from(maze.walldensityppm),
+    );
+    obj.insert(
+        "walldensityppm".to_string(),
+        Value::from(maze.walldensityppm),
+    );
+    obj.insert("turb_ppm".to_string(), Value::from(maze.turbulenceppm));
+    obj.insert(
+        "turbulence_ppm".to_string(),
+        Value::from(maze.turbulenceppm),
+    );
+    obj.insert(
+        "turbulenceppm".to_string(),
+        Value::from(maze.turbulenceppm),
+    );
+    obj.insert(
+        "maze_root".to_string(),
+        Value::String(maze.mazeroot.clone()),
+    );
+    obj.insert(
+        "mazeroot".to_string(),
+        Value::String(maze.mazeroot.clone()),
+    );
 }
 
 fn build_maze_bits_b64(state: &WsAppState, maze: &MazeRow) -> Option<String> {
@@ -25987,13 +26866,14 @@ fn build_maze_init_payload(
         "nonce": nonce,
     });
     if let Some(obj) = payload.as_object_mut() {
-        if compact {
-            if let Some(b64) = build_maze_bits_b64(state, maze) {
-                obj.insert("maze_bits_b64".to_string(), Value::String(b64));
-            }
-        } else {
-            obj.insert("maze".to_string(), build_maze_grid_json(state, maze));
-        }
+        // density_ppm/turb_ppm are what PC/ESP/web self-draw reads in
+        // maze_init; without them density defaults to 500000.
+        insert_maze_aliases(obj, maze);
+        obj.insert("max_path_length".to_string(), Value::from(1_000_000_000i64));
+        obj.insert("step_interval".to_string(), Value::from(0.0));
+        obj.insert("required_knowledge".to_string(), Value::from(10));
+        obj.insert("sealed_walls".to_string(), json!([]));
+        insert_maze_wire(state, obj, maze, compact);
     }
     payload
 }
@@ -26004,33 +26884,30 @@ fn build_maze_state_payload(
     height: u64,
     compact: bool,
 ) -> Value {
+    // Python maze_state ghost falls back to [0,0,0], never null.
     let ghost_json = match maze.ghost_tuple() {
         Some((gx, gy, gz)) => json!([gx, gy, gz]),
-        None => Value::Null,
+        None => json!([0, 0, 0]),
     };
     let mut st_obj = json!({
+        "miner_id": maze.minerid,
+        "maze_id": maze.maze_id,
         "size": maze.size,
         "start": [maze.posx, maze.posy, maze.posz],
         "position": [maze.posx, maze.posy, maze.posz],
         "goal": [maze.goalx, maze.goaly, maze.goalz],
         "ghost": ghost_json,
         "movenonce": maze.movenonce,
+        "move_nonce": maze.movenonce,
         "growthcount": maze.growthcount,
-        "maze_root": maze.mazeroot,
-        "seed": maze.seed,
-        "seed_hex": maze.seed,
-        "density_ppm": maze.walldensityppm,
-        "turb_ppm": maze.turbulenceppm,
         "difficulty": 1.0,
+        "sealed_walls": [],
     });
     if let Some(obj) = st_obj.as_object_mut() {
-        if compact {
-            if let Some(b64) = build_maze_bits_b64(state, maze) {
-                obj.insert("maze_bits_b64".to_string(), Value::String(b64));
-            }
-        } else {
-            obj.insert("maze".to_string(), build_maze_grid_json(state, maze));
-        }
+        // walldensityppm/turbulenceppm/mazeroot are what PC/ESP
+        // self-draw reads in maze_state.
+        insert_maze_aliases(obj, maze);
+        insert_maze_wire(state, obj, maze, compact);
     }
     json!({
         "type": "maze_state",
@@ -26297,34 +27174,11 @@ async fn handle_miner_ws(
                                 });
                                 if outcome.caught || outcome.shrink {
                                     if let Some(obj) = ack.as_object_mut() {
-                                        if ctm_compact {
-                                            if let Some(b64) = build_maze_bits_b64(&state, r) {
-                                                obj.insert(
-                                                    "maze_bits_b64".to_string(),
-                                                    Value::String(b64),
-                                                );
-                                            }
-                                        } else {
-                                            obj.insert(
-                                                "maze".to_string(),
-                                                build_maze_grid_json(&state, r),
-                                            );
-                                        }
+                                        insert_maze_wire(&state, obj, r, ctm_compact);
+                                        insert_maze_aliases(obj, r);
                                         obj.insert(
-                                            "seed_hex".to_string(),
-                                            Value::String(r.seed.clone()),
-                                        );
-                                        obj.insert(
-                                            "density_ppm".to_string(),
-                                            json!(r.walldensityppm),
-                                        );
-                                        obj.insert(
-                                            "turb_ppm".to_string(),
-                                            json!(r.turbulenceppm),
-                                        );
-                                        obj.insert(
-                                            "maze_root".to_string(),
-                                            Value::String(r.mazeroot.clone()),
+                                            "start".to_string(),
+                                            json!([r.posx, r.posy, r.posz]),
                                         );
                                     }
                                 }
@@ -26747,11 +27601,13 @@ async fn handle_miner_ws(
                     send_val(&out_tx, &json!({"type": "error", "message": "Not registered"}));
                     continue;
                 }
+                // ensure_miner_maze self-heals walled/OOB/no-path rows;
+                // the db-first-row path must go through it too.
                 let maze = if !mzid.is_empty() {
                     state.consensus.ensure_miner_maze(&mid, &mzid)
                 } else if let Ok(ms) = state.db.get_mazes_by_miner(&mid) {
                     if let Some(first) = ms.into_iter().next() {
-                        Ok(first)
+                        state.consensus.ensure_miner_maze(&mid, &first.maze_id)
                     } else {
                         Err("No maze found".to_string())
                     }
@@ -26883,6 +27739,17 @@ async fn handle_miner_ws(
                             state_obj.insert("shrink".to_string(), json!(ghost_caught));
                             state_obj.insert("size".to_string(), json!(size));
                             state_obj.insert("growthcount".to_string(), json!(growthcount));
+                            if !new_goal.is_null() {
+                                state_obj.insert("goal".to_string(), new_goal.clone());
+                            }
+                            if outcome
+                                .response
+                                .get("goal_moved")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                state_obj.insert("goal_moved".to_string(), json!(true));
+                            }
                             if !ghost.is_null() {
                                 state_obj.insert("ghost".to_string(), ghost.clone());
                             }
@@ -26916,29 +27783,8 @@ async fn handle_miner_ws(
                                     let start_arr = json!([cur_row.posx, cur_row.posy, cur_row.posz]);
                                     let goal_arr = json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]);
                                     if let Some(obj) = ack.as_object_mut() {
-                                        if ctm_compact {
-                                            if let Some(b64) = build_maze_bits_b64(&state, &cur_row) {
-                                                obj.insert("maze_bits_b64".to_string(), Value::String(b64));
-                                            }
-                                        } else {
-                                            obj.insert("maze".to_string(), build_maze_grid_json(&state, &cur_row));
-                                        }
-                                        obj.insert(
-                                            "maze_root".to_string(),
-                                            Value::String(cur_row.mazeroot),
-                                        );
-                                        obj.insert(
-                                            "seed_hex".to_string(),
-                                            Value::String(cur_row.seed),
-                                        );
-                                        obj.insert(
-                                            "density_ppm".to_string(),
-                                            json!(cur_row.walldensityppm),
-                                        );
-                                        obj.insert(
-                                            "turb_ppm".to_string(),
-                                            json!(cur_row.turbulenceppm),
-                                        );
+                                        insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                        insert_maze_aliases(obj, &cur_row);
                                         obj.insert("size".to_string(), json!(cur_row.size));
                                         obj.insert("start".to_string(), start_arr.clone());
                                         obj.insert("goal".to_string(), goal_arr.clone());
@@ -26971,16 +27817,63 @@ async fn handle_miner_ws(
                                 .unwrap_or_else(|| json!(outcome.reason));
                             let mn = outcome.response.get("movenonce").cloned().unwrap_or(Value::Null);
                             let pos = outcome.response.get("position").cloned().unwrap_or(Value::Null);
-                            send_val(
-                                &out_tx,
-                                &json!({
-                                    "type": "maze_move_ack",
-                                    "success": false,
-                                    "message": msg,
-                                    "movenonce": mn,
-                                    "start": pos,
-                                }),
-                            );
+                            let code = outcome
+                                .response
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let mut ack = json!({
+                                "type": "maze_move_ack",
+                                "success": false,
+                                "message": msg,
+                                "code": code,
+                                "movenonce": mn,
+                                "start": pos.clone(),
+                                "position": pos,
+                                "goal": outcome.response.get("goal").cloned().unwrap_or(Value::Null),
+                                "ghost": outcome.response.get("ghost").cloned().unwrap_or(Value::Null),
+                                "size": outcome.response.get("size").cloned().unwrap_or(Value::Null),
+                                "growthcount": outcome.response.get("growthcount").cloned().unwrap_or(Value::Null),
+                            });
+                            // TRAPPED-MAZE-1 resync: repaired row ships
+                            // with the full maze so the miner redraws
+                            // from the healed spawn/goal immediately.
+                            if code == "maze_repaired" {
+                                if let Ok(Some(cur_row)) =
+                                    state.consensus.get_maze_hot_or_db(
+                                        bound_miner_id.as_deref().unwrap_or(""),
+                                        bound_maze_id.as_deref().unwrap_or(""),
+                                    )
+                                {
+                                    if let Some(obj) = ack.as_object_mut() {
+                                        insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                        insert_maze_aliases(obj, &cur_row);
+                                        obj.insert(
+                                            "start".to_string(),
+                                            json!([cur_row.posx, cur_row.posy, cur_row.posz]),
+                                        );
+                                        obj.insert(
+                                            "position".to_string(),
+                                            json!([cur_row.posx, cur_row.posy, cur_row.posz]),
+                                        );
+                                        obj.insert(
+                                            "goal".to_string(),
+                                            json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]),
+                                        );
+                                        obj.insert("size".to_string(), json!(cur_row.size));
+                                        obj.insert(
+                                            "growthcount".to_string(),
+                                            json!(cur_row.growthcount),
+                                        );
+                                        obj.insert(
+                                            "movenonce".to_string(),
+                                            json!(cur_row.movenonce),
+                                        );
+                                    }
+                                }
+                            }
+                            send_val(&out_tx, &ack);
                         } else {
                             send_val(&out_tx, &outcome.response);
                         }
@@ -27121,25 +28014,11 @@ async fn handle_miner_ws(
                         });
                         if outcome.caught || outcome.shrink {
                             if let Some(obj) = ack.as_object_mut() {
-                                if ctm_compact {
-                                    if let Some(b64) = build_maze_bits_b64(&state, r) {
-                                        obj.insert(
-                                            "maze_bits_b64".to_string(),
-                                            Value::String(b64),
-                                        );
-                                    }
-                                } else {
-                                    obj.insert(
-                                        "maze".to_string(),
-                                        build_maze_grid_json(&state, r),
-                                    );
-                                }
-                                obj.insert("seed_hex".to_string(), Value::String(r.seed.clone()));
-                                obj.insert("density_ppm".to_string(), json!(r.walldensityppm));
-                                obj.insert("turb_ppm".to_string(), json!(r.turbulenceppm));
+                                insert_maze_wire(&state, obj, r, ctm_compact);
+                                insert_maze_aliases(obj, r);
                                 obj.insert(
-                                    "maze_root".to_string(),
-                                    Value::String(r.mazeroot.clone()),
+                                    "start".to_string(),
+                                    json!([r.posx, r.posy, r.posz]),
                                 );
                             }
                         }
@@ -27207,14 +28086,12 @@ async fn handle_miner_ws(
                                 obj.insert("size".to_string(), json!(cur_row.size));
                                 obj.insert("movenonce".to_string(), json!(cur_row.movenonce));
                                 obj.insert("growthcount".to_string(), json!(cur_row.growthcount));
-                                if ctm_compact {
-                                    if let Some(b64) = build_maze_bits_b64(&state, &cur_row) {
-                                        obj.insert("maze_bits_b64".to_string(), Value::String(b64));
-                                    }
-                                } else {
-                                    let grid = build_maze_grid_json(&state, &cur_row);
-                                    obj.insert("maze".to_string(), grid);
-                                }
+                                insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                insert_maze_aliases(obj, &cur_row);
+                                obj.insert(
+                                    "start".to_string(),
+                                    json!([cur_row.posx, cur_row.posy, cur_row.posz]),
+                                );
                             }
                         }
                         send_val(&out_tx, &reply);
@@ -27326,6 +28203,7 @@ async fn handle_miner_ws(
                         let mut v = serde_json::to_value(resp).unwrap_or_else(|_| json!({}));
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert("type".to_string(), json!("rich_list"));
+                            obj.insert("height".to_string(), json!(state.consensus.height()));
                         }
                         send_val(&out_tx, &v);
                     }
@@ -27336,20 +28214,35 @@ async fn handle_miner_ws(
             }
 
             "get_miners" => {
-                let miners = state.db.get_all_miners().unwrap_or_default();
+                // Python parity: wallet filter, else active-only
+                // (active=1, not banned), rewards in whole MCX,
+                // cap 1000 with truncated flag. Cache/explorer sort
+                // by last_ping and count this list.
+                let wallet_q = val.get("wallet").and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let miners = match wallet_q {
+                    Some(w) => state.db.get_miners_by_wallet(w).unwrap_or_default(),
+                    None => state.db.get_all_miners().unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.active && m.banned_until < unix_now_f64())
+                        .collect(),
+                };
                 let active_ids = state.miner_hub.active_miner_ids();
+                let truncated = miners.len() > 1000;
                 let list: Vec<Value> = miners
                     .into_iter()
+                    .take(1000)
                     .map(|m| {
                         let is_online = active_ids.contains(&m.miner_id);
                         json!({
                             "miner_id": m.miner_id,
                             "wallet": m.wallet,
                             "blocks": m.blocks,
-                            "rewards": m.rewards,
+                            "rewards": m.rewards / SUBS as i64,
                             "maze_wins": m.maze_wins,
                             "active": m.active || is_online,
                             "online": is_online,
+                            "uptime": m.uptime,
                             "last_ping": m.last_ping,
                             "version": m.version,
                         })
@@ -27362,17 +28255,28 @@ async fn handle_miner_ws(
                         "count": list.len(),
                         "active": active_ids.len(),
                         "miners": list,
+                        "truncated": truncated,
                     }),
                 );
             }
 
             "get_status" => {
+                // Python shape {type:"status",data:{height,peers,
+                // miners,version}} — explorer/cache read m.data.
+                // Flat fields kept for any Rust-era client.
                 let h = state.consensus.height();
                 let peers = state.p2p.peer_count();
+                let miners_active = state.miner_hub.active_count();
                 send_val(
                     &out_tx,
                     &json!({
                         "type": "status",
+                        "data": {
+                            "height": h,
+                            "peers": peers,
+                            "miners": miners_active,
+                            "version": VERSION,
+                        },
                         "version": VERSION,
                         "chain_id": CHAIN_ID,
                         "height": h,
@@ -27380,7 +28284,8 @@ async fn handle_miner_ws(
                         "last_hash": state.consensus.last_hash(),
                         "peers": peers,
                         "peer_max_height": state.p2p.peer_max_height(),
-                        "miners_active": state.miner_hub.active_count(),
+                        "miners": miners_active,
+                        "miners_active": miners_active,
                         "mempool": state.mempool.len(),
                         "producing": state.consensus.producing_enabled(),
                         "seed_mode": state.config.seed_mode,
@@ -27413,29 +28318,59 @@ async fn handle_miner_ws(
             }
 
             "get_blocks" => {
-                let start = val
-                    .get("start")
-                    .or_else(|| val.get("from"))
+                // Python semantics (explorer/cache): limit/offset page
+                // newest-first, light rows, {data:{blocks,has_more}}.
+                // Explicit start/from keeps the Rust ascending range
+                // (full rows) for any client using it.
+                let limit = val.get("limit").and_then(value_as_u64)
+                    .unwrap_or(10).clamp(1, 500) as usize;
+                if let Some(start) = val.get("start").or_else(|| val.get("from"))
                     .and_then(value_as_u64)
-                    .unwrap_or(0);
-                let limit = val
-                    .get("limit")
-                    .and_then(value_as_u64)
-                    .unwrap_or(50)
-                    .clamp(1, 200) as usize;
-                let blocks = state
-                    .db
-                    .get_blocks_range(start, start.saturating_add(limit as u64).saturating_sub(1), limit)
-                    .unwrap_or_default();
-                send_val(
-                    &out_tx,
-                    &json!({
+                {
+                    let blocks = state.db.get_blocks_range(
+                        start,
+                        start.saturating_add(limit as u64).saturating_sub(1),
+                        limit,
+                    ).unwrap_or_default();
+                    send_val(&out_tx, &json!({
                         "type": "blocks",
                         "start": start,
                         "count": blocks.len(),
                         "blocks": blocks,
-                    }),
-                );
+                        "data": { "blocks": blocks, "has_more": false },
+                    }));
+                } else {
+                    let offset = val.get("offset").and_then(value_as_u64)
+                        .unwrap_or(0) as usize;
+                    let (blocks, has_more) = state.db
+                        .get_blocks_page_desc(limit, offset)
+                        .unwrap_or_default();
+                    send_val(&out_tx, &json!({
+                        "type": "blocks",
+                        "count": blocks.len(),
+                        "blocks": blocks,
+                        "data": { "blocks": blocks, "has_more": has_more },
+                    }));
+                }
+            }
+
+            "get_miner_history" => {
+                // Was missing entirely: cache/explorer waited out the
+                // full timeout and the graph never advanced.
+                let bucket = val.get("bucket").and_then(value_as_u64)
+                    .unwrap_or(100).clamp(10, 1000) as u64;
+                let db = state.db.clone();
+                let points = tokio::task::spawn_blocking(move || {
+                    db.miner_history_points(bucket)
+                }).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+                send_val(&out_tx, &json!({
+                    "type": "miner_history",
+                    "data": {
+                        "points": points,
+                        "bucket": bucket,
+                        "definition": "unique miners in block maze_updates per bucket",
+                    },
+                }));
             }
 
             "get_fee" => {
@@ -27491,9 +28426,27 @@ async fn handle_miner_ws(
             }
 
             "get_transactions" => {
-                let limit = val.get("limit").and_then(value_as_u64).unwrap_or(50).clamp(1, 200) as usize;
+                let limit = val.get("limit").and_then(value_as_u64).unwrap_or(10).clamp(1, 500) as usize;
                 let offset = val.get("offset").and_then(value_as_u64).unwrap_or(0) as usize;
                 let rows = state.db.get_recent_transactions(limit, offset).unwrap_or_default();
+                // Python row shape {hash(12),full_hash,from,to,
+                // amount(whole MCX),timestamp,block,status}; raw
+                // columns kept alongside for Rust-era clients.
+                let txs: Vec<Value> = rows.into_iter().map(|mut r| {
+                    if let Some(o) = r.as_object_mut() {
+                        let full = o.get("tx_hash").and_then(Value::as_str)
+                            .unwrap_or("").to_string();
+                        o.insert("hash".into(), json!(full.chars().take(12).collect::<String>()));
+                        o.insert("full_hash".into(), json!(full));
+                        if let Some(v) = o.get("from_wallet").cloned() { o.insert("from".into(), v); }
+                        if let Some(v) = o.get("to_wallet").cloned() { o.insert("to".into(), v); }
+                        if let Some(v) = o.get("block_id").cloned() { o.insert("block".into(), v); }
+                        let raw_amt = o.get("amount").and_then(Value::as_i64).unwrap_or(0);
+                        o.insert("amount_subs".into(), json!(raw_amt));
+                        o.insert("amount".into(), json!(raw_amt / SUBS as i64));
+                    }
+                    r
+                }).collect();
                 let total = state.db.count_confirmed_transactions().unwrap_or(0);
                 let has_more = (offset + limit) < (total as usize);
                 send_val(
@@ -27501,7 +28454,7 @@ async fn handle_miner_ws(
                     &json!({
                         "type": "transactions",
                         "data": {
-                            "transactions": rows,
+                            "transactions": txs,
                             "total": total,
                             "has_more": has_more,
                         }
@@ -27831,7 +28784,7 @@ async fn handle_miner_ws(
     }
 }
 
-async fn json_rpc_handler(
+pub(crate) async fn json_rpc_handler(
     State(state): State<WsAppState>,
     Json(req): Json<Value>,
 ) -> impl IntoResponse {
@@ -28295,7 +29248,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         gc.tick_ghost_chase(block_id, &active)
                     }).await.unwrap_or_default();
                     for o in outcomes {
-                        if !o.caught {
+                        if !o.caught && !o.repaired {
                             continue;
                         }
                         let ghost_json = match o.ghost {
@@ -28314,8 +29267,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "seed": o.seed,
                             "seed_hex": o.seed,
                             "difficulty": 1.0,
+                            "density_ppm": o.walldensityppm,
                             "wall_density_ppm": o.walldensityppm,
                             "walldensityppm": o.walldensityppm,
+                            "turb_ppm": o.turbulenceppm,
                             "turbulence_ppm": o.turbulenceppm,
                             "turbulenceppm": o.turbulenceppm,
                             "start": [o.position.0, o.position.1, o.position.2],
@@ -28324,8 +29279,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "ghost": ghost_json,
                             "movenonce": o.movenonce,
                             "move_nonce": o.movenonce,
+                            "growthcount": o.growthcount,
+                            "growth_count": o.growthcount,
                             "maze_root": o.mazeroot,
                             "mazeroot": o.mazeroot,
+                            "max_path_length": 1_000_000_000i64,
+                            "step_interval": 0.0,
+                            "required_knowledge": 10,
+                            "sealed_walls": [],
                             "height": block_id,
                             "block_id": block_id,
                         });
@@ -28339,8 +29300,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     obj.insert(
                                         "maze".to_string(),
-                                        serde_json::to_value(md.dense_bool_grid())
-                                            .unwrap_or(serde_json::Value::Null),
+                                        json!({
+                                            "open": md.open_list(),
+                                            "size": md.size,
+                                        }),
                                     );
                                 }
                             }
