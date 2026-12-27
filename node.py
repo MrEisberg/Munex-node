@@ -8338,8 +8338,8 @@ class Mempool:
                                 and old.get('nonce') == tx.get('nonce')), None)
             if replacement:
                 # below (deleting first lost the original whenever a later
-                old_fee = self._transactions[replacement].get('fee', 0)
-                if tx.get('fee', 0) <= old_fee * RBF_INCREMENT:
+                old_fee = int(self._transactions[replacement].get('fee', 0) or 0)
+                if int(tx.get('fee', 0) or 0) < (old_fee * 11) // 10 + 1:
                     return False
             # after it). A candidate failing here must leave residents
             # GAS-USED-1 / v9.3: NO protocol min_fee (gas txs have no
@@ -8349,10 +8349,10 @@ class Mempool:
             # gate left admission open while verify enforced it, so
             # an underpaying transfer entered the mempool and then
             # failed every block's verification, halting the chain.
-            if str(tx.get('tx_type', 'send')) == 'token_transfer' and int(tx.get('fee', 0) or 0) != int(token_transfer_fee(tx)):
-                return False
-            if str(tx.get('tx_type', 'send')) == 'token_burn' and int(tx.get('fee', 0) or 0) != int(token_burn_fee(tx)):
-                return False
+            if str(tx.get('tx_type', 'send')) in ('token_transfer', 'token_burn'):
+                _mp_charged = _native_fee_charged(tx, getattr(self, 'base_fee', BASE_FEE_MIN))
+                if _mp_charged is None or int(tx.get('fee', 0) or 0) < int(_mp_charged):
+                    return False
             # below what execute demands - never-sealable residents that
             _tt = tx.get('tx_type', 'send')
             if _tt == 'token_create':
@@ -47581,8 +47581,10 @@ class MicroCoreNode:
                 return
             _w = wallet.lower() if isinstance(wallet, str) else wallet
             bal = await self.get_balance(_w)
-            _nonce = max(await self._get_confirmed_nonce(_w), self.mempool.get_nonce(_w))
-            await ws.send_json({"type": "balance", "balance": bal, "wallet": _w, "nonce": _nonce})
+            _confirmed_nonce = await self._get_confirmed_nonce(_w)
+            _pending_nonce = max(_confirmed_nonce, self.mempool.get_nonce(_w))
+            await ws.send_json({"type": "balance", "balance": bal, "wallet": _w, "nonce": _pending_nonce,
+                                "confirmed_nonce": _confirmed_nonce, "pending_nonce": _pending_nonce})
 
         elif msg_type == "get_balances":
             wallets = data.get("wallets")
