@@ -1,8 +1,28 @@
-To run the node, u have to forward ur port so outside miners can connect to ur node as well.
+Munex node - testnet chain 6621
 
-Forward these ports: 8080(TCP),8081(TCP), 8085(TCP), 8083(UDP)
+PYTHON NODE (easiest)
+1. Use Python 3.12.
+2. Join the existing chain (do NOT use --allow-new-genesis):
+   python node.py --node 62.83.173.198
+3. Keep the data files the node creates in the same folder:
+   genesis.json, microcore.db, wallet.json, config.yaml, rpc_token.
+   Never delete them to "fix" sync - update node.py and restart instead.
 
-wallet file:wallet.json
-rpc token file: rpc_token
-configs: config.yaml
+RUST NODE (faster, what the seed runs)
+1. Install stable Rust + Cargo.
+2. node.rs is a single file but needs a Cargo.toml next to it -
+   the exact Cargo.toml contents are in the header comment of node.rs.
+   Put node.rs in a build folder as src/main.rs, Cargo.toml beside it.
+3. Build:  cargo build --release
+4. Run the built binary from your node data folder (same folder as
+   genesis.json / microcore.db / wallet.json / config.yaml).
+   Updating = rebuild, restart in the same data folder, delete nothing.
 
+PORTS (forward these so outside miners/peers can connect)
+8080 TCP - miners / WebSocket
+8081 TCP - node to node
+8085 TCP - website / API RPC
+8083 UDP - discovery
+
+Files: wallet file wallet.json, rpc token file rpc_token, config config.yaml.
+Never share wallet.json, rpc_token, or any key file.
