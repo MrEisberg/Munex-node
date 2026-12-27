@@ -5946,6 +5946,38 @@ async def _state_root_with_credit(db, node, block_id: int, credit_wallet: str,
         snap[f"bal:{_cw}"] = int(snap.get(f"bal:{_cw}", 0) or 0) + int(credit_amount)
     return _state_root_from_snapshot(snap)
 
+def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
+                                winner_wallet: str = "", reward: int = 0,
+                                candidate_maze_keys=()):
+    """SNAP-MAZE-1: producer snapshot includes maze:{id} only when its
+    local DB held the attested row; snapshot-joined follower post-apply
+    snapshot includes it after _apply_maze_state creates the row.
+    Inclusion depended on producer-local row existence. Accept exact
+    sealed root under either inclusion of block-carried attested maze
+    entries; balances/other keys exact (case variants still apply)."""
+    ok, label, snap = _state_root_case_match(snapshot, sealed_root, winner_wallet, reward)
+    if ok:
+        return ok, label, snap
+    keys = [k for k in dict.fromkeys(candidate_maze_keys) if k in snapshot]
+    if not keys:
+        return ok, label, snap
+    masks = []
+    if len(keys) <= 10:
+        masks = list(range(1, 1 << len(keys)))
+    else:
+        masks = [(1 << len(keys)) - 1] + [1 << i for i in range(len(keys))]
+    for mask in masks:
+        v = dict(snapshot)
+        for i, k in enumerate(keys):
+            if (mask >> i) & 1:
+                v.pop(k, None)
+        ok, label, snap = _state_root_case_match(v, sealed_root, winner_wallet, reward)
+        if ok:
+            return True, f"maze-inclusion+{label}", snap
+    return False, "", snapshot
+
+
+
 def _pg_convert_placeholders(query):
     """Convert ? placeholders to $N for PostgreSQL, skipping ? inside single-quoted strings."""
     result = []
@@ -42085,10 +42117,18 @@ class MicroCoreNode:
                 # per-wallet totals + identical non-balance state
                 # under a casing regrouping; different totals/state
                 # still fail below exactly as before.
-                _case_ok, _case_label, _case_snap = await _cpu(_state_root_case_match,
+                _cand_maze_keys = []
+                for _e in (block.get("maze_state") or []):
+                    if isinstance(_e, dict) and _e.get("maze_id"):
+                        _cand_maze_keys.append(f"maze:{_e['maze_id']}")
+                for _u in (block.get("maze_updates") or []):
+                    if isinstance(_u, dict) and (_u.get("maze_id") or _u.get("miner_id")):
+                        _cand_maze_keys.append(f"maze:{_u.get('maze_id') or _u.get('miner_id')}")
+                _cand_maze_keys = [k for k in _cand_maze_keys if f"mazeatt:{k[5:]}" in _post_snap]
+                _case_ok, _case_label, _case_snap = await _cpu(_state_root_maze_case_match,
                     _post_snap, str(block.get('state_root', '')),
                     str(block.get('reward_wallet') or ''),
-                    int(block.get('reward', 0) or 0))
+                    int(block.get('reward', 0) or 0), _cand_maze_keys)
                 if _case_ok:
                     _post_root = str(block.get('state_root', ''))
                 if _case_ok and _case_label != "as-is":
