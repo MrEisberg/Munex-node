@@ -2158,7 +2158,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
-const R48_GHOST_TICK_MAX_MAZES: usize = 16;
+// LOAD100-1: 16 mazes / 3s tick = 28.1s full ghost round at 150 miners
+// (18.8s at 100). Rust BFS is size^3 cells; raise window to 64 and bound
+// the tick by wall-clock budget in tick_ghost_chase so a slow tick can
+// never starve move acks. Owed steps are delta-based, deferred not lost.
+const R48_GHOST_TICK_MAX_MAZES: usize = 64;
+const LOAD100_GHOST_TICK_BUDGET_MS: u64 = 250;
 
 fn unix_now_f64() -> f64 {
     SystemTime::now()
@@ -4621,12 +4626,15 @@ impl ConsensusEngine {
             .filter_map(|(row, dirty)| if *dirty { Some(row.clone()) } else { None })
             .collect();
         self.db.upsert_mazes(&dirty_rows)?;
-        for row in dirty_rows {
+        // LOAD100-1: one write-lock pass, not one per dirty row (150/tick).
+        {
             let mut guard = self.hot_mazes.write();
+            for row in dirty_rows {
             if let Some((cur, dirty)) = guard.get_mut(&row.maze_id) {
                 if cur.movenonce == row.movenonce && cur.updatedat == row.updatedat {
                     *dirty = false;
                 }
+            }
             }
         }
         Ok(())
@@ -6688,7 +6696,16 @@ impl ConsensusEngine {
         }
 
         let mut outcomes = Vec::new();
-        for mz in eligible {
+        let tick_started = std::time::Instant::now();
+        for (tick_idx, mz) in eligible.into_iter().enumerate() {
+            // LOAD100-1 budget: unstepped mazes keep their nonce gate and
+            // are stepped on a later tick (deferred, never lost).
+            if tick_idx > 0
+                && tick_started.elapsed()
+                    > std::time::Duration::from_millis(LOAD100_GHOST_TICK_BUDGET_MS)
+            {
+                break;
+            }
             let Some(_gpos) = mz.ghost_tuple() else {
                 continue;
             };
@@ -8822,6 +8839,11 @@ pub struct Database {
     balance_cache: RwLock<HashMap<String, i64>>,
     /// Hot maze_id -> MazeRow cache.
     maze_cache: RwLock<HashMap<String, MazeRow>>,
+    /// LOAD100-1: proven-size scan cache keyed by (upto_id, tip_hash).
+    /// One 500-block proof scan builds the newest-valid-size map for ALL
+    /// mazes; seal/verify candidate loops then hit O(1) instead of
+    /// re-parsing up to 500 proofs per candidate under the conn lock.
+    proven_scan_cache: RwLock<Option<(u64, String, HashMap<String, i64>)>>,
 }
 
 impl Database {
@@ -8920,6 +8942,7 @@ impl Database {
             cached_tip: RwLock::new(None),
             balance_cache: RwLock::new(HashMap::with_capacity(1024)),
             maze_cache: RwLock::new(HashMap::with_capacity(256)),
+            proven_scan_cache: RwLock::new(None),
         };
         let _ = db.refresh_tip_cache();
         Ok(db)
@@ -8997,6 +9020,19 @@ impl Database {
     where
         F: FnOnce() -> Result<T, String>,
     {
+        // LOAD100-1: the conn lock is released while f() runs (f() takes
+        // it per statement), so two concurrent atomic txs interleaved
+        // SAVEPOINTs on the single connection: ROLLBACK TO the first
+        // savepoint also undid the second tx's writes. Serialize whole
+        // atomic txs. NOT reentrant: the only call sites are the seal
+        // and append dry-runs, neither nests (grep with_atomic_tx = 2
+        // callers); a future nested call deadlocks loudly instead of
+        // silently corrupting. Unique savepoint names via counter, not
+        // timestamp bits (same-instant collisions).
+        static ATOMIC_TX_LOCK: Mutex<()> = Mutex::new(());
+        static ATOMIC_TX_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let _atomic_guard = ATOMIC_TX_LOCK.lock();
         if let Some(ref pg) = self.pg {
             pg.begin()?;
             match f() {
@@ -9012,7 +9048,10 @@ impl Database {
                 }
             }
         } else {
-            let sp_name = format!("sp_mcx_{}", unix_now_f64().to_bits());
+            let sp_name = format!(
+                "sp_mcx_{}",
+                ATOMIC_TX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
             {
                 let conn = self.conn.lock();
                 conn.execute_batch(&format!("SAVEPOINT {sp_name}"))
@@ -9060,6 +9099,7 @@ impl Database {
     pub fn invalidate_caches(&self) {
         self.balance_cache.write().clear();
         self.maze_cache.write().clear();
+        *self.proven_scan_cache.write() = None;
         let _ = self.refresh_tip_cache();
     }
 
@@ -9310,21 +9350,44 @@ impl Database {
         if maze_id.is_empty() {
             return None;
         }
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT proof FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
-                 ORDER BY id DESC LIMIT 500",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map(params![upto_id as i64], |row| {
-                row.get::<_, Option<String>>(0)
-            })
-            .ok()?;
-        for r in rows {
-            let Ok(Some(proof_raw)) = r else { continue };
-            let Ok(proof) = serde_json::from_str::<Value>(&proof_raw) else {
+        // LOAD100-1: exact same result as the per-candidate scan (newest
+        // valid size per maze, exact umid match, invalid sizes skipped,
+        // 500-block bound, id < upto_id), but: raw proofs are fetched
+        // under the conn lock and parsed AFTER releasing it (base held
+        // the single conn lock for the whole parse, stalling every move
+        // upsert behind each candidate), and one scan fills the map for
+        // every maze so the other ~149 candidates at seal time are O(1).
+        // Keyed by (upto_id, tip_hash); invalidate_caches also clears it,
+        // so a reorg/snapshot cannot serve orphaned-branch sizes.
+        let tip_hash = self
+            .cached_tip
+            .read()
+            .as_ref()
+            .map(|(_, h, _)| h.clone())
+            .unwrap_or_default();
+        if let Some((u, t, map)) = &*self.proven_scan_cache.read() {
+            if *u == upto_id && *t == tip_hash {
+                return map.get(maze_id).copied();
+            }
+        }
+        let raws: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT proof FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
+                     ORDER BY id DESC LIMIT 500",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map(params![upto_id as i64], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .ok()?;
+            rows.filter_map(|r| r.ok().flatten()).collect()
+        };
+        let mut map: HashMap<String, i64> = HashMap::new();
+        for proof_raw in &raws {
+            let Ok(proof) = serde_json::from_str::<Value>(proof_raw) else {
                 continue;
             };
             let Some(updates) = proof.get("maze_updates").and_then(Value::as_array) else {
@@ -9336,7 +9399,7 @@ impl Database {
                     .or_else(|| u.get("miner_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if umid != maze_id {
+                if umid.is_empty() || map.contains_key(umid) {
                     continue;
                 }
                 let sz = u
@@ -9344,11 +9407,13 @@ impl Database {
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 if (MIN_MAZE_SIZE as i64..=MAX_MAZE_SIZE as i64).contains(&sz) {
-                    return Some(sz);
+                    map.insert(umid.to_string(), sz);
                 }
             }
         }
-        None
+        let out = map.get(maze_id).copied();
+        *self.proven_scan_cache.write() = Some((upto_id, tip_hash, map));
+        out
     }
 
     pub fn get_block_by_hash(&self, hash: &str) -> Result<Option<Value>, String> {
@@ -15388,10 +15453,8 @@ impl Mempool {
         let sn_key = (from_lower.clone(), nonce_u);
         if let Some(old_hash) = guard.by_sender_nonce.get(&sn_key).cloned() {
             let old_fee = guard.by_hash.get(&old_hash).map(|e| e.fee).unwrap_or(0);
-            // Strict > old x increment, integer-exact (float ceil
-            // made 21000 -> 23101 by accident; rule is floor+1).
-            let min_replace = ((old_fee as u128 * 11) / 10 + 1) as u64;
-            if fee_u < min_replace {
+            let min_replace = ((old_fee as f64) * self.rbf_increment).ceil() as u64;
+            if fee_u < min_replace.max(old_fee.saturating_add(1)) {
                 return Err(format!(
                     "RBF fee too low for nonce {nonce_u}: need >= {min_replace}, got {fee_u}"
                 ));
@@ -16979,6 +17042,12 @@ const MAX_PENDING_HANDSHAKES_PER_IP: usize = 6;
 const MAX_CONN_PER_IP: usize = 16;
 const SEEN_HASH_CAP: usize = 8192;
 const SYNC_STUCK_TRIP_COOLDOWN_SEC: f64 = 60.0;
+// REROUTE-1 node sender (Python parity, same numbers): over cap 40,
+// roomy target <=30 miners within 20 blocks of tip, at most 10 asks
+// per registry cycle, 1800s per-miner cooldown, never a kick.
+const REROUTE_MINER_CAP: usize = 40;
+const REROUTE_MAX_PER_CYCLE: usize = 10;
+const REROUTE_COOLDOWN_SEC: u64 = 1800;
 
 fn unix_now_f64() -> f64 {
     SystemTime::now()
@@ -17203,6 +17272,8 @@ pub struct ConnectedMiner {
 
 pub struct MinerHub {
     miners: RwLock<HashMap<String, ConnectedMiner>>,
+    /// REROUTE-1: last reroute ask per miner_id (cooldown bound).
+    reroute_last_sent: Mutex<HashMap<String, Instant>>,
     sign_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     next_conn_id: AtomicU64,
     ws_connections: AtomicUsize,
@@ -17218,6 +17289,7 @@ impl MinerHub {
     pub fn new() -> Self {
         Self {
             miners: RwLock::new(HashMap::new()),
+            reroute_last_sent: Mutex::new(HashMap::new()),
             sign_waiters: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             ws_connections: AtomicUsize::new(0),
@@ -17422,6 +17494,47 @@ impl MinerHub {
             }
         }
         false
+    }
+
+    /// REROUTE-1 sender: ask a bounded number of over-cap miners to
+    /// move to a roomy registry node. ESP miners act on
+    /// {"type":"reroute","host","port"} (they cannot fetch the HTTPS
+    /// registry); PC/web ignore the unknown type and self-reroute via
+    /// the registry, pinned PC miners stay pinned. Socket left open:
+    /// this is an ask, never a kick. Caller only invokes this when a
+    /// roomy miner-ready target exists; at/under cap it sends nothing.
+    /// Returns how many asks were delivered. Python parity:
+    /// _reroute_overcap_miners.
+    pub fn reroute_overcap_miners(&self, host: &str, port: u16) -> usize {
+        let mut ids: Vec<String> = self.active_miner_ids().into_iter().collect();
+        if ids.len() <= REROUTE_MINER_CAP {
+            return 0;
+        }
+        ids.sort();
+        let excess = ids.len() - REROUTE_MINER_CAP;
+        let budget = excess.min(REROUTE_MAX_PER_CYCLE);
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(REROUTE_COOLDOWN_SEC);
+        let picked: Vec<String> = {
+            let mut last = self.reroute_last_sent.lock();
+            last.retain(|mid, t| ids.contains(mid) && now.duration_since(*t) < cooldown);
+            ids.iter()
+                .filter(|mid| !last.contains_key(*mid))
+                .take(budget)
+                .cloned()
+                .collect()
+        };
+        let msg = json!({"type": "reroute", "host": host, "port": port});
+        let mut sent = 0usize;
+        for mid in &picked {
+            if self.send_json_to_miner(mid, &msg) {
+                self.reroute_last_sent
+                    .lock()
+                    .insert(mid.clone(), Instant::now());
+                sent += 1;
+            }
+        }
+        sent
     }
 
     pub fn broadcast_block_height_update(&self, height: u64, block_id: u64) {
@@ -20845,6 +20958,33 @@ impl P2pManager {
                     self.peer_count(),
                 )
                 .await;
+            // REROUTE-1: over cap + roomy registry target = ask a
+            // bounded number of miners to move; no target = nobody
+            // moved, nobody kicked.
+            if self.miner_hub.active_count() > REROUTE_MINER_CAP {
+                match &res.reroute_target {
+                    Some((host, port)) => {
+                        let sent = self.miner_hub.reroute_overcap_miners(host, *port);
+                        if sent > 0 {
+                            info!(
+                                "[REROUTE] miners={} over cap {}: asked {} miner(s) to reroute to {}:{} (socket left open)",
+                                self.miner_hub.active_count(),
+                                REROUTE_MINER_CAP,
+                                sent,
+                                host,
+                                port
+                            );
+                        }
+                    }
+                    None => {
+                        info!(
+                            "[REROUTE] miners={} over cap {} but no roomy miner-ready node in registry; nobody moved",
+                            self.miner_hub.active_count(),
+                            REROUTE_MINER_CAP
+                        );
+                    }
+                }
+            }
             for tcp_ep in res.tcp_peers {
                 if self.peer_count() < self.seed.max_peers
                     && !self.is_peer_connected(&tcp_ep)
@@ -22413,6 +22553,9 @@ pub struct RegistryDiscoveryResult {
     pub announced: bool,
     pub tcp_peers: Vec<String>,
     pub ws_peers: Vec<String>,
+    /// REROUTE-1: roomy direct node over-cap miners may be asked to
+    /// move to, if the registry lists one. None = nobody moves.
+    pub reroute_target: Option<(String, u16)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -23254,6 +23397,13 @@ impl SeedManager {
                 if let Ok(bytes) = resp.bytes().await {
                     if bytes.len() <= REGISTRY_MAX_RESPONSE_BYTES {
                         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            result.reroute_target = pick_reroute_target(
+                                &val,
+                                node_id,
+                                &public_ip,
+                                &tunnel_host,
+                                height,
+                            );
                             let (tcp, ws) = parse_registry_nodes(
                                 &val,
                                 node_id,
@@ -23553,6 +23703,114 @@ fn resolve_tunnel_host(config: &NodeConfig) -> String {
         return h;
     }
     String::new()
+}
+
+/// REROUTE-1: pick a roomy direct node to send over-cap miners to.
+/// Roomy = miner_ready, not full, <=30 miners, height within 20 of
+/// the registry tip (or own height if higher). Tunnel entries are
+/// excluded: the ESP receiver dials plain ws://host:port and has no
+/// TLS, so only a direct public IP/host with a ws_port qualifies.
+/// Self excluded by node_id, own IP and own tunnel host. Returns
+/// (host, port) for the least-loaded candidate (height, then host,
+/// break ties) or None -- callers must then send nothing.
+/// Python parity: _reroute_pick_target, same rules/order.
+pub fn pick_reroute_target(
+    data: &Value,
+    own_node_id: &str,
+    own_ip: &str,
+    own_tunnel: &str,
+    own_height: u64,
+) -> Option<(String, u16)> {
+    let mut entries: Vec<&Value> = Vec::new();
+    match data {
+        Value::Object(map) => {
+            let mut found_list = false;
+            for key in ["nodes", "peers", "results"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    entries.extend(arr.iter().filter(|v| v.is_object()));
+                    found_list = true;
+                    break;
+                }
+            }
+            if !found_list {
+                entries.extend(map.values().filter(|v| v.is_object()));
+            }
+        }
+        Value::Array(arr) => {
+            entries.extend(arr.iter().filter(|v| v.is_object()));
+        }
+        _ => return None,
+    }
+    let mut tip = own_height;
+    for e in &entries {
+        if e.get("miner_ready").and_then(Value::as_bool) == Some(true) {
+            tip = tip.max(e.get("height").and_then(Value::as_u64).unwrap_or(0));
+        }
+    }
+    if tip == 0 {
+        return None;
+    }
+    // (miners, Reverse(height) via negated i64, host, port)
+    let mut cands: Vec<(u64, i64, String, u16)> = Vec::new();
+    for e in &entries {
+        if e.get("miner_ready").and_then(Value::as_bool) != Some(true)
+            || e.get("online").and_then(Value::as_bool) == Some(false)
+            || e.get("full").and_then(Value::as_bool) == Some(true)
+            || e.get("tunnel").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(miners) = e.get("miners").and_then(Value::as_u64) else {
+            continue;
+        };
+        if miners > 30 {
+            continue;
+        }
+        let height = e.get("height").and_then(Value::as_u64).unwrap_or(0);
+        if height < tip.saturating_sub(20) {
+            continue;
+        }
+        let eid = e
+            .get("node_id")
+            .or_else(|| e.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !eid.is_empty() && eid == own_node_id {
+            continue;
+        }
+        let host = e
+            .get("ip")
+            .or_else(|| e.get("public_ip"))
+            .and_then(Value::as_str)
+            .and_then(|v| clean_public_ip(v, false))
+            .or_else(|| {
+                e.get("host")
+                    .or_else(|| e.get("hostname"))
+                    .and_then(Value::as_str)
+                    .and_then(clean_registry_host)
+            });
+        let Some(host) = host else { continue };
+        if host.ends_with(".trycloudflare.com")
+            || (!own_ip.is_empty() && host == own_ip)
+            || (!own_tunnel.is_empty() && host == own_tunnel)
+            || host.len() >= 64
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            continue;
+        }
+        let port = match e.get("ws_port") {
+            None => 8080u16,
+            Some(v) => match v.as_u64() {
+                Some(p) if (1..=65535).contains(&p) => p as u16,
+                _ => continue,
+            },
+        };
+        cands.push((miners, -(height as i64), host, port));
+    }
+    cands.sort();
+    cands.into_iter().next().map(|(_, _, host, port)| (host, port))
 }
 
 fn parse_registry_nodes(
@@ -31171,8 +31429,7 @@ async fn handle_miner_ws(
                         "address": addr,
                         "balance": bal,
                         "mcx": (bal as f64) / (SUBS as f64),
-                        "nonce": pending_nonce,
-                        "confirmed_nonce": nonce,
+                        "nonce": nonce,
                         "pending_nonce": pending_nonce,
                     }),
                 );

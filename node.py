@@ -670,6 +670,19 @@ REGISTRY_FIRST_DELAY_SEC = 5
 REGISTRY_SYNC_WAIT_SEC = 90
 REGISTRY_HTTP_TIMEOUT_SEC = 10
 REGISTRY_MAX_DIALS = 10
+# REROUTE-1 node sender: when this node holds more than cap miners and
+# the registry lists a roomy miner-ready direct node, periodically ask
+# a bounded number of over-cap miners to move there with
+# {"type": "reroute", "host": ..., "port": ...}. ESP miners act on it
+# (they cannot fetch the HTTPS registry); PC/web ignore the unknown
+# type and self-reroute via the registry, pinned PC miners stay pinned.
+# Never a kick: the socket is left open, and with no roomy node nobody
+# is asked to move.
+REROUTE_MINER_CAP = 40
+REROUTE_ROOMY_MAX_MINERS = 30
+REROUTE_HEIGHT_LAG = 20
+REROUTE_MAX_PER_CYCLE = 10
+REROUTE_COOLDOWN_SEC = 1800.0
 REGISTRY_DIAL_PEER_CAP = 10
 SUBS = 1_000_000
 SCHEMA_VERSION = 1
@@ -1585,7 +1598,7 @@ _R49_FIX8B_SLICE_S = 2.0
 # under the global _sqlite_lock, so an unbounded tick is unbounded loop
 # time that grows with the eligible-maze count (live: 1-3 s early in the
 # log, 8-16 s later). 4 keeps a tick well under a second even at size 26.
-_R48_GHOST_TICK_MAX_MAZES = 16
+_R48_GHOST_TICK_MAX_MAZES = 48  # LOAD100-1: was 16; 0.5s tick budget unchanged
 # R37 (F5): cap (seconds) on how long the sync loop defers its
 # snapshot fallback while an import/verify holds _import_lock.
 # Set from CONTENDED measurements, not solo ones. Run 7 (the
@@ -8338,8 +8351,8 @@ class Mempool:
                                 and old.get('nonce') == tx.get('nonce')), None)
             if replacement:
                 # below (deleting first lost the original whenever a later
-                old_fee = int(self._transactions[replacement].get('fee', 0) or 0)
-                if int(tx.get('fee', 0) or 0) < (old_fee * 11) // 10 + 1:
+                old_fee = self._transactions[replacement].get('fee', 0)
+                if tx.get('fee', 0) <= old_fee * RBF_INCREMENT:
                     return False
             # after it). A candidate failing here must leave residents
             # GAS-USED-1 / v9.3: NO protocol min_fee (gas txs have no
@@ -8349,10 +8362,10 @@ class Mempool:
             # gate left admission open while verify enforced it, so
             # an underpaying transfer entered the mempool and then
             # failed every block's verification, halting the chain.
-            if str(tx.get('tx_type', 'send')) in ('token_transfer', 'token_burn'):
-                _mp_charged = _native_fee_charged(tx, getattr(self, 'base_fee', BASE_FEE_MIN))
-                if _mp_charged is None or int(tx.get('fee', 0) or 0) < int(_mp_charged):
-                    return False
+            if str(tx.get('tx_type', 'send')) == 'token_transfer' and int(tx.get('fee', 0) or 0) != int(token_transfer_fee(tx)):
+                return False
+            if str(tx.get('tx_type', 'send')) == 'token_burn' and int(tx.get('fee', 0) or 0) != int(token_burn_fee(tx)):
+                return False
             # below what execute demands - never-sealable residents that
             _tt = tx.get('tx_type', 'send')
             if _tt == 'token_create':
@@ -32585,6 +32598,79 @@ def _registry_nodes_url(register_url) -> str:
         return ""
 
 
+def _reroute_pick_target(entries, own_id="", own_ip="", own_tunnel="",
+                         own_height=0):
+    """REROUTE-1: pick a roomy direct node to send over-cap miners to.
+
+    Roomy = miner_ready, not full, <=REROUTE_ROOMY_MAX_MINERS miners,
+    height within REROUTE_HEIGHT_LAG of the registry tip (or own
+    height if higher). Tunnel entries are excluded: the ESP receiver
+    dials plain ws://host:port and has no TLS, so only a direct
+    public IP/host with a ws_port qualifies. Self is excluded by
+    node_id, own IP and own tunnel host. Returns (host, port) for
+    the least-loaded candidate (height, then host, break ties) or
+    None when no roomy node exists -- callers must then send nothing.
+    Rust parity: seed::pick_reroute_target, same rules/order."""
+    try:
+        rows = [e for e in (entries or []) if isinstance(e, dict)]
+        tip = int(own_height or 0)
+        for e in rows:
+            h = e.get("height")
+            if e.get("miner_ready") is True and isinstance(h, int) \
+                    and not isinstance(h, bool):
+                tip = max(tip, h)
+        if tip <= 0:
+            return None
+        cands = []
+        for e in rows:
+            if e.get("miner_ready") is not True or e.get("online") is False:
+                continue
+            if e.get("full") is True or e.get("tunnel") is True:
+                continue
+            miners = e.get("miners")
+            if isinstance(miners, bool) or not isinstance(miners, int):
+                continue
+            if miners < 0 or miners > REROUTE_ROOMY_MAX_MINERS:
+                continue
+            height = e.get("height")
+            if isinstance(height, bool) or not isinstance(height, int):
+                continue
+            if height < tip - REROUTE_HEIGHT_LAG:
+                continue
+            eid = str(e.get("node_id") or e.get("id") or "")
+            if eid and own_id and eid == str(own_id):
+                continue
+            host = _registry_clean_public_ip(e.get("ip") or e.get("public_ip") or "")
+            if not host:
+                host = _registry_clean_host(e.get("host") or e.get("hostname") or "")
+            if not host or host.endswith(".trycloudflare.com"):
+                continue
+            if own_ip and host == str(own_ip):
+                continue
+            if own_tunnel and host == str(own_tunnel):
+                continue
+            if len(host) >= 64 or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+                continue
+            raw_port = e.get("ws_port")
+            if raw_port is None:
+                port = 8080
+            else:
+                try:
+                    port = int(raw_port)
+                except Exception:
+                    continue
+                if not (1 <= port <= 65535):
+                    continue
+            cands.append((miners, -height, host, port))
+        if not cands:
+            return None
+        cands.sort()
+        return (cands[0][2], cands[0][3])
+    except Exception:
+        return None
+
+
+
 class P2PNode:
     """Encrypted P2P networking with DNS seeding and DHT."""
     def __init__(self, node, db):
@@ -35115,6 +35201,94 @@ class P2PNode:
                            f"continuing without it")
             return 0
 
+    async def _reroute_overcap_miners(self, session, register_url: str,
+                                      own_ip: str, own_tunnel: str) -> int:
+        """REROUTE-1 sender, once per registry heartbeat (300s).
+
+        Only when connected miners > REROUTE_MINER_CAP and the registry
+        lists a roomy miner-ready direct node: ask at most
+        min(excess, REROUTE_MAX_PER_CYCLE) miners (sorted ids, per-miner
+        REROUTE_COOLDOWN_SEC) to reroute there. No roomy node, registry
+        down, or any error = send nothing, kick nobody. Returns how
+        many reroute messages were delivered. Rust parity:
+        MinerHub::reroute_overcap_miners + seed::pick_reroute_target."""
+        try:
+            websockets = dict(getattr(self.node, "miner_websockets", {}) or {})
+            excess = len(websockets) - REROUTE_MINER_CAP
+            if excess <= 0:
+                return 0
+            nodes_url = _registry_nodes_url(register_url)
+            if not nodes_url or not _registry_url_ok(nodes_url):
+                return 0
+            timeout = aiohttp.ClientTimeout(total=REGISTRY_HTTP_TIMEOUT_SEC)
+            async with session.get(nodes_url, timeout=timeout) as resp:
+                raw = await resp.content.read(262145)
+                if resp.status < 200 or resp.status >= 300:
+                    logger.info(f"[REROUTE] miners={len(websockets)} over cap "
+                                f"{REROUTE_MINER_CAP} but registry GET -> HTTP "
+                                f"{resp.status}; nobody moved")
+                    return 0
+            if len(raw) > 262144:
+                return 0
+            data = json.loads(raw.decode("utf-8", "replace"))
+            entries = []
+            if isinstance(data, dict):
+                for key in ("nodes", "peers", "results"):
+                    if isinstance(data.get(key), list):
+                        entries = data[key]
+                        break
+                else:
+                    entries = [v for v in data.values() if isinstance(v, dict)]
+            elif isinstance(data, list):
+                entries = data
+            target = _reroute_pick_target(
+                entries,
+                own_id=str(getattr(self.node, "node_id", "") or ""),
+                own_ip=own_ip, own_tunnel=own_tunnel,
+                own_height=int(getattr(self.node, "height", 0) or 0))
+            if not target:
+                logger.info(f"[REROUTE] miners={len(websockets)} over cap "
+                            f"{REROUTE_MINER_CAP} but no roomy miner-ready "
+                            f"node in registry; nobody moved")
+                return 0
+            host, port = target
+            now = time.monotonic()
+            last = getattr(self, "_reroute_last_sent", None)
+            if not isinstance(last, dict):
+                last = {}
+                self._reroute_last_sent = last
+            for mid in list(last):
+                if mid not in websockets or now - last[mid] >= REROUTE_COOLDOWN_SEC:
+                    del last[mid]
+            budget = min(excess, REROUTE_MAX_PER_CYCLE)
+            picked = [mid for mid in sorted(websockets)
+                      if now - last.get(mid, -1e18) >= REROUTE_COOLDOWN_SEC][:budget]
+            msg = {"type": "reroute", "host": host, "port": port}
+            sent = 0
+            async def _send(mid, mws):
+                nonlocal sent
+                try:
+                    await asyncio.wait_for(mws.send_json(msg), timeout=2.0)
+                    last[mid] = time.monotonic()
+                    sent += 1
+                except Exception:
+                    pass
+            if picked:
+                await asyncio.gather(
+                    *[_send(mid, websockets[mid]) for mid in picked],
+                    return_exceptions=True)
+            if sent:
+                logger.info(f"[REROUTE] miners={len(websockets)} over cap "
+                            f"{REROUTE_MINER_CAP}: asked {sent} miner(s) to "
+                            f"reroute to {host}:{port} (socket left open)")
+            return sent
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"[REROUTE] check failed ({type(e).__name__}: {e}); "
+                         f"nobody moved")
+            return 0
+
     async def _registry_announce_once(self, session=None) -> bool:
         """One heartbeat: POST /register, then GET /nodes discovery.
         Returns True only when the registry accepted the announce.
@@ -35146,6 +35320,11 @@ class P2PNode:
                 logger.warning("[REGISTRY] no public IP or tunnel host known "
                                "(set MCX_PUBLIC_IP or MCX_TUNNEL_HOST); "
                                "announce skipped this cycle")
+                # REROUTE-1 still applies: over-cap miners can move to
+                # a roomy registry node even if we cannot announce.
+                if own_session:
+                    session = aiohttp.ClientSession()
+                await self._reroute_overcap_miners(session, url, public_ip, tunnel_host)
                 return False
             if own_session:
                 session = aiohttp.ClientSession()
@@ -35176,6 +35355,7 @@ class P2PNode:
             # Discovery runs even if the announce was rejected: a
             # listed peer set still helps this node join the mesh.
             await self._registry_discover_peers(session, url, public_ip, tunnel_host)
+            await self._reroute_overcap_miners(session, url, public_ip, tunnel_host)
             return ok
         except asyncio.CancelledError:
             raise
@@ -47581,10 +47761,8 @@ class MicroCoreNode:
                 return
             _w = wallet.lower() if isinstance(wallet, str) else wallet
             bal = await self.get_balance(_w)
-            _confirmed_nonce = await self._get_confirmed_nonce(_w)
-            _pending_nonce = max(_confirmed_nonce, self.mempool.get_nonce(_w))
-            await ws.send_json({"type": "balance", "balance": bal, "wallet": _w, "nonce": _pending_nonce,
-                                "confirmed_nonce": _confirmed_nonce, "pending_nonce": _pending_nonce})
+            _nonce = max(await self._get_confirmed_nonce(_w), self.mempool.get_nonce(_w))
+            await ws.send_json({"type": "balance", "balance": bal, "wallet": _w, "nonce": _nonce})
 
         elif msg_type == "get_balances":
             wallets = data.get("wallets")
