@@ -1231,11 +1231,11 @@ impl NodeConfig {
             cfg.p2p.allow_private_peers = true;
         }
 
-        // TRAPPED/API-1: migrate loopback binds AFTER CLI overrides too.
-        // Live seed systemd/CLI restored 127.0.0.1:8085 after the YAML
-        // migration, stranding registry/proxy/explorer while :8080
-        // miners kept sealing. Token gate still protects remote RPC.
-        cfg.migrate_loopback_binds();
+        // Explicit CLI binds are operator intent and are respected
+        // exactly (including 127.0.0.1 for a local-only node). Only
+        // stale loopback values loaded from config.yaml migrate to
+        // 0.0.0.0 above; a systemd unit that passes --rpc-bind-ip
+        // 127.0.0.1 must drop that flag to expose the API.
 
         // Seed mode: high max_peers (>= 256) by default
         if cfg.seed_mode && cfg.p2p.max_peers < 256 {
@@ -1362,8 +1362,8 @@ impl NodeConfig {
     /// the API/WS/P2P listeners on 127.0.0.1. That silently broke the
     /// registry probe (:8085/health), proxy RPC (:8085/rpc) and peer
     /// crawl while miners on :8080 kept sealing. Migrate in memory on
-    /// every load (file untouched, no hand edit needed); CLI
-    /// overrides are re-migrated after application (see from_cli).
+    /// every load (file untouched, no hand edit needed); explicit
+    /// CLI bind overrides applied later are respected exactly.
     /// Remote RPC stays behind the bearer-token gate on :8085/rpc.
     fn migrate_loopback_binds(&mut self) {
         for (key, slot) in [
@@ -2949,7 +2949,7 @@ impl ConsensusEngine {
         let mut push_entry = |entry: &Value| {
             let seed = entry.get("seed").and_then(Value::as_str).unwrap_or("");
             let sz = entry.get("new_size").map(value_as_i64).unwrap_or(0);
-            let dens = entry.get("new_density").map(value_as_i64).unwrap_or(MIN_WALL_DENSITY_PPM as i64);
+            let dens = entry.get("new_density").map(value_as_i64).unwrap_or(0);
             let turb = entry.get("turbulenceppm").map(value_as_i64).unwrap_or(0);
             if !seed.is_empty() && sz >= MIN_MAZE_SIZE as i64 && sz <= MAX_MAZE_SIZE as i64 {
                 let k = (seed.to_string(), sz as usize, dens.max(0) as u32, turb.max(0) as u32);
@@ -2960,7 +2960,7 @@ impl ConsensusEngine {
             if entry.get("caught_at_nonce").is_some() {
                 let pseed = entry.get("parent_seed").and_then(Value::as_str).unwrap_or("");
                 let psz = entry.get("parent_size").map(value_as_i64).unwrap_or(0);
-                let pdens = entry.get("parent_density").map(value_as_i64).unwrap_or(MIN_WALL_DENSITY_PPM as i64);
+                let pdens = entry.get("parent_density").map(value_as_i64).unwrap_or(0);
                 let pturb = entry.get("parent_turbulence").map(value_as_i64).unwrap_or(0);
                 if !pseed.is_empty() && psz >= MIN_MAZE_SIZE as i64 && psz <= MAX_MAZE_SIZE as i64 {
                     let k = (pseed.to_string(), psz as usize, pdens.max(0) as u32, pturb.max(0) as u32);
@@ -2999,25 +2999,42 @@ impl ConsensusEngine {
         snap_att: Option<&HashMap<String, i64>>,
         fallback_to_min: bool,
     ) -> Option<i64> {
+        // Exact Python `_resolve_actual_maze_size` order:
+        // 1. this block's LAST maze_update for the maze (an invalid
+        //    last size falls through, earlier updates do not count);
+        // 1b. this block's nonce-bearing attestation_proof entry;
+        // 2. proven-update walk over sealed blocks (< block id,
+        //    newest 500) -- NOT the local maze_attestations /
+        //    maze_proofs tables, which on a fresh/snapshot node can
+        //    hold a stale size (live: attested 15, local/snapshot
+        //    attestation 14) and shadow sealed history;
+        // 3. snapshot attestation map.
         if maze_id.is_empty() {
             return if fallback_to_min { Some(MIN_MAZE_SIZE as i64) } else { None };
         }
-        // 1. Last maze_update for this maze in this block
         if let Some(updates) = block.get("maze_updates").and_then(Value::as_array) {
-            for u in updates.iter().rev() {
+            // Python _last_updates_by_maze keys by maze_id or miner_id,
+            // last wins; lookup exact then lowercase key.
+            let mut last: HashMap<String, &Value> = HashMap::new();
+            for u in updates {
                 let umid = u
                     .get("maze_id")
                     .or_else(|| u.get("miner_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if umid.eq_ignore_ascii_case(maze_id) {
-                    if let Some(sz) = valid_maze_size(u.get("new_size").map(value_as_i64).unwrap_or(0)) {
-                        return Some(sz as i64);
-                    }
+                if !umid.is_empty() {
+                    last.insert(umid.to_string(), u);
+                }
+            }
+            let entry = last
+                .get(maze_id)
+                .or_else(|| last.get(&maze_id.to_ascii_lowercase()));
+            if let Some(u) = entry {
+                if let Some(sz) = valid_maze_size(u.get("new_size").map(value_as_i64).unwrap_or(0)) {
+                    return Some(sz as i64);
                 }
             }
         }
-        // 1b. Nonce-bearing attestation_proof entry for this maze
         if let Some(ap) = block.get("attestation_proof").and_then(Value::as_array) {
             for pe in ap {
                 let pmid = pe
@@ -3025,34 +3042,30 @@ impl ConsensusEngine {
                     .or_else(|| pe.get("miner_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if pmid.eq_ignore_ascii_case(maze_id) && pe.get("caught_at_nonce").is_some() {
+                if pmid.eq_ignore_ascii_case(maze_id)
+                    && pe.get("caught_at_nonce").is_some_and(|v| !v.is_null())
+                {
                     if let Some(sz) = valid_maze_size(pe.get("new_size").map(value_as_i64).unwrap_or(0)) {
                         return Some(sz as i64);
                     }
                 }
             }
         }
-        // 2. Proven size from maze_attestations / maze_proofs in DB
-        if let Ok(Some(att)) = self.db.get_maze_attestation(maze_id) {
-            if att.last_size >= MIN_MAZE_SIZE as i64 {
-                return Some(att.last_size);
+        let block_id = block.get("id").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(sz) = self.db.proven_update_size(maze_id, block_id) {
+            if let Some(sz) = valid_maze_size(sz) {
+                return Some(sz as i64);
             }
         }
-        if let Ok(Some(mp)) = self.db.get_maze_proof(maze_id) {
-            if mp.new_size >= MIN_MAZE_SIZE as i64 {
-                return Some(mp.new_size);
-            }
-        }
-        // 3. Snapshot attestation map
         if let Some(map) = snap_att {
             if let Some(&sz) = map.get(maze_id) {
-                if sz >= MIN_MAZE_SIZE as i64 {
+                if valid_maze_size(sz).is_some() {
                     return Some(sz);
                 }
             }
-            for (k, &v) in map {
-                if k.eq_ignore_ascii_case(maze_id) && v >= MIN_MAZE_SIZE as i64 {
-                    return Some(v);
+            if let Some(&sz) = map.get(&maze_id.to_ascii_lowercase()) {
+                if valid_maze_size(sz).is_some() {
+                    return Some(sz);
                 }
             }
         }
@@ -3073,10 +3086,13 @@ impl ConsensusEngine {
         let new_size = valid_maze_size(new_size_i)
             .ok_or_else(|| format!("block {block_id} {label}: invalid size {new_size_i} for {mid}"))?;
         let seed = entry.get("seed").and_then(Value::as_str).unwrap_or("");
+        // Python verify defaults missing density to 0 (ratio clamps
+        // to 0.25 in generation); defaulting to MIN_WALL_DENSITY_PPM
+        // generated a different maze and root-mismatched valid proofs.
         let new_density = entry
             .get("new_density")
             .map(value_as_i64)
-            .unwrap_or(MIN_WALL_DENSITY_PPM as i64)
+            .unwrap_or(0)
             .max(0) as u32;
         let new_turb = entry
             .get("turbulenceppm")
@@ -3103,7 +3119,7 @@ impl ConsensusEngine {
             let pdens = entry
                 .get("parent_density")
                 .map(value_as_i64)
-                .unwrap_or(MIN_WALL_DENSITY_PPM as i64)
+                .unwrap_or(0)
                 .max(0) as u32;
             let pturb = entry
                 .get("parent_turbulence")
@@ -3132,7 +3148,12 @@ impl ConsensusEngine {
                     "block {block_id} {label}: size jump {psize}->{new_size} != +1"
                 ));
             }
-            if !pseed.is_empty() {
+            if pseed.is_empty() {
+                return Err(format!(
+                    "block {block_id} {label}: growth missing provenance fields for {mid}"
+                ));
+            }
+            {
                 let pmaze = self
                     .maze_cache
                     .get_or_generate(pseed, psize, pdens, pturb)?;
@@ -3160,6 +3181,28 @@ impl ConsensusEngine {
                 return Err(format!(
                     "block {block_id} {label}: step to goal mismatch for {mid}"
                 ));
+            }
+            // Python: if a local row exists for this maze, the claimed
+            // parent position/nonce must match it exactly. No local
+            // row (fresh snapshot join) skips the check.
+            if label == "maze_update" {
+                if let Ok(Some(db_row)) = self.db.get_maze_by_id(mid) {
+                    if let Some(ppa) = entry.get("parent_pos_attested").and_then(Value::as_array) {
+                        let claimed: Vec<i64> = ppa.iter().map(value_as_i64).collect();
+                        if claimed != vec![db_row.posx as i64, db_row.posy as i64, db_row.posz as i64] {
+                            return Err(format!(
+                                "block {block_id} {label}: parent_pos_attested mismatch for {mid}"
+                            ));
+                        }
+                    }
+                    if let Some(pmn) = entry.get("parent_movenonce") {
+                        if value_as_i64(pmn) != db_row.movenonce {
+                            return Err(format!(
+                                "block {block_id} {label}: parent_movenonce mismatch for {mid}"
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -7955,7 +7998,8 @@ use crate::pg::{PgBackend, SqlVal};
 use crate::types::{
     FinalityCheckpoint, MazeAttestation, MazeProofRow, MazeRow, MinerRow, PeerBanRow,
     RichListEntry, RichListResponse, StateSnapshotRow, TokenRow, Transaction, TransactionReceipt,
-    ACTIVE_MINER_WINDOW_BLOCKS, BLOCK_PROOF_KEYS, MIN_MAZE_SIZE, SCHEMA_VERSION, SUBS,
+    ACTIVE_MINER_WINDOW_BLOCKS, BLOCK_PROOF_KEYS, MAX_MAZE_SIZE, MIN_MAZE_SIZE, SCHEMA_VERSION,
+    SUBS,
 };
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -8757,6 +8801,57 @@ impl Database {
         )
         .optional()
         .map_err(|e| format!("get_block_by_id({block_id}) failed: {e}"))
+    }
+
+    /// Python `_proven_update_size`: newest sealed maze_update size
+    /// for `maze_id` in blocks with id < `upto_id`, scanning at most
+    /// 500 blocks newest-first; within a block, updates reversed.
+    /// Exact maze_id/miner_id match only (no case folding, no local
+    /// attestation/proof table -- those can be stale/fork state and
+    /// must never shadow sealed history or the snapshot map).
+    pub fn proven_update_size(&self, maze_id: &str, upto_id: u64) -> Option<i64> {
+        if maze_id.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT proof FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
+                 ORDER BY id DESC LIMIT 500",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![upto_id as i64], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .ok()?;
+        for r in rows {
+            let Ok(Some(proof_raw)) = r else { continue };
+            let Ok(proof) = serde_json::from_str::<Value>(&proof_raw) else {
+                continue;
+            };
+            let Some(updates) = proof.get("maze_updates").and_then(Value::as_array) else {
+                continue;
+            };
+            for u in updates.iter().rev() {
+                let umid = u
+                    .get("maze_id")
+                    .or_else(|| u.get("miner_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if umid != maze_id {
+                    continue;
+                }
+                let sz = u
+                    .get("new_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if (MIN_MAZE_SIZE as i64..=MAX_MAZE_SIZE as i64).contains(&sz) {
+                    return Some(sz);
+                }
+            }
+        }
+        None
     }
 
     pub fn get_block_by_hash(&self, hash: &str) -> Result<Option<Value>, String> {
@@ -9757,15 +9852,29 @@ impl Database {
     pub fn upsert_maze_proof(
         &self,
         maze_id: &str,
-        new_size: i64,
+        _new_size: i64,
         proof_json: &str,
         block_id: i64,
     ) -> Result<(), String> {
+        // Python MazeProofRepo.upsert: only real catches are stored.
+        // A ghost shrink (no caught_at_nonce) must never overwrite
+        // the catch record proving that size, or a later seal has no
+        // attestation_proof to attach and followers reject the size.
+        let Ok(proof) = serde_json::from_str::<Value>(proof_json) else {
+            return Ok(());
+        };
+        if proof.get("caught_at_nonce").is_none_or(Value::is_null) {
+            return Ok(());
+        }
+        let sz = proof.get("new_size").and_then(Value::as_i64).unwrap_or(0);
+        if !(MIN_MAZE_SIZE as i64..=MAX_MAZE_SIZE as i64).contains(&sz) {
+            return Ok(());
+        }
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO maze_proofs (maze_id, new_size, proof_json, updated_block)
              VALUES (?1,?2,?3,?4)",
-            params![maze_id, new_size, proof_json, block_id],
+            params![maze_id, sz, proof_json, block_id],
         )
         .map_err(|e| format!("upsert_maze_proof failed: {e}"))?;
         Ok(())
@@ -23288,6 +23397,15 @@ pub fn apply_state_snapshot(
         }
     }
 
+    // Python _load_state_snapshot sizes maze rows from the snapshot's
+    // own mazeatt entries; the R32 tip-attestation advance happens
+    // AFTER the load and touches only maze_attestations, never the
+    // maze row size. Capture snapshot sizes before the tip override
+    // so the winner row is not resized to the tip attested size.
+    let snapshot_maze_sizes: HashMap<String, i64> = mazeatts
+        .iter()
+        .map(|(mid, a)| (mid.clone(), a.last_size))
+        .collect();
     if height > 0 {
         if let Some(tip) = tip_block {
             if let Some(att) = tip.get("maze_attestation").and_then(Value::as_object) {
@@ -23478,13 +23596,13 @@ pub fn apply_state_snapshot(
                 .prepare(
                     "INSERT OR REPLACE INTO minermazes \
                      (maze_id, minerid, size, walldensityppm, seed, posx, posy, posz, goalx, goaly, goalz, movenonce, consecutivewallhits, turbulenceppm, growthcount, knowledge, lastgoalheight, lastactiveheight, mazeroot, invitedguest, guestlock, lastknowledgeheight, createdat, updatedat, ghostx, ghosty, ghostz) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, ?6, ?7, ?8, ?14, ?15, ?16, ?17, ?21, ?22, ?9, ?23, '', 0, ?24, ?10, ?10, ?18, ?19, ?20)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, ?6, ?7, ?8, ?14, ?15, ?16, ?17, ?21, ?22, ?9, ?23, NULL, 0, ?24, ?10, ?10, ?18, ?19, ?20)",
                 )
                 .map_err(|e| db_err("prepare minermazes", e))?;
             for (mid, m) in &mazes {
-                let sz = mazeatts
+                let sz = snapshot_maze_sizes
                     .get(mid)
-                    .map(|a| a.last_size)
+                    .copied()
                     .unwrap_or(MIN_MAZE_SIZE as i64);
                 let pres = preserved.get(mid.as_str()).filter(|pr| pr.0 == m.get("minerid").and_then(Value::as_str).unwrap_or(""));
                 stmt.execute(rusqlite::params![
@@ -23560,7 +23678,7 @@ pub fn apply_state_snapshot(
                     eid,
                     e.get("root").and_then(Value::as_str).unwrap_or(""),
                     cnt,
-                    if cnt >= 100 { 1 } else { 0 },
+                    if cnt == 100 { 1 } else { 0 },
                 ])
                 .map_err(|e| db_err("insert svf_epoch_roots", e))?;
             }
