@@ -2586,7 +2586,12 @@ pub fn repair_maze_row(row: &mut MazeRow, maze: &MazeData) -> MazeRepair {
             }
         }
     }
-    if row.mazeroot.is_empty() {
+    // FALLBACK-11191: row.mazeroot can be stale (snapshot row sized from
+    // mazeatt while seed/density/goal are the parent maze's, or preserved
+    // across a size change). The generated maze is authoritative for
+    // (seed,size,density,turb); a stale non-empty root sealed as
+    // parent_mazeroot is exactly the Python parent-root mismatch.
+    if row.mazeroot != maze.root_hex {
         row.mazeroot = maze.root_hex.clone();
         changed = true;
     }
@@ -2717,6 +2722,7 @@ pub struct SealCandidate {
     pub block_hash: String,
     pub snapshot: BTreeMap<String, Value>,
     pub created_at: f64,
+    pub sealed_pending: Vec<PendingMazeUpdate>,
 }
 
 // --- Consensus Engine -----------------------------------------------------
@@ -2902,8 +2908,31 @@ impl ConsensusEngine {
             self.total_minted.store(sum, Ordering::Release);
         }
 
+        // Restore unsealed pending maze updates persisted before a
+        // restart (block_id > tip). DB PK (block_id,minerid) keeps only
+        // the last step per miner per height; in-memory queue is richer.
+        if self.pending_maze_updates.lock().is_empty() {
+            let tip = self.height().saturating_sub(1) as i64;
+            if let Ok(rows) = self.db.get_pending_maze_updates_after(tip) {
+                let mut q = self.pending_maze_updates.lock();
+                for (_bid, _miner, json) in rows {
+                    if let Ok(upd) = serde_json::from_str::<PendingMazeUpdate>(&json) {
+                        if !q.contains(&upd) {
+                            q.push_back(upd);
+                        }
+                    }
+                }
+                if !q.is_empty() {
+                    info!("[Sync] Restored {} pending maze update(s) from DB", q.len());
+                }
+            }
+        }
         self.refresh_global_avg_size();
         Ok(())
+    }
+
+    pub fn pending_maze_update_count(&self) -> usize {
+        self.pending_maze_updates.lock().len()
     }
 
     pub fn height(&self) -> u64 {
@@ -2998,7 +3027,7 @@ impl ConsensusEngine {
                     specs.push(k);
                 }
             }
-            if entry.get("caught_at_nonce").is_some() {
+            if entry.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
                 let pseed = entry.get("parent_seed").and_then(Value::as_str).unwrap_or("");
                 let psz = entry.get("parent_size").map(value_as_i64).unwrap_or(0);
                 let pdens = entry.get("parent_density").map(value_as_i64).unwrap_or(0);
@@ -3040,6 +3069,17 @@ impl ConsensusEngine {
         snap_att: Option<&HashMap<String, i64>>,
         fallback_to_min: bool,
     ) -> Option<i64> {
+        self.resolve_actual_maze_size_expected(maze_id, block, snap_att, fallback_to_min, None)
+    }
+
+    fn resolve_actual_maze_size_expected(
+        &self,
+        maze_id: &str,
+        block: &Value,
+        snap_att: Option<&HashMap<String, i64>>,
+        fallback_to_min: bool,
+        expected_size: Option<i64>,
+    ) -> Option<i64> {
         // Exact Python `_resolve_actual_maze_size` order:
         // 1. this block's LAST maze_update for the maze (an invalid
         //    last size falls through, earlier updates do not count);
@@ -3052,6 +3092,25 @@ impl ConsensusEngine {
         // 3. snapshot attestation map.
         if maze_id.is_empty() {
             return if fallback_to_min { Some(MIN_MAZE_SIZE as i64) } else { None };
+        }
+        // SYNC-SHRINK-1 (Python _expected_size): a nonce-bearing proof
+        // matching the sealed candidate/attested size proves that size
+        // even when a stale last maze_update names another size.
+        if let Some(exp) = expected_size {
+            if valid_maze_size(exp).is_some() {
+                if let Some(ap) = block.get("attestation_proof").and_then(Value::as_array) {
+                    for pe in ap {
+                        let pmid = pe.get("maze_id").or_else(|| pe.get("miner_id"))
+                            .and_then(Value::as_str).unwrap_or("");
+                        if pmid.eq_ignore_ascii_case(maze_id)
+                            && pe.get("caught_at_nonce").is_some_and(|v| !v.is_null())
+                            && pe.get("new_size").map(value_as_i64) == Some(exp)
+                        {
+                            return Some(exp);
+                        }
+                    }
+                }
+            }
         }
         if let Some(updates) = block.get("maze_updates").and_then(Value::as_array) {
             // Python _last_updates_by_maze keys by maze_id or miner_id,
@@ -3118,6 +3177,10 @@ impl ConsensusEngine {
     }
 
     fn verify_maze_proof_entry(&self, block_id: u64, entry: &Value, label: &str) -> Result<(), String> {
+        self.verify_maze_proof_entry_snap(block_id, entry, label, None)
+    }
+
+    fn verify_maze_proof_entry_snap(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>) -> Result<(), String> {
         let mid = entry
             .get("maze_id")
             .or_else(|| entry.get("miner_id"))
@@ -3151,7 +3214,30 @@ impl ConsensusEngine {
             }
         }
 
-        if entry.get("caught_at_nonce").is_some() {
+        let has_catch_nonce = entry.get("caught_at_nonce").is_some_and(|v| !v.is_null());
+        if label == "maze_update" && !has_catch_nonce {
+            // Python growth-without-catch: prior = max(local row or 5,
+            // proven walk, snapshot attestation). A nonce-less ghost
+            // shrink below a stale local row is not growth.
+            let maze_key = entry.get("maze_id").and_then(Value::as_str)
+                .filter(|v| !v.is_empty()).unwrap_or(mid);
+            let mut prior: i64 = self.db.get_maze_by_id(maze_key).ok().flatten()
+                .map(|r| r.size).unwrap_or(MIN_MAZE_SIZE as i64);
+            if let Some(pv) = self.db.proven_update_size(maze_key, block_id) {
+                if valid_maze_size(pv).is_some() { prior = prior.max(pv); }
+            }
+            if let Some(map) = snap_att {
+                if let Some(&sv) = map.get(maze_key).or_else(|| map.get(&maze_key.to_ascii_lowercase())) {
+                    if valid_maze_size(sv).is_some() { prior = prior.max(sv); }
+                }
+            }
+            if (new_size as i64) > prior {
+                return Err(format!(
+                    "block {block_id} {label}: grows maze {mid} ({prior}->{new_size}) without a catch proof"
+                ));
+            }
+        }
+        if has_catch_nonce {
             let pseed = entry.get("parent_seed").and_then(Value::as_str).unwrap_or("");
             let psize_i = entry.get("parent_size").map(value_as_i64).unwrap_or(0);
             let psize = valid_maze_size(psize_i).ok_or_else(|| {
@@ -3227,7 +3313,12 @@ impl ConsensusEngine {
             // parent position/nonce must match it exactly. No local
             // row (fresh snapshot join) skips the check.
             if label == "maze_update" {
-                if let Ok(Some(db_row)) = self.db.get_maze_by_id(mid) {
+                // Python parity: db_row lookup key is miner_id (mid in
+                // its last_update_by_miner loop), not maze_id. Looking
+                // up by maze_id found the post-catch/snapshot row and
+                // rejected valid blocks on parent_pos_attested.
+                let miner_key = entry.get("miner_id").and_then(Value::as_str).unwrap_or(mid);
+                if let Ok(Some(db_row)) = self.db.get_maze_by_id(miner_key) {
                     if let Some(ppa) = entry.get("parent_pos_attested").and_then(Value::as_array) {
                         let claimed: Vec<i64> = ppa.iter().map(value_as_i64).collect();
                         if claimed != vec![db_row.posx as i64, db_row.posy as i64, db_row.posz as i64] {
@@ -3370,7 +3461,7 @@ impl ConsensusEngine {
 
         // R28-STRICT-SIZE check for attested maze
         let actual_size = self
-            .resolve_actual_maze_size(att_mid, block, snap_att, true)
+            .resolve_actual_maze_size_expected(att_mid, block, snap_att, true, Some(att_size))
             .unwrap_or(MIN_MAZE_SIZE as i64);
         if att_size != actual_size {
             return Err(format!(
@@ -3442,6 +3533,20 @@ impl ConsensusEngine {
                 "block {block_id}: winner_index {ld_widx} != rank {ld_rank} without takeover"
             ));
         }
+        // R28 candidate sizes (Python): resolvable candidate must equal
+        // actual; unresolvable is skipped, not rejected.
+        for c in &parsed_cands {
+            if let Some(actual) = self.resolve_actual_maze_size_expected(
+                &c.maze_id, block, snap_att, false, Some(c.size),
+            ) {
+                if actual != c.size {
+                    return Err(format!(
+                        "block {block_id}: lottery candidate {} size {} != actual {actual}",
+                        c.maze_id, c.size
+                    ));
+                }
+            }
+        }
 
         // global_shrink_factor bounds
         let gsf = block
@@ -3467,7 +3572,7 @@ impl ConsensusEngine {
             let entries: Vec<&Value> = last_by_miner.values().copied().collect();
             let results: Vec<Result<(), String>> = entries
                 .par_iter()
-                .map(|u| self.verify_maze_proof_entry(block_id, u, "maze_update"))
+                .map(|u| self.verify_maze_proof_entry_snap(block_id, u, "maze_update", snap_att))
                 .collect();
             for result in results {
                 result?;
@@ -3498,7 +3603,7 @@ impl ConsensusEngine {
                         "block {block_id}: duplicate attestation_proof for {pmid}"
                     ));
                 }
-                if pe.get("caught_at_nonce").is_none() {
+                if !pe.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
                     return Err(format!(
                         "block {block_id}: attestation_proof missing caught_at_nonce for {pmid}"
                     ));
@@ -6762,12 +6867,50 @@ impl ConsensusEngine {
         let total_reward = base_reward.saturating_add(total_fees);
         let merkle_root = compute_merkle_root(&tx_hashes);
 
-        let pending_updates: Vec<PendingMazeUpdate> = {
+        // FALLBACK-11191 producer pending: no take(32)/size filter and
+        // no clear-all on finalize (that silently lost every update
+        // past 32, every size-5 update, and every update arriving
+        // during signing; proven size / maze_state then diverged from
+        // live rows and followers rejected the next catch). Mirror
+        // Python: freeze all pending, prune superseded steps (last
+        // per miner+maze; candidates/winner keep every step), defer
+        // only offline-giant (>30, non-candidate) last updates, which
+        // stay pending for a later block.
+        let candidate_ids: HashSet<String> = candidates.iter()
+            .flat_map(|c| [c.maze_id.to_ascii_lowercase()])
+            .chain(rows_by_maze.values().map(|r| r.minerid.clone()))
+            .chain([winner_cand.maze_id.to_ascii_lowercase(), winner_miner.miner_id.clone()])
+            .collect();
+        let mut pending_updates: Vec<PendingMazeUpdate> = {
             let q = self.pending_maze_updates.lock();
-            q.iter()
-                .filter(|u| u.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) || u.new_size > MIN_MAZE_SIZE as i64)
-                .cloned()
-                .take(32)
+            let all: Vec<PendingMazeUpdate> = q.iter().cloned().collect();
+            let mut last_idx: HashMap<(String, String), usize> = HashMap::new();
+            for (i, u) in all.iter().enumerate() {
+                last_idx.insert((u.miner_id.clone(), u.maze_id.clone()), i);
+            }
+            let mut last_by_maze: HashMap<String, &PendingMazeUpdate> = HashMap::new();
+            for u in &all {
+                let k = if !u.maze_id.is_empty() { u.maze_id.clone() } else { u.miner_id.clone() };
+                last_by_maze.insert(k, u);
+            }
+            let defer: HashSet<String> = last_by_maze.iter()
+                .filter(|(k, u)| u.new_size > 30
+                    && !candidate_ids.contains(&k.to_ascii_lowercase())
+                    && !candidate_ids.contains(&u.miner_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !defer.is_empty() {
+                warn!("[SEAL-STALL-4] block {block_id}: deferring pending for {} offline giant maze(s) last size>30", defer.len());
+            }
+            all.into_iter().enumerate()
+                .filter(|(i, u)| {
+                    let k = if !u.maze_id.is_empty() { &u.maze_id } else { &u.miner_id };
+                    if defer.contains(k) { return false; }
+                    candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
+                        || candidate_ids.contains(&u.miner_id)
+                        || last_idx.get(&(u.miner_id.clone(), u.maze_id.clone())) == Some(i)
+                })
+                .map(|(_, u)| u)
                 .collect()
         };
 
@@ -6776,9 +6919,8 @@ impl ConsensusEngine {
         {
             let mut seen_ap: HashSet<String> = HashSet::new();
             let pend_index: HashMap<(String, i64), PendingMazeUpdate> = {
-                let q = self.pending_maze_updates.lock();
                 let mut idx: HashMap<(String, i64), PendingMazeUpdate> = HashMap::new();
-                for u in q.iter() {
+                for u in pending_updates.iter() {
                     if u.caught_at_nonce.is_some() {
                         idx.insert((u.maze_id.to_ascii_lowercase(), u.new_size), u.clone());
                     }
@@ -6797,7 +6939,7 @@ impl ConsensusEngine {
                     if let Ok(Some(pr)) = self.db.get_maze_proof_for_size(&cand.maze_id, cand.size)
                     {
                         if let Ok(val) = serde_json::from_str::<Value>(&pr.proof_json) {
-                            if val.get("caught_at_nonce").is_some()
+                            if val.get("caught_at_nonce").is_some_and(|v| !v.is_null())
                                 && val.get("new_size").map(value_as_i64) == Some(cand.size)
                             {
                                 found = Some(val);
@@ -6819,11 +6961,119 @@ impl ConsensusEngine {
             }
         }
 
-        let mut maze_state: Vec<Value> = rows_by_maze.values().map(|r| r.maze_state_entry()).collect();
-        maze_state.sort_by(|a, b| {
-            a.get("maze_id").and_then(Value::as_str).unwrap_or("")
-                .cmp(b.get("maze_id").and_then(Value::as_str).unwrap_or(""))
-        });
+        // Producer pre-sign validation (Python R69/R71 + self-verify
+        // discipline): a pending entry that verify would reject must
+        // never seal. Non-candidate invalid entries are quarantined
+        // (removed from queue, logged); candidate/winner invalid
+        // aborts this round before signing instead of sealing a block
+        // Python followers reject (11191 parent-root class).
+        {
+            let snap_att_map: HashMap<String, i64> = self.db.get_all_maze_attestations()
+                .unwrap_or_default().into_iter()
+                .map(|a| (a.maze_id, a.last_size)).collect();
+            let mut last_by_miner: HashMap<String, PendingMazeUpdate> = HashMap::new();
+            for u in &pending_updates {
+                if !u.miner_id.is_empty() {
+                    last_by_miner.insert(u.miner_id.clone(), u.clone());
+                }
+            }
+            let mut quarantine: HashSet<String> = HashSet::new();
+            for (miner_id, u) in &last_by_miner {
+                if valid_maze_size(u.new_size).is_none() { continue; }
+                let Ok(entry) = serde_json::to_value(u) else { continue };
+                if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", Some(&snap_att_map)) {
+                    if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
+                        || candidate_ids.contains(miner_id)
+                    {
+                        warn!("[SEAL] block {block_id}: candidate pending update invalid, aborting round: {e}");
+                        *self.next_block_time.write() = unix_now_f64() + 5.0;
+                        return Ok(None);
+                    }
+                    warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
+                    quarantine.insert(miner_id.clone());
+                }
+            }
+            if !quarantine.is_empty() {
+                pending_updates.retain(|u| !quarantine.contains(&u.miner_id));
+                self.pending_maze_updates.lock()
+                    .retain(|u| !quarantine.contains(&u.miner_id));
+            }
+            // Drop invalid attestation proofs; R71 size check below
+            // decides whether the round can still seal.
+            att_proofs.retain(|pf| {
+                match self.verify_maze_proof_entry(block_id, pf, "attestation_proof") {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("[SEAL] block {block_id}: dropping invalid attestation_proof: {e}");
+                        false
+                    }
+                }
+            });
+            // R71: winner + candidate sizes must resolve from the exact
+            // inputs verify will see (frozen pending + proofs, no snap).
+            let probe = json!({
+                "id": block_id,
+                "maze_updates": serde_json::to_value(&pending_updates).unwrap_or_default(),
+                "attestation_proof": att_proofs.clone(),
+            });
+            let win_actual = self.resolve_actual_maze_size_expected(
+                &winner_cand.maze_id, &probe, None, true, Some(winner_cand.size));
+            if win_actual != Some(winner_cand.size) {
+                warn!("[R71-SIZE-CHECK] block {block_id}: winner sealed size {} != verify actual {win_actual:?}, aborting round", winner_cand.size);
+                *self.next_block_time.write() = unix_now_f64() + 1.0;
+                return Ok(None);
+            }
+            for c in &candidates {
+                if c.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) { continue; }
+                if let Some(actual) = self.resolve_actual_maze_size_expected(
+                    &c.maze_id, &probe, None, false, Some(c.size)) {
+                    if actual != c.size {
+                        warn!("[R71-SIZE-CHECK] block {block_id}: candidate {} sealed size {} != verify actual {actual}, aborting round", c.maze_id, c.size);
+                        *self.next_block_time.write() = unix_now_f64() + 1.0;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        // maze_state: ALL attested committed rows with this block's
+        // pending applied (Python _final_maze_rows/_build_maze_state),
+        // not only lottery candidates. Non-candidate attested values
+        // are in the state_root; omitting them left snapshot followers
+        // with stale seed/density/goal for that maze.
+        let final_maze_entries: Vec<Value> = {
+            let att_ids: HashSet<String> = self.db.get_all_maze_attestations()
+                .unwrap_or_default().iter()
+                .map(|a| a.maze_id.to_ascii_lowercase()).collect();
+            let mut by_id: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+            for r in self.db.get_all_mazes().unwrap_or_default() {
+                if att_ids.contains(&r.maze_id.to_ascii_lowercase()) {
+                    by_id.insert(r.maze_id.clone(), r.maze_state_entry());
+                }
+            }
+            for r in rows_by_maze.values() {
+                by_id.insert(r.maze_id.clone(), r.maze_state_entry());
+            }
+            for u in &pending_updates {
+                let mid = if !u.maze_id.is_empty() { u.maze_id.clone() } else { u.miner_id.clone() };
+                if mid.is_empty() { continue; }
+                let entry = by_id.entry(mid.clone()).or_insert_with(|| json!({
+                    "maze_id": mid, "minerid": u.miner_id,
+                    "walldensityppm": u.new_density, "seed": u.seed,
+                    "goalx": u.goal[0], "goaly": u.goal[1], "goalz": u.goal[2],
+                }));
+                if let Some(o) = entry.as_object_mut() {
+                    if !u.miner_id.is_empty() { o.insert("minerid".into(), json!(u.miner_id)); }
+                    o.insert("walldensityppm".into(), json!(u.new_density));
+                    o.insert("seed".into(), json!(u.seed));
+                    o.insert("goalx".into(), json!(u.goal[0]));
+                    o.insert("goaly".into(), json!(u.goal[1]));
+                    o.insert("goalz".into(), json!(u.goal[2]));
+                }
+            }
+            by_id.into_values().collect()
+        };
+        let maze_state: Vec<Value> = final_maze_entries.clone();
         let has_complex_seal_txs = txs.iter().any(|tx| {
             let t = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
             !matches!(t, "send" | "burn")
@@ -6848,10 +7098,11 @@ impl ConsensusEngine {
                         let _ = self.db.add_balance(&rw_l, rew);
                     }
                     if let Ok(mut s) = self.state.build_snapshot(block_id) {
-                        for r in rows_by_maze.values() {
-                            let mk = format!("maze:{}", r.maze_id);
+                        for e in &final_maze_entries {
+                            let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                            let mk = format!("maze:{mid}");
                             if s.contains_key(&mk) {
-                                s.insert(mk, r.maze_state_entry());
+                                s.insert(mk, e.clone());
                             }
                         }
                         dry_snap = Some(s);
@@ -6915,11 +7166,13 @@ impl ConsensusEngine {
                     s.insert(tk, Value::from(cur.saturating_add(val)));
                 }
             }
-            // Only update `maze:{id}` entries that already have an attestation (matches node.py:28325).
-            for r in rows_by_maze.values() {
-                let mk = format!("maze:{}", r.maze_id);
+            // Only update `maze:{id}` entries already in the snapshot
+            // (Python _final_rows loop), now for every attested maze.
+            for e in &final_maze_entries {
+                let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                let mk = format!("maze:{mid}");
                 if s.contains_key(&mk) {
-                    s.insert(mk, r.maze_state_entry());
+                    s.insert(mk, e.clone());
                 }
             }
             let w_key = format!("bal:{}", winner_miner.wallet.to_ascii_lowercase());
@@ -6963,7 +7216,7 @@ impl ConsensusEngine {
                 "pubkey": winner_cand.maze_id,
                 "size": winner_cand.size,
             },
-            "maze_updates": pending_updates,
+            "maze_updates": pending_updates.clone(),
             "attestation_proof": att_proofs,
             "global_shrink_factor": self.global_shrink_factor(),
             "slashes": [],
@@ -6989,6 +7242,7 @@ impl ConsensusEngine {
             block_hash,
             snapshot: snap,
             created_at: now,
+            sealed_pending: pending_updates,
         }))
     }
 
@@ -7019,13 +7273,31 @@ impl ConsensusEngine {
             obj.insert("hash".to_string(), Value::String(candidate.block_hash.clone()));
             obj.insert("signature".to_string(), Value::String(signature_hex.to_string()));
         }
+        // Self-verify (Python _seal_signed_block): never append/broadcast
+        // a block followers would reject. Pending stays queued on failure.
+        if let Err(e) = self.verify_block_proof(&sealed, None, false) {
+            warn!("[SEAL] block {} self-verify failed, not sealing: {e}", candidate.block_id);
+            *self.seal_priority_until.write() = 0.0;
+            *self.next_block_time.write() = unix_now_f64() + 5.0;
+            return Ok(None);
+        }
         self.append_block(&sealed, false)?;
         let _ = self.state.save_snapshot_row(
             candidate.block_id,
             sealed.get("state_root").and_then(Value::as_str).unwrap_or(""),
             &candidate.snapshot,
         );
-        self.pending_maze_updates.lock().clear();
+        {
+            // Remove only the updates this block sealed; updates that
+            // arrived during signing and deferred giants stay pending.
+            let mut q = self.pending_maze_updates.lock();
+            for sealed_u in &candidate.sealed_pending {
+                if let Some(pos) = q.iter().position(|u| u == sealed_u) {
+                    q.remove(pos);
+                }
+            }
+        }
+        let _ = self.db.prune_pending_maze_updates(candidate.block_id as i64);
         *self.seal_priority_until.write() = 0.0;
         info!(
             "[PoSW] Block {} won by {}, reward={} MCX",
@@ -17088,6 +17360,8 @@ pub struct P2pManager {
     sync_paused_until: Mutex<f64>,
     stuck_cycles: AtomicUsize,
     stuck_peer: Mutex<Option<String>>,
+    last_import_reject: Arc<Mutex<Option<(u64, String, f64)>>>,
+    fork_check_ts: Mutex<f64>,
     hb_beat: AtomicU64,
 
     pending_tip_reqs: Mutex<HashMap<String, oneshot::Sender<(u64, String)>>>,
@@ -17173,6 +17447,8 @@ impl P2pManager {
             sync_paused_until: Mutex::new(0.0),
             stuck_cycles: AtomicUsize::new(0),
             stuck_peer: Mutex::new(None),
+            last_import_reject: Arc::new(Mutex::new(None)),
+            fork_check_ts: Mutex::new(0.0),
             hb_beat: AtomicU64::new(0),
             pending_tip_reqs: Mutex::new(HashMap::new()),
             pending_snapshot_reqs: Mutex::new(HashMap::new()),
@@ -18495,13 +18771,22 @@ impl P2pManager {
                             self.unmark_seen_block(&bhash);
                         }
                         "disconnected" | "ignored" => {
-                            let start = bid.saturating_sub(100);
+                            // Python SYNC-SLOW-1: server caps batches at
+                            // 50 from START, so [bid-100, tail] returned
+                            // only old blocks. Missing range first,
+                            // else tip window.
+                            let local_h = self.consensus.height();
                             let peer_tail = peer
                                 .raw_height
                                 .load(Ordering::Acquire)
                                 .saturating_sub(1)
                                 .max(bid);
-                            let req = json!({ "start": start, "end": peer_tail });
+                            let (start, end) = if bid >= local_h {
+                                (local_h, peer_tail.min(local_h + (SYNC_BATCH_BLOCKS as u64) - 1))
+                            } else {
+                                (peer_tail.saturating_sub((SYNC_BATCH_BLOCKS as u64) - 1), peer_tail)
+                            };
+                            let req = json!({ "start": start, "end": end });
                             if let Ok(bytes) = serde_json::to_vec(&req) {
                                 let _ = self.send_message(&peer, MSG_GET_BLOCKS, bytes);
                             }
@@ -18642,6 +18927,7 @@ impl P2pManager {
         let seed = Arc::clone(&self.seed);
         let health = Arc::clone(&self.health);
         let miner_hub = Arc::clone(&self.miner_hub);
+        let reject_slot = Arc::clone(&self.last_import_reject);
 
         let res = tokio::task::spawn_blocking(move || {
             let Some(bid) = block.get("id").and_then(Value::as_u64) else {
@@ -18670,10 +18956,12 @@ impl P2pManager {
             let _guard = consensus.begin_import_guard();
             if let Err(e) = consensus.verify_block_proof(&block, None, false) {
                 warn!("[Verify] Rejected block {}: {}", bid, e);
+                *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
                 return "rejected";
             }
             if let Err(e) = consensus.append_block(&block, true) {
                 warn!("[Import] Append failed for block {}: {}", bid, e);
+                *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
                 return "rejected";
             }
             health.record_block();
@@ -18695,6 +18983,7 @@ impl P2pManager {
         let seed = Arc::clone(&self.seed);
         let health = Arc::clone(&self.health);
         let miner_hub = Arc::clone(&self.miner_hub);
+        let reject_slot = Arc::clone(&self.last_import_reject);
 
         tokio::task::spawn_blocking(move || {
             let _guard = consensus.begin_import_guard();
@@ -18803,10 +19092,12 @@ impl P2pManager {
                 }
                 if let Err(e) = consensus.verify_block_proof(&block, None, false) {
                     warn!("[Import] Block {} failed verify_block_proof: {}", bid, e);
+                    *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
                     break;
                 }
                 if let Err(e) = consensus.append_block(&block, true) {
                     warn!("[Import] Block {} failed append_block: {}", bid, e);
+                    *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
                     break;
                 }
                 imported += 1;
@@ -19105,6 +19396,14 @@ impl P2pManager {
             }
         }
 
+        if fetched.len() as u64 != end - start + 1 {
+            warn!(
+                "[Sync] Snapshot history incomplete window ({}/{} blocks) - rejecting snapshot",
+                fetched.len(),
+                end - start + 1
+            );
+            return None;
+        }
         // Verify block hashes and phash links back to tip_block
         let ordered: Vec<Value> = fetched
             .iter()
@@ -19159,10 +19458,16 @@ impl P2pManager {
     }
 
     async fn try_snapshot_sync(self: &Arc<Self>, peer_list: &[Arc<PeerHandle>]) -> bool {
+        self.try_snapshot_sync_force(peer_list, false).await
+    }
+
+    async fn try_snapshot_sync_force(self: &Arc<Self>, peer_list: &[Arc<PeerHandle>], force: bool) -> bool {
         let now = unix_now_f64();
         {
             let last = *self.snapshot_last_attempt.lock();
-            if now - last < SNAPSHOT_RETRY_COOLDOWN as f64 {
+            // Python force cooldown is 15s, normal 60s.
+            let cooldown = if force { 15.0 } else { SNAPSHOT_RETRY_COOLDOWN as f64 };
+            if now - last < cooldown {
                 return false;
             }
         }
@@ -19435,16 +19740,23 @@ impl P2pManager {
                 continue;
             }
             let stuck_addr = self.stuck_peer.lock().clone();
+            // SYNC-LATCH-1 (Python): never exclude the only ahead peer.
+            // Excluding it when a second peer is behind made best<=local
+            // forever and snapshot rescue unreachable (top-only seed).
+            let local_h0 = self.consensus.height();
+            let ahead: Vec<Arc<PeerHandle>> = peers.iter()
+                .filter(|p| p.raw_height.load(Ordering::Acquire) > local_h0)
+                .cloned().collect();
             let candidates: Vec<Arc<PeerHandle>> = {
-                let filtered: Vec<Arc<PeerHandle>> = peers
-                    .iter()
+                let filtered: Vec<Arc<PeerHandle>> = ahead.iter()
                     .filter(|p| stuck_addr.as_deref() != Some(p.address.as_str()))
-                    .cloned()
-                    .collect();
-                if filtered.is_empty() {
-                    peers.clone()
-                } else {
+                    .cloned().collect();
+                if !filtered.is_empty() {
                     filtered
+                } else if !ahead.is_empty() {
+                    ahead
+                } else {
+                    peers.clone()
                 }
             };
             let Some(best_peer) = candidates
@@ -19463,17 +19775,39 @@ impl P2pManager {
                     info!("[Sync] Caught up to peer height {} - re-enabling production", local_h);
                 }
                 if best_h == local_h && local_h > 0 {
-                    // Check for equal-height fork
-                    let start = local_h.saturating_sub(10); // SYNC-SLOW-1 tip window [h-10,h-1]
-                    if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": local_h - 1 }))
-                    {
-                        let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
+                    // Equal-height fork check at most once per 120s (Python).
+                    let now = unix_now_f64();
+                    let due = {
+                        let mut ts = self.fork_check_ts.lock();
+                        if now - *ts >= 120.0 { *ts = now; true } else { false }
+                    };
+                    if due {
+                        let start = local_h.saturating_sub(10);
+                        if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": local_h - 1 })) {
+                            let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
+                        }
                     }
                 }
                 continue;
             }
 
             let gap = best_h.saturating_sub(local_h);
+            // Import-reject snapshot rescue (Python): a block rejected
+            // at the current tip (e.g. parent maze root) will reject
+            // forever by block sync; snapshot can jump past it if a
+            // newer valid tip exists. Fail-closed if tip itself bad.
+            {
+                let rej = self.last_import_reject.lock().clone();
+                if let Some((rej_h, reason, rej_ts)) = rej {
+                    if rej_h == local_h && unix_now_f64() - rej_ts < 300.0 {
+                        warn!("[Sync] Import rejected at tip {local_h} ({reason}); snapshot rescue");
+                        if self.try_snapshot_sync_force(&peers, true).await {
+                            *self.last_import_reject.lock() = None;
+                            continue;
+                        }
+                    }
+                }
+            }
             let missing_ancestor = local_h > MEDIAN_WINDOW_BLOCKS as u64
                 && self.db.get_block_by_id(local_h - 1).ok().flatten().is_none();
 
@@ -23286,9 +23620,10 @@ pub fn build_state_snapshot(
     }
 
     let attestations = db.get_all_maze_attestations()?;
-    let att_ids: HashSet<String> = attestations.iter().map(|a| a.maze_id.clone()).collect();
+    // Python _committed_maze_rows matches LOWER(maze_id) both sides.
+    let att_ids: HashSet<String> = attestations.iter().map(|a| a.maze_id.to_ascii_lowercase()).collect();
     for m in db.get_all_mazes()? {
-        if att_ids.contains(&m.maze_id) {
+        if att_ids.contains(&m.maze_id.to_ascii_lowercase()) {
             snap.insert(format!("maze:{}", m.maze_id), m.maze_state_entry());
         }
     }
@@ -24570,7 +24905,7 @@ pub const SNAPSHOT_SYNC_THRESHOLD: u64 = 200;
 pub const SNAPSHOT_WINDOW: u64 = 100;
 pub const SNAPSHOT_RETRY_COOLDOWN: u64 = 60;
 pub const SNAP_HIST_CHUNK_SIZE: usize = 25;
-pub const SNAP_HIST_DEADLINE_CAP_SEC: u64 = 150;
+pub const SNAP_HIST_DEADLINE_CAP_SEC: u64 = 90; // Python _hist_start+90 cap inside 90s attempt
 
 pub const BURN_ADDRESS_ZERO: &str = "0x0000000000000000000000000000000000000000";
 pub const BURN_ADDRESS_DEAD: &str = "0x000000000000000000000000000000000000dEaD";
@@ -24812,7 +25147,7 @@ where
 
 // --- Core Data Structures -------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingMazeUpdate {
     #[serde(default)]
     pub maze_id: String,
