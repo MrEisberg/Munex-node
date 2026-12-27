@@ -15620,8 +15620,10 @@ impl Mempool {
         let sn_key = (from_lower.clone(), nonce_u);
         if let Some(old_hash) = guard.by_sender_nonce.get(&sn_key).cloned() {
             let old_fee = guard.by_hash.get(&old_hash).map(|e| e.fee).unwrap_or(0);
-            let min_replace = ((old_fee as f64) * self.rbf_increment).ceil() as u64;
-            if fee_u < min_replace.max(old_fee.saturating_add(1)) {
+            // Strict > old x increment, integer-exact (float ceil
+            // made 21000 -> 23101 by accident; rule is floor+1).
+            let min_replace = ((old_fee as u128 * 11) / 10 + 1) as u64;
+            if fee_u < min_replace {
                 return Err(format!(
                     "RBF fee too low for nonce {nonce_u}: need >= {min_replace}, got {fee_u}"
                 ));
@@ -31730,7 +31732,8 @@ async fn handle_miner_ws(
                         "address": addr,
                         "balance": bal,
                         "mcx": (bal as f64) / (SUBS as f64),
-                        "nonce": nonce,
+                        "nonce": pending_nonce,
+                        "confirmed_nonce": nonce,
                         "pending_nonce": pending_nonce,
                     }),
                 );
