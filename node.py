@@ -36041,6 +36041,13 @@ class P2PNode:
         finally:
             self._snapshot_sync_running = False
             self._snapshot_attempt_started = 0.0
+            # SYNC-LATCH-1: blocks buffered while the snapshot ran
+            # (MSG_BLOCKS buffer branch never drains) must import
+            # once it ends, success or failure.
+            try:
+                await self.node._drain_sync_buffer()
+            except Exception:
+                pass
 
     async def _request_checkpoints(self, peers: List[EncryptedPeer], timeout: float = 5.0) -> Optional[Dict]:
         futures = {}
@@ -36167,7 +36174,14 @@ class P2PNode:
             if not peer_list:
                 continue
             stuck_peer = getattr(self, "_stuck_peer", None)
-            candidates = [p for p in peer_list if getattr(p, "address", None) != stuck_peer] or peer_list
+            # SYNC-LATCH-1: never exclude the only ahead peer. With a
+            # second peer at/behind local height, excluding the stuck
+            # ahead peer made best_height <= height forever and the
+            # snapshot rescue below unreachable (live 10983 vs 11022,
+            # buffered 39, windows re-sent, no progress).
+            _ahead = [p for p in peer_list if int(getattr(p, "height", 0) or 0) > int(self.node.height)]
+            candidates = ([p for p in _ahead if getattr(p, "address", None) != stuck_peer]
+                          or _ahead or peer_list)
             best_peer = max(candidates, key=lambda p: p.height)
             best_height = best_peer.height
             # WINLAG-6: caught up (or ahead) - a stuck-cycle trip must
@@ -37223,7 +37237,7 @@ class MicroCoreNode:
         return None
 
 
-    async def _resolve_actual_maze_size(self, att_mid, block, _proven_base=None, _snap_att=None, _reorg_mode=False, _fallback_to_min=True):
+    async def _resolve_actual_maze_size(self, att_mid, block, _proven_base=None, _snap_att=None, _reorg_mode=False, _fallback_to_min=True, _expected_size=None):
         """R29: resolve the ACTUAL size of a maze from sealed/proven state.
 
         First available wins:
@@ -37248,6 +37262,19 @@ class MicroCoreNode:
         _mid = str(att_mid or "")
         if not _mid:
             return MIN_MAZE_SIZE if _fallback_to_min else None
+        # SYNC-SHRINK-1: a nonce-bearing attestation_proof matching
+        # the sealed candidate/attested size proves that size even
+        # when a stale last maze_update in the same block (pending
+        # truncation/late seal on the producer) names another size
+        # (live 10989+: candidate 12, last update 7, proof 12).
+        # Proof replay below still validates root/parent/+1.
+        if _expected_size is not None:
+            for _pe in (block.get("attestation_proof") or []):
+                if not isinstance(_pe, dict) or _pe.get("caught_at_nonce") is None:
+                    continue
+                _pm = str(_pe.get("maze_id") or _pe.get("miner_id") or "")
+                if _pm.lower() == _mid.lower() and _valid_maze_size(_pe.get("new_size")) == int(_expected_size):
+                    return int(_expected_size)
         _lu = _last_updates_by_maze(block.get("maze_updates", []) or [])
         _lu_e = _lu.get(_mid) or _lu.get(_mid.lower())
         if isinstance(_lu_e, dict):
@@ -38774,7 +38801,7 @@ class MicroCoreNode:
         # R28-STRICT-SIZE: the attested size must EQUAL the actual maze size.
         # No cap -- a cap only limits how much can be lied about; equality
         # against the actual state makes lying impossible.
-        _actual_size = await self._resolve_actual_maze_size(att_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode)
+        _actual_size = await self._resolve_actual_maze_size(att_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _expected_size=att_size)
         if _actual_size is None or att_size != int(_actual_size):
             logger.warning(f"[Verify] Block {block['id']} attested size {att_size} != actual maze size {_actual_size} for {att_mid[:16]} (R28-STRICT-SIZE)")
             return False
@@ -38863,7 +38890,7 @@ class MicroCoreNode:
             for _clw, _cl in _ld_pos:
                 _cl_mid = str(_cl.get("maze_id", "") or "")
                 _cl_sz = int(_cl.get("size", 0))
-                _cl_actual = await self._resolve_actual_maze_size(_cl_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _fallback_to_min=False)
+                _cl_actual = await self._resolve_actual_maze_size(_cl_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _fallback_to_min=False, _expected_size=_cl_sz)
                 if _cl_actual is not None and _cl_sz != int(_cl_actual):
                     logger.warning(f"[Verify] Block {block['id']} lottery candidate {_cl_mid[:16]} size {_cl_sz} != actual {_cl_actual} (R28-STRICT-SIZE)")
                     return False
@@ -38956,8 +38983,31 @@ class MicroCoreNode:
                     return False
 
             # enlarges a maze must carry the catch proof; otherwise the attested
-            _prior_row = await self.maze_repo.get_by_maze_id(mid)
+            # SYNC-SHRINK-1: mid is miner_id (PC_...), rows are keyed
+            # by maze pubkey. Looking up by miner_id always missed,
+            # prior defaulted to 5, and every nonce-less ghost
+            # shrink 15->14 read as unproven growth 5->14 (live
+            # block 10983 reject, Python stuck, buffered 39).
+            _maze_key = str(update.get("maze_id") or mid)
+            _prior_row = await self.maze_repo.get_by_maze_id(_maze_key)
             _prior_size = int(_prior_row["size"]) if (_prior_row and _prior_row.get("size") is not None) else int(MIN_MAZE_SIZE)
+            # SYNC-SHRINK-1: local row can lag sealed size (snapshot
+            # sizing / missed growths); a ghost-shrink update
+            # (old_size>new_size, nonce-less) then looks like growth
+            # vs the stale row and every Rust-sealed block carrying
+            # one was rejected forever. Sealed provenance (proven
+            # walk / snapshot attestation) is the prior size that
+            # counts, exactly as R28 resolver treats it.
+            try:
+                _proven_prior = await self._proven_update_size(_maze_key, int(block.get("id", 0)), _proven_base if _reorg_mode else None)
+            except Exception:
+                _proven_prior = None
+            if _valid_maze_size(_proven_prior) is not None:
+                _prior_size = max(_prior_size, int(_proven_prior))
+            if isinstance(_snap_att, dict):
+                _sv = _snap_att.get(_maze_key, _snap_att.get(str(_maze_key).lower()))
+                if _valid_maze_size(_sv) is not None:
+                    _prior_size = max(_prior_size, int(_sv))
             if new_size > _prior_size and update.get("caught_at_nonce") is None:
                 logger.warning(f"[Verify] Block {block['id']} grows maze {mid[:16]} ({_prior_size}->{new_size}) without a catch proof — reject")
                 return False
@@ -40205,6 +40255,12 @@ class MicroCoreNode:
                             break
                 if common_height < 0:
                     self._log_import_skip(bid, "fork-unknown-parent", f"[IMPORT] Fork at {bid} with unknown parent; skipping")
+                    if bid == int(self.height):
+                        # SYNC-LATCH-1: tip block's parent is not our
+                        # tip and no ancestor matches: only snapshot
+                        # rescue can repair; record it so the sync
+                        # loop's reject rescue fires.
+                        self._last_import_reject = (int(bid), "fork-unknown-parent", time.time())
                     continue
 
                 our_blocks = await self.block_repo.get_range(common_height + 1, self.height, limit=500)
