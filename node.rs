@@ -2742,13 +2742,14 @@ pub struct ConsensusEngine {
     seal_priority_until: RwLock<f64>,
 
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    pending_pow: Mutex<HashMap<String, (String, u32, f64)>>,
+    pending_pow: Mutex<HashMap<String, PendingWallPow>>,
     pending_maze_updates: Mutex<VecDeque<PendingMazeUpdate>>,
     pos_history: Mutex<HashMap<String, VecDeque<(i32, i32, i32)>>>,
     oscillating_mazes: Mutex<HashSet<String>>,
     ghost_cycle: Mutex<HashMap<String, (Vec<(i32, i32, i32)>, usize)>>,
     ghost_step_nonce: Mutex<HashMap<String, i64>>,
-    r64_ghost_acc2: Mutex<HashMap<String, u32>>,
+    r64_ghost_acc2: Mutex<HashMap<String, i64>>,
+    ghost_wall_credit_nonce: Mutex<HashMap<String, i64>>,
     goal_flee_cooldown: Mutex<HashMap<String, i64>>,
     goal_prev_pos: Mutex<HashMap<String, (i32, i32, i32)>>,
     goal_recent: Mutex<HashMap<String, VecDeque<(i32, i32, i32)>>>,
@@ -2758,6 +2759,45 @@ pub struct ConsensusEngine {
     in_flight_prewarms: Arc<Mutex<HashSet<String>>>,
 }
 
+
+#[derive(Clone)]
+struct PendingWallPow {
+    seed: String,
+    difficulty: u32,
+    ts: f64,
+    shrunk: bool,
+    pre_size: i64,
+    pre_pos: (i32, i32, i32),
+    pre_goal: (i32, i32, i32),
+}
+
+fn old_miner_transition_state_json(old: &MazeRow, new: &MazeRow, caught: bool, shrink: bool, ghost_caught: bool) -> Value {
+    json!({
+        "caught": caught,
+        "shrink": shrink,
+        "ghost_caught": ghost_caught,
+        "size": old.size,
+        "newsize": new.size,
+        "position": [old.posx, old.posy, old.posz],
+        "newspawn": [new.posx, new.posy, new.posz],
+        "goal": [old.goalx, old.goaly, old.goalz],
+        "newgoal": [new.goalx, new.goaly, new.goalz],
+        "growthcount": old.growthcount,
+        "new_growthcount": new.growthcount,
+        "movenonce": old.movenonce,
+        "new_movenonce": new.movenonce,
+        "ghost": new.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
+    })
+}
+
+pub fn ghost_steps_from_acc(acc: i64, delta: i64, half: i64) -> (usize, i64) {
+    let total = acc + delta.max(0) * half;
+    if total <= 0 {
+        (0, total)
+    } else {
+        ((total / 2) as usize, total % 2)
+    }
+}
 
 fn old_miner_state_json(row: &MazeRow, caught: bool, shrink: bool, ghost_caught: bool) -> Value {
     json!({
@@ -2815,6 +2855,7 @@ impl ConsensusEngine {
             ghost_cycle: Mutex::new(HashMap::new()),
             ghost_step_nonce: Mutex::new(HashMap::new()),
             r64_ghost_acc2: Mutex::new(HashMap::new()),
+            ghost_wall_credit_nonce: Mutex::new(HashMap::new()),
             goal_flee_cooldown: Mutex::new(HashMap::new()),
             goal_prev_pos: Mutex::new(HashMap::new()),
             goal_recent: Mutex::new(HashMap::new()),
@@ -4521,22 +4562,53 @@ impl ConsensusEngine {
             .lock()
             .insert(new.maze_id.clone(), new.movenonce);
         self.r64_ghost_acc2.lock().remove(&new.maze_id);
+        self.ghost_wall_credit_nonce.lock().remove(&new.maze_id);
         self.goal_prev_pos.lock().remove(&new.maze_id);
         self.goal_recent.lock().remove(&new.maze_id);
     }
 
     pub fn ensure_miner_maze(&self, miner_id: &str, maze_id: &str) -> Result<MazeRow, String> {
-        if let Some(mut existing) = self.get_maze_hot_or_db(miner_id, maze_id)? {
-            // Register/state self-heal (Python `_load_or_create_maze`):
-            // synced rows routinely carry walled/OOB/no-path pos/goal.
-            let lock = self.lock_for_maze(maze_id);
+        // Python `_load_or_create_maze` exact ownership: a miner that
+        // already owns a valid-pubkey maze keeps it across reconnects
+        // (requested id ignored); an existing row under the requested
+        // id is reassigned to this miner (ws layer rejects only when
+        // the previous owner is still actively connected). Returning
+        // the foreign row unchanged bound the session to a maze every
+        // move then rejected: "Maze not owned by signer" loop.
+        let owned = self.db.get_mazes_by_miner(miner_id)?;
+        let owned_valid = owned
+            .into_iter()
+            .filter(|r| {
+                r.maze_id.len() == 130
+                    && r.maze_id.starts_with("04")
+                    && hex::decode(&r.maze_id).map(|b| b.len() == 65).unwrap_or(false)
+            })
+            .max_by(|a, b| {
+                a.movenonce
+                    .cmp(&b.movenonce)
+                    .then(a.updatedat.partial_cmp(&b.updatedat).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        let effective_id: String = match &owned_valid {
+            Some(r) => r.maze_id.clone(),
+            None => maze_id.to_string(),
+        };
+        if let Some(mut existing) = self.db.get_maze_by_id(&effective_id)? {
+            let lock = self.lock_for_maze(&effective_id);
             let _guard = lock.lock();
-            if let Some(fresh) = self.get_maze_hot_or_db(miner_id, maze_id)? {
+            if let Some(fresh) = self.db.get_maze_by_id(&effective_id)? {
                 existing = fresh;
             }
+            if existing.minerid != miner_id {
+                existing.minerid = miner_id.to_string();
+                self.db.upsert_maze(&existing)?;
+            }
             self.repair_row_persist(&mut existing)?;
+            self.hot_mazes
+                .write()
+                .insert(existing.maze_id.clone(), (existing.clone(), false));
             return Ok(existing);
         }
+        let maze_id = effective_id.as_str();
         // Python new maze: size 5, MIN_WALL_DENSITY_PPM, turb 0,
         // seed keccak(b"MCXPOGSEEDV1" + maze_id), seeded random spawn.
         let sz = MIN_MAZE_SIZE;
@@ -4589,16 +4661,24 @@ impl ConsensusEngine {
         Ok(row)
     }
 
+    pub fn pending_wall_shrunk(&self, maze_id: &str) -> bool {
+        self.pending_pow
+            .lock()
+            .get(maze_id)
+            .map(|p| p.shrunk && unix_now_f64() - p.ts <= 60.0)
+            .unwrap_or(false)
+    }
+
     pub fn submit_wall_pow(&self, maze_id: &str, nonce: u64) -> Result<bool, String> {
         let pending = self.pending_pow.lock().get(maze_id).cloned();
-        let Some((seed, diff, ts)) = pending else {
+        let Some(pending) = pending else {
             return Ok(true);
         };
-        if unix_now_f64() - ts > 60.0 {
+        if unix_now_f64() - pending.ts > 60.0 {
             self.pending_pow.lock().remove(maze_id);
             return Ok(true);
         }
-        if verify_wall_pow(&seed, diff, nonce) {
+        if verify_wall_pow(&pending.seed, pending.difficulty, nonce) {
             self.pending_pow.lock().remove(maze_id);
             Ok(true)
         } else {
@@ -4849,6 +4929,7 @@ impl ConsensusEngine {
         let sig_ok = [
             miner.pub_key.as_str(),
             miner.effective_block_signing_pub(),
+            row.maze_id.as_str(),
             maze_id,
         ]
         .iter()
@@ -4916,27 +4997,38 @@ impl ConsensusEngine {
         // Check pending wall PoW
         {
             let mut pow_map = self.pending_pow.lock();
-            if let Some((seed, diff, ts)) = pow_map.get(maze_id).cloned() {
-                if unix_now_f64() - ts > 60.0 {
-                    pow_map.remove(maze_id);
+            if let Some(pending) = pow_map.get(&row.maze_id).cloned() {
+                if unix_now_f64() - pending.ts > 60.0 {
+                    pow_map.remove(&row.maze_id);
                 } else {
+                    let pre_row = {
+                        let mut r = row.clone();
+                        r.size = pending.pre_size;
+                        r.posx = pending.pre_pos.0;
+                        r.posy = pending.pre_pos.1;
+                        r.posz = pending.pre_pos.2;
+                        r.goalx = pending.pre_goal.0;
+                        r.goaly = pending.pre_goal.1;
+                        r.goalz = pending.pre_goal.2;
+                        r
+                    };
                     return Ok(MoveOutcome {
                         accepted: false,
                         reason: "Wall hit".to_string(),
                         response: json!({
                             "type": "wall_hit",
-                            "seed": seed,
-                            "difficulty": diff,
-                            "position": [row.posx, row.posy, row.posz],
-                            "start": [row.posx, row.posy, row.posz],
-                            "goal": [row.goalx, row.goaly, row.goalz],
+                            "seed": pending.seed,
+                            "difficulty": pending.difficulty,
+                            "position": [pending.pre_pos.0, pending.pre_pos.1, pending.pre_pos.2],
+                            "start": [pending.pre_pos.0, pending.pre_pos.1, pending.pre_pos.2],
+                            "goal": [pending.pre_goal.0, pending.pre_goal.1, pending.pre_goal.2],
                             "ghost": row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
-                            "size": row.size,
+                            "size": pending.pre_size,
                             "movenonce": move_nonce,
                             "growthcount": row.growthcount,
-                            "caught": false,
-                            "shrink": false,
-                            "ghost_caught": false,
+                            "caught": pending.shrunk,
+                            "shrink": pending.shrunk,
+                            "ghost_caught": pending.shrunk,
                             "newsize": row.size,
                             "newspawn": [row.posx, row.posy, row.posz],
                             "newgoal": [row.goalx, row.goaly, row.goalz],
@@ -4946,7 +5038,7 @@ impl ConsensusEngine {
                             "mazeroot": row.mazeroot,
                             "walldensityppm": row.walldensityppm,
                             "turbulenceppm": row.turbulenceppm,
-                            "state": old_miner_state_json(&row, false, false, false),
+                            "state": old_miner_transition_state_json(&pre_row, &row, pending.shrunk, pending.shrunk, pending.shrunk),
                         }),
                         gossip_payload: None,
                     });
@@ -5004,20 +5096,28 @@ impl ConsensusEngine {
                 nz as usize,
             )?;
             let difficulty = wall_pow_difficulty(self.global_avg_size());
+            let pre_wall_row = row.clone();
             row.consecutivewallhits += 1;
             row.updatedat = unix_now_f64();
-            self.pending_pow
-                .lock()
-                .insert(maze_id.to_string(), (wall_seed.clone(), difficulty, unix_now_f64()));
 
             let mut wall_ghost_shrunk = false;
             if let Some(gpos) = row.ghost_tuple() {
                 let steps = {
-                    let mut acc = self.r64_ghost_acc2.lock();
-                    let v = *acc.get(&row.maze_id).unwrap_or(&0)
-                        + r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64);
-                    acc.insert(row.maze_id.clone(), v % 2);
-                    (v / 2) as usize
+                    let half = r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64) as i64;
+                    let mut credited = self.ghost_wall_credit_nonce.lock();
+                    if credited.get(&row.maze_id).copied() == Some(move_nonce as i64) {
+                        0
+                    } else {
+                        credited.insert(row.maze_id.clone(), move_nonce as i64);
+                        let mut acc = self.r64_ghost_acc2.lock();
+                        let cur = *acc.get(&row.maze_id).unwrap_or(&0);
+                        let (steps, _) = ghost_steps_from_acc(cur, 1, half);
+                        // Credit: the attempted nonce becomes the next
+                        // accepted nonce, so inline/tick delta counting
+                        // it must not charge these steps a second time.
+                        acc.insert(row.maze_id.clone(), cur - half);
+                        steps
+                    }
                 };
                 if steps > 0 {
                     let gpos_u = (gpos.0.max(0) as usize, gpos.1.max(0) as usize, gpos.2.max(0) as usize);
@@ -5040,6 +5140,18 @@ impl ConsensusEngine {
                     }
                 }
             }
+            self.pending_pow.lock().insert(
+                row.maze_id.clone(),
+                PendingWallPow {
+                    seed: wall_seed.clone(),
+                    difficulty,
+                    ts: unix_now_f64(),
+                    shrunk: wall_ghost_shrunk,
+                    pre_size: pre_wall_row.size,
+                    pre_pos: (pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz),
+                    pre_goal: (pre_wall_row.goalx, pre_wall_row.goaly, pre_wall_row.goalz),
+                },
+            );
             self.db.upsert_maze(&row)?;
             self.hot_mazes
                 .write()
@@ -5053,14 +5165,14 @@ impl ConsensusEngine {
                     "seed": wall_seed,
                     "difficulty": difficulty,
                     "ghost": ghost_json,
-                    "position": [row.posx, row.posy, row.posz],
-                    "goal": [row.goalx, row.goaly, row.goalz],
-                    "size": row.size,
+                    "position": [pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz],
+                    "goal": [pre_wall_row.goalx, pre_wall_row.goaly, pre_wall_row.goalz],
+                    "size": pre_wall_row.size,
                     "movenonce": move_nonce,
                     "growthcount": row.growthcount,
                     "caught": wall_ghost_shrunk,
-                    "start": [row.posx, row.posy, row.posz],
-                    "state": old_miner_state_json(&row, wall_ghost_shrunk, wall_ghost_shrunk, wall_ghost_shrunk),
+                    "start": [pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz],
+                    "state": old_miner_transition_state_json(&pre_wall_row, &row, wall_ghost_shrunk, wall_ghost_shrunk, wall_ghost_shrunk),
                     "mazeroot": row.mazeroot,
                     "walldensityppm": row.walldensityppm,
                     "turbulenceppm": row.turbulenceppm,
@@ -5302,15 +5414,14 @@ impl ConsensusEngine {
                                 let half = r64_ghost_avg_half_steps(
                                     size,
                                     row.growthcount.max(0) as u64,
-                                ) as u64;
+                                ) as i64;
                                 let (steps, rem) = {
                                     let acc = *self
                                         .r64_ghost_acc2
                                         .lock()
                                         .get(&row.maze_id)
-                                        .unwrap_or(&0) as u64;
-                                    let total = acc + delta * half;
-                                    ((total / 2) as usize, (total % 2) as u32)
+                                        .unwrap_or(&0);
+                                    ghost_steps_from_acc(acc, delta as i64, half)
                                 };
                                 let gpos_u = (
                                     gpos.0.max(0) as usize,
@@ -5675,28 +5786,39 @@ impl ConsensusEngine {
         // Check pending wall PoW once before executing batch.
         {
             let mut pow_map = self.pending_pow.lock();
-            if let Some((seed, diff, ts)) = pow_map.get(maze_id).cloned() {
-                if unix_now_f64() - ts > 60.0 {
+            if let Some(pending) = pow_map.get(maze_id).cloned() {
+                if unix_now_f64() - pending.ts > 60.0 {
                     pow_map.remove(maze_id);
                 } else {
                     let ghost_json = row.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
+                    let pre_row = {
+                        let mut r = row.clone();
+                        r.size = pending.pre_size;
+                        r.posx = pending.pre_pos.0;
+                        r.posy = pending.pre_pos.1;
+                        r.posz = pending.pre_pos.2;
+                        r.goalx = pending.pre_goal.0;
+                        r.goaly = pending.pre_goal.1;
+                        r.goalz = pending.pre_goal.2;
+                        r
+                    };
                     return Ok(BatchMoveOutcome {
                         accepted: 0,
                         total: moves.len(),
                         wall_hit: Some(json!({
                             "type": "wall_hit",
-                            "seed": seed,
-                            "difficulty": diff,
+                            "seed": pending.seed,
+                            "difficulty": pending.difficulty,
                             "ghost": ghost_json,
-                            "position": [row.posx, row.posy, row.posz],
-                            "start": [row.posx, row.posy, row.posz],
-                            "goal": [row.goalx, row.goaly, row.goalz],
-                            "size": row.size,
+                            "position": [pending.pre_pos.0, pending.pre_pos.1, pending.pre_pos.2],
+                            "start": [pending.pre_pos.0, pending.pre_pos.1, pending.pre_pos.2],
+                            "goal": [pending.pre_goal.0, pending.pre_goal.1, pending.pre_goal.2],
+                            "size": pending.pre_size,
                             "movenonce": moves.first().map(|m| m.move_nonce).unwrap_or(row.movenonce as u64),
                             "growthcount": row.growthcount,
-                            "caught": false,
-                            "shrink": false,
-                            "ghost_caught": false,
+                            "caught": pending.shrunk,
+                            "shrink": pending.shrunk,
+                            "ghost_caught": pending.shrunk,
                             "newsize": row.size,
                             "newspawn": [row.posx, row.posy, row.posz],
                             "newgoal": [row.goalx, row.goaly, row.goalz],
@@ -5706,12 +5828,12 @@ impl ConsensusEngine {
                             "mazeroot": row.mazeroot,
                             "walldensityppm": row.walldensityppm,
                             "turbulenceppm": row.turbulenceppm,
-                            "state": old_miner_state_json(&row, false, false, false),
+                            "state": old_miner_transition_state_json(&pre_row, &row, pending.shrunk, pending.shrunk, pending.shrunk),
                         })),
                         row,
-                        caught: false,
-                        shrink: false,
-                        ghost_caught: false,
+                        caught: pending.shrunk,
+                        shrink: pending.shrunk,
+                        ghost_caught: pending.shrunk,
                         goal_moved: false,
                         error: None,
                         gossip_payload: None,
@@ -5888,19 +6010,24 @@ impl ConsensusEngine {
                     nz as usize,
                 )?;
                 let difficulty = wall_pow_difficulty(self.global_avg_size());
+                let pre_wall_row = row.clone();
+                let shrink_before_wall = shrink;
                 row.consecutivewallhits += 1;
                 row.updatedat = unix_now_f64();
-                self.pending_pow.lock().insert(
-                    maze_id.to_string(),
-                    (wall_seed.clone(), difficulty, unix_now_f64()),
-                );
                 if let Some(gpos) = row.ghost_tuple() {
                     let steps = {
-                        let mut acc = self.r64_ghost_acc2.lock();
-                        let v = *acc.get(&row.maze_id).unwrap_or(&0)
-                            + r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64);
-                        acc.insert(row.maze_id.clone(), v % 2);
-                        (v / 2) as usize
+                        let half = r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64) as i64;
+                        let mut credited = self.ghost_wall_credit_nonce.lock();
+                        if credited.get(&row.maze_id).copied() == Some(expected_nonce as i64) {
+                            0
+                        } else {
+                            credited.insert(row.maze_id.clone(), expected_nonce as i64);
+                            let mut acc = self.r64_ghost_acc2.lock();
+                            let cur = *acc.get(&row.maze_id).unwrap_or(&0);
+                            let (steps, _) = ghost_steps_from_acc(cur, 1, half);
+                            acc.insert(row.maze_id.clone(), cur - half);
+                            steps
+                        }
                     };
                     if steps > 0 {
                         let gpos_u = (
@@ -5934,6 +6061,19 @@ impl ConsensusEngine {
                         }
                     }
                 }
+                let wall_shrunk = shrink && !shrink_before_wall;
+                self.pending_pow.lock().insert(
+                    maze_id.to_string(),
+                    PendingWallPow {
+                        seed: wall_seed.clone(),
+                        difficulty,
+                        ts: unix_now_f64(),
+                        shrunk: wall_shrunk,
+                        pre_size: pre_wall_row.size,
+                        pre_pos: (pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz),
+                        pre_goal: (pre_wall_row.goalx, pre_wall_row.goaly, pre_wall_row.goalz),
+                    },
+                );
                 self.db.upsert_maze(&row)?;
                 self.hot_mazes
                     .write()
@@ -5944,15 +6084,15 @@ impl ConsensusEngine {
                     "seed": wall_seed,
                     "difficulty": difficulty,
                     "ghost": ghost_json,
-                    "position": [row.posx, row.posy, row.posz],
-                    "start": [row.posx, row.posy, row.posz],
-                    "goal": [row.goalx, row.goaly, row.goalz],
-                    "size": row.size,
+                    "position": [pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz],
+                    "start": [pre_wall_row.posx, pre_wall_row.posy, pre_wall_row.posz],
+                    "goal": [pre_wall_row.goalx, pre_wall_row.goaly, pre_wall_row.goalz],
+                    "size": pre_wall_row.size,
                     "movenonce": expected_nonce,
                     "growthcount": row.growthcount,
-                    "caught": shrink,
-                    "shrink": shrink,
-                    "ghost_caught": ghost_caught,
+                    "caught": wall_shrunk,
+                    "shrink": wall_shrunk,
+                    "ghost_caught": wall_shrunk,
                     "newsize": row.size,
                     "newspawn": [row.posx, row.posy, row.posz],
                     "newgoal": [row.goalx, row.goaly, row.goalz],
@@ -5962,7 +6102,7 @@ impl ConsensusEngine {
                     "mazeroot": row.mazeroot,
                     "walldensityppm": row.walldensityppm,
                     "turbulenceppm": row.turbulenceppm,
-                    "state": old_miner_state_json(&row, shrink, shrink, ghost_caught),
+                    "state": old_miner_transition_state_json(&pre_wall_row, &row, wall_shrunk, wall_shrunk, wall_shrunk),
                 }));
                 break;
             }
@@ -6149,11 +6289,10 @@ impl ConsensusEngine {
                         };
                         let delta = (expected_nonce as i64 - gate).max(0) as u64;
                         if delta > 0 {
-                            let half = r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64) as u64;
+                            let half = r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64) as i64;
                             let (steps, rem) = {
-                                let acc = *self.r64_ghost_acc2.lock().get(&row.maze_id).unwrap_or(&0) as u64;
-                                let total = acc + delta * half;
-                                ((total / 2) as usize, (total % 2) as u32)
+                                let acc = *self.r64_ghost_acc2.lock().get(&row.maze_id).unwrap_or(&0);
+                                ghost_steps_from_acc(acc, delta as i64, half)
                             };
                             if steps == 0 {
                                 self.r64_ghost_acc2.lock().insert(row.maze_id.clone(), rem);
@@ -6452,11 +6591,12 @@ impl ConsensusEngine {
                 continue; // Flood46: never block ghost tick on cold generation
             };
             let steps = {
+                let half = r64_ghost_avg_half_steps(sz, mz.growthcount.max(0) as u64) as i64;
                 let mut acc = self.r64_ghost_acc2.lock();
-                let v = *acc.get(&mz.maze_id).unwrap_or(&0)
-                    + r64_ghost_avg_half_steps(sz, mz.growthcount.max(0) as u64) * delta;
-                acc.insert(mz.maze_id.clone(), v % 2);
-                (v / 2) as usize
+                let cur = *acc.get(&mz.maze_id).unwrap_or(&0);
+                let (steps, rem) = ghost_steps_from_acc(cur, delta as i64, half);
+                acc.insert(mz.maze_id.clone(), rem);
+                steps
             };
             if steps == 0 {
                 self.ghost_step_nonce.lock().insert(mz.maze_id.clone(), cur_nonce);
@@ -27880,6 +28020,51 @@ fn insert_maze_wire(
     }
 }
 
+/// Old-miner ack wire: PC `_adopt_solve_maze` and the catch fallback
+/// only accept a dense 3D grid (sparse dict is rejected / stored raw,
+/// then map/size mismatch -> Map recovery loop). ESP streams dense
+/// too, web accepts dense. Cap 24 = ESP MAX_MAZE_DIM; larger mazes
+/// keep sparse (PC local-gen/resync path).
+fn insert_maze_wire_ack(
+    state: &WsAppState,
+    obj: &mut serde_json::Map<String, Value>,
+    maze: &MazeRow,
+    compact: bool,
+) {
+    if compact || maze.size > 24 {
+        insert_maze_wire(state, obj, maze, compact);
+        return;
+    }
+    let sz = maze.size.max(5) as usize;
+    let dens = maze.walldensityppm.max(0) as u32;
+    let turb = maze.turbulenceppm.max(0) as u32;
+    match state
+        .consensus
+        .maze_cache
+        .get_or_generate(&maze.seed, sz, dens, turb)
+    {
+        Ok(md) => {
+            let n = md.size;
+            let mut planes: Vec<Value> = Vec::with_capacity(n);
+            for z in 0..n {
+                let mut rows: Vec<Value> = Vec::with_capacity(n);
+                for y in 0..n {
+                    let mut cells: Vec<Value> = Vec::with_capacity(n);
+                    for x in 0..n {
+                        cells.push(json!(md.flat[(z * n + y) * n + x]));
+                    }
+                    rows.push(Value::Array(cells));
+                }
+                planes.push(Value::Array(rows));
+            }
+            obj.insert("maze".to_string(), Value::Array(planes));
+        }
+        Err(_) => {
+            obj.insert("maze".to_string(), Value::Null);
+        }
+    }
+}
+
 /// Every density/turb/root/seed alias the miners read, on every maze
 /// payload. PC/ESP/web self-draw key off `density_ppm`+`turb_ppm` in
 /// maze_init/ack and `walldensityppm`+`turbulenceppm`+`mazeroot` in
@@ -27914,6 +28099,31 @@ fn insert_maze_aliases(obj: &mut serde_json::Map<String, Value>, maze: &MazeRow)
         "mazeroot".to_string(),
         Value::String(maze.mazeroot.clone()),
     );
+}
+
+/// Python `_load_or_create_maze`: existing maze row under the
+/// requested id is reassigned to the registering miner UNLESS the
+/// previous owner is still actively connected.
+fn maze_bound_to_active_other(state: &WsAppState, miner_id: &str, maze_id: &str) -> bool {
+    if let Ok(Some(row)) = state.db.get_maze_by_id(maze_id) {
+        if row.minerid != miner_id {
+            // Only when this miner owns no valid maze of its own
+            // (ensure keeps owned maze, requested id ignored).
+            let owns_valid = state
+                .db
+                .get_mazes_by_miner(miner_id)
+                .map(|rows| {
+                    rows.iter().any(|r| {
+                        r.maze_id.len() == 130 && r.maze_id.starts_with("04")
+                    })
+                })
+                .unwrap_or(false);
+            if !owns_valid {
+                return state.miner_hub.active_miner_ids().contains(&row.minerid);
+            }
+        }
+    }
+    false
 }
 
 fn build_maze_bits_b64(state: &WsAppState, maze: &MazeRow) -> Option<String> {
@@ -28472,7 +28682,7 @@ async fn handle_miner_ws(
                                 });
                                 if outcome.caught || outcome.shrink {
                                     if let Some(obj) = ack.as_object_mut() {
-                                        insert_maze_wire(&state, obj, r, ctm_compact);
+                                        insert_maze_wire_ack(&state, obj, r, ctm_compact);
                                         insert_maze_aliases(obj, r);
                                         obj.insert(
                                             "start".to_string(),
@@ -28829,7 +29039,21 @@ async fn handle_miner_ws(
                         continue;
                     }
 
-                    let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
+                    if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
+                        send_val(
+                            &out_tx,
+                            &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
+                        );
+                        continue;
+                    }
+                    if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
+                    send_val(
+                        &out_tx,
+                        &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
+                    );
+                    continue;
+                }
+                let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
                         Ok(m) => m,
                         Err(e) => {
                             send_val(
@@ -28993,6 +29217,13 @@ async fn handle_miner_ws(
                     continue;
                 }
 
+                if maze_bound_to_active_other(&state, &miner_id, &effective_maze_id) {
+                    send_val(
+                        &out_tx,
+                        &json!({"type": "registration_failed", "error": "Maze already bound to active miner"}),
+                    );
+                    continue;
+                }
                 let maze = match state.consensus.ensure_miner_maze(&miner_id, &effective_maze_id) {
                     Ok(m) => m,
                     Err(e) => {
@@ -29309,7 +29540,7 @@ async fn handle_miner_ws(
                                     let start_arr = json!([cur_row.posx, cur_row.posy, cur_row.posz]);
                                     let goal_arr = json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]);
                                     if let Some(obj) = ack.as_object_mut() {
-                                        insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                        insert_maze_wire_ack(&state, obj, &cur_row, ctm_compact);
                                         insert_maze_aliases(obj, &cur_row);
                                         obj.insert("size".to_string(), json!(cur_row.size));
                                         obj.insert("start".to_string(), start_arr.clone());
@@ -29379,7 +29610,7 @@ async fn handle_miner_ws(
                                     )
                                 {
                                     if let Some(obj) = ack.as_object_mut() {
-                                        insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                        insert_maze_wire_ack(&state, obj, &cur_row, ctm_compact);
                                         insert_maze_aliases(obj, &cur_row);
                                         obj.insert(
                                             "start".to_string(),
@@ -29600,7 +29831,7 @@ async fn handle_miner_ws(
                         });
                         if outcome.caught || outcome.shrink {
                             if let Some(obj) = ack.as_object_mut() {
-                                insert_maze_wire(&state, obj, r, ctm_compact);
+                                insert_maze_wire_ack(&state, obj, r, ctm_compact);
                                 insert_maze_aliases(obj, r);
                                 obj.insert(
                                     "start".to_string(),
@@ -29642,19 +29873,24 @@ async fn handle_miner_ws(
             }
 
             "wall_hit_solve" | "wall_pow" => {
-                let mzid = val
-                    .get("maze_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| bound_maze_id.clone())
+                let mzid = bound_maze_id
+                    .clone()
+                    .or_else(|| {
+                        val.get("maze_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .unwrap_or_default();
                 let nonce = val.get("nonce").and_then(value_as_u64).unwrap_or(0);
+                let wall_shrunk = state.consensus.pending_wall_shrunk(&mzid);
                 match state.consensus.submit_wall_pow(&mzid, nonce) {
                     Ok(true) => {
                         let mut reply = json!({
                             "type": "wall_hit_solved",
                             "accepted": true,
-                            "caught": false,
+                            "caught": wall_shrunk,
+                            "shrink": wall_shrunk,
+                            "ghost_caught": wall_shrunk,
                             "sealed_walls": [],
                         });
                         if let Ok(Some(cur_row)) = state
@@ -29678,23 +29914,23 @@ async fn handle_miner_ws(
                                 obj.insert("size".to_string(), json!(cur_row.size));
                                 obj.insert("movenonce".to_string(), json!(cur_row.movenonce));
                                 obj.insert("growthcount".to_string(), json!(cur_row.growthcount));
-                                insert_maze_wire(&state, obj, &cur_row, ctm_compact);
+                                insert_maze_wire_ack(&state, obj, &cur_row, ctm_compact);
                                 insert_maze_aliases(obj, &cur_row);
                                 obj.insert(
                                     "start".to_string(),
                                     json!([cur_row.posx, cur_row.posy, cur_row.posz]),
                                 );
-                                obj.insert("shrink".to_string(), json!(false));
-                                obj.insert("ghost_caught".to_string(), json!(false));
+                                obj.insert("shrink".to_string(), json!(wall_shrunk));
+                                obj.insert("ghost_caught".to_string(), json!(wall_shrunk));
                                 obj.insert("newsize".to_string(), json!(cur_row.size));
                                 obj.insert("newspawn".to_string(), json!([cur_row.posx, cur_row.posy, cur_row.posz]));
                                 obj.insert("newgoal".to_string(), json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]));
                                 obj.insert("new_growthcount".to_string(), json!(cur_row.growthcount));
                                 obj.insert("new_movenonce".to_string(), json!(cur_row.movenonce));
                                 obj.insert("state".to_string(), json!({
-                                    "caught": false,
-                                    "shrink": false,
-                                    "ghost_caught": false,
+                                    "caught": wall_shrunk,
+                                    "shrink": wall_shrunk,
+                                    "ghost_caught": wall_shrunk,
                                     "size": cur_row.size,
                                     "newsize": cur_row.size,
                                     "position": [cur_row.posx, cur_row.posy, cur_row.posz],
@@ -30904,7 +31140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let turb = o.turbulenceppm.max(0) as u32;
                         let compact = ghost_hub.is_miner_ctm_compact(&o.miner_id);
                         let mut msg = json!({
-                            "type": "maze_init",
+                            "type": "maze_state",
                             "miner_id": o.miner_id,
                             "maze_id": o.maze_id,
                             "size": o.new_size,
@@ -30959,6 +31195,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "movenonce": o.movenonce,
                                 "new_movenonce": o.movenonce,
                                 "ghost": ghost_json,
+                                "seed": o.seed,
+                                "seed_hex": o.seed,
+                                "density_ppm": o.walldensityppm,
+                                "walldensityppm": o.walldensityppm,
+                                "turb_ppm": o.turbulenceppm,
+                                "turbulenceppm": o.turbulenceppm,
+                                "maze_root": o.mazeroot,
+                                "mazeroot": o.mazeroot,
+                                "start": [o.position.0, o.position.1, o.position.2],
+                                "sealed_walls": [],
                             }));
                         }
                         if let Ok(md) = ghost_cache.get_or_generate(&o.seed, sz, dens, turb) {
@@ -30969,13 +31215,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         serde_json::Value::String(md.pack_bits_base64()),
                                     );
                                 } else {
-                                    obj.insert(
-                                        "maze".to_string(),
-                                        json!({
-                                            "open": md.open_list(),
-                                            "size": md.size,
-                                        }),
-                                    );
+                                    let sparse = json!({
+                                        "open": md.open_list(),
+                                        "size": md.size,
+                                    });
+                                    obj.insert("maze".to_string(), sparse.clone());
+                                    if let Some(st) = obj
+                                        .get_mut("state")
+                                        .and_then(|v| v.as_object_mut())
+                                    {
+                                        st.insert("maze".to_string(), sparse);
+                                    }
                                 }
                             }
                         }
