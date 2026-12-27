@@ -1043,6 +1043,10 @@ pub fn validate_svf_key_file(path: &PathBuf) -> Result<(), String> {
         if chain_id != 6621 {
             return Err(format!("SVF test key file chain_id must be 6621 (testnet): {disp}"));
         }
+        let seed = obj.get("test_seed").and_then(Value::as_str).unwrap_or("");
+        if seed.trim().len() != 64 || hex::decode(seed.trim()).is_err() {
+            return Err(format!("SVF test key file test_seed must be 64 hex chars: {disp}"));
+        }
     } else {
         if chain_id == 6621 {
             return Err(format!("SVF real key file chain_id must not be 6621 (testnet): {disp}"));
@@ -1779,6 +1783,23 @@ pub fn verify_genesis_value(raw: Value) -> Result<GenesisData, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "genesis JSON missing 'hash' field".to_string())?
         .to_string();
+    // GENESIS-BIND-1 fail-closed identity fields (Python parity).
+    if raw.get("id").and_then(Value::as_u64) != Some(0) {
+        return Err("genesis id must be 0".to_string());
+    }
+    if let Some(v) = raw.get("version").and_then(Value::as_str) {
+        if v != crate::types::VERSION {
+            return Err(format!("genesis version mismatch: {v}"));
+        }
+    }
+    if let Some(ph) = raw.get("phash").and_then(Value::as_str) {
+        if !ph.chars().all(|c| c == '0') {
+            return Err("genesis phash must be zeros".to_string());
+        }
+    }
+    if raw.get("consensus").and_then(Value::as_object).is_none() {
+        return Err("genesis missing consensus ruleset".to_string());
+    }
     let computed_hash = calculate_block_hash_value(&raw);
     if !declared_hash.eq_ignore_ascii_case(&computed_hash) {
         return Err(format!(
@@ -3584,11 +3605,8 @@ impl ConsensusEngine {
                             .get_all_balances()
                             .map(|rows| rows.iter().any(|(w, _)| w == reward_wallet))
                             .unwrap_or(false);
-                    if dry_first_chk {
-                        let _ = self.db.set_balance_exact_case(reward_wallet, reward);
-                    } else {
-                        let _ = self.db.add_balance_exact_case(&rw_lower, reward);
-                    }
+                    let _ = dry_first_chk;
+                    let _ = self.db.add_balance(&rw_lower, reward);
                 }
                 if let Ok(mut snap) = self.state.build_snapshot(block_id) {
                     if let Some(ms) = block.get("maze_state").and_then(Value::as_array) {
@@ -3777,18 +3795,19 @@ impl ConsensusEngine {
                     }
                 }
             }
-            // R66: first reward to a checksummed wallet creates the checksummed row;
-            // later rewards credit the lowercase row leaving any checksummed row frozen.
+            // CASE-CANON-1 (Python parity): credit lowercase only,
+            // merging any split-case rows into one lowercase total.
             if !reward_wallet.is_empty() && reward > 0 {
-                first_chk_r66 =
-                    reward_wallet != rw_lower && !snap.contains_key(&format!("bal:{reward_wallet}"));
-                if first_chk_r66 {
-                    snap.insert(format!("bal:{reward_wallet}"), Value::from(reward));
-                } else {
-                    let wk = format!("bal:{rw_lower}");
-                    let cur = snap.get(&wk).map(value_as_i64).unwrap_or(0);
-                    snap.insert(wk, Value::from(cur.saturating_add(reward)));
+                first_chk_r66 = false;
+                let mut total = reward;
+                let keys: Vec<String> = snap.keys()
+                    .filter(|k| k.to_ascii_lowercase() == format!("bal:{rw_lower}"))
+                    .cloned().collect();
+                for k in keys {
+                    total = total.saturating_add(snap.get(&k).map(value_as_i64).unwrap_or(0));
+                    snap.remove(&k);
                 }
+                snap.insert(format!("bal:{rw_lower}"), Value::from(total));
             }
             let check = crate::state::state_root_case_match(
                 &snap,
@@ -3835,13 +3854,10 @@ impl ConsensusEngine {
             }
         }
 
-        // Credit reward wallet (R66 exact-case semantics matching node.py line 41054)
+        // Credit reward wallet CASE-CANON-1: lowercase, collapse split rows
         if !reward_wallet.is_empty() && reward > 0 {
-            if first_chk_r66 {
-                self.db.set_balance_exact_case(reward_wallet, reward)?;
-            } else {
-                self.db.add_balance_exact_case(&rw_lower, reward)?;
-            }
+            let _ = first_chk_r66;
+            self.db.add_balance(&rw_lower, reward)?;
             let total_fees = block.get("total_fees").map(value_as_i64).unwrap_or(0).max(0) as u64;
             let subsidy_minted = (reward as u64).saturating_sub(total_fees);
             let new_minted = self.total_minted().saturating_add(subsidy_minted);
@@ -4906,7 +4922,7 @@ impl ConsensusEngine {
                     "newgoal": [row.goalx, row.goaly, row.goalz],
                     "new_growthcount": row.growthcount,
                     "new_movenonce": row.movenonce,
-                    "seed": row.seed,
+                    "seed_hex": row.seed,
                 }),
                 gossip_payload: None,
             });
@@ -6419,17 +6435,7 @@ impl ConsensusEngine {
                     let rw_l = rw.to_ascii_lowercase();
                     let rew = base_reward.saturating_add(dry_fees) as i64;
                     if !rw.is_empty() && rew > 0 {
-                        let first_chk = rw != &rw_l
-                            && !self
-                                .db
-                                .get_all_balances()
-                                .map(|rows| rows.iter().any(|(w, _)| w == rw))
-                                .unwrap_or(false);
-                        if first_chk {
-                            let _ = self.db.set_balance_exact_case(rw, rew);
-                        } else {
-                            let _ = self.db.add_balance_exact_case(&rw_l, rew);
-                        }
+                        let _ = self.db.add_balance(&rw_l, rew);
                     }
                     if let Ok(mut s) = self.state.build_snapshot(block_id) {
                         for r in rows_by_maze.values() {
@@ -8636,6 +8642,28 @@ impl Database {
     /// miner_ids in bucket}. Full scan; callers run it blocking.
     pub fn miner_history_points(&self, bucket: u64) -> Result<Vec<Value>, String> {
         let bucket = bucket.clamp(10, 1000) as i64;
+        // HISTORY-CACHE-1: tip-keyed cache; explorer polls at same tip
+        // must not full-scan 10k+ blocks each request (freeze path).
+        // Recompute only when tip id/hash changes.
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(i64, i64, String, Vec<Value>)>>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let (tip_id, tip_hash) = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT id, hash FROM blocks ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap_or((0, String::new()))
+        };
+        if let Ok(guard) = cache.lock() {
+            if let Some((b, tid, th, pts)) = &*guard {
+                if *b == bucket && *tid == tip_id && *th == tip_hash {
+                    return Ok(pts.clone());
+                }
+            }
+        }
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
@@ -8673,12 +8701,16 @@ impl Database {
                 ent.2 = id;
             }
         }
-        Ok(buckets
+        let pts: Vec<Value> = buckets
             .into_values()
             .map(|(ids, ts, h)| {
                 serde_json::json!({ "t": ts, "height": h, "miners": ids.len() })
             })
-            .collect())
+            .collect();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((bucket, tip_id, tip_hash, pts.clone()));
+        }
+        Ok(pts)
     }
 
     pub fn get_recent_timestamps(&self, up_to_id: u64, count: usize) -> Result<Vec<f64>, String> {
@@ -9878,7 +9910,7 @@ impl Database {
         let conn = self.conn.lock();
         let val: Option<i64> = conn
             .query_row(
-                "SELECT balance FROM token_balances WHERE LOWER(token_address) = LOWER(?1) AND LOWER(wallet) = LOWER(?2)",
+                "SELECT COALESCE(SUM(balance),0) FROM token_balances WHERE LOWER(token_address) = LOWER(?1) AND LOWER(wallet) = LOWER(?2)",
                 params![token_address, wallet],
                 |row| row.get(0),
             )
@@ -9894,9 +9926,16 @@ impl Database {
         balance: i64,
     ) -> Result<(), String> {
         let conn = self.conn.lock();
+        // CASE-CANON-1: collapse split-case rows to lowercase.
+        let ta = token_address.to_ascii_lowercase();
+        let w = wallet.to_ascii_lowercase();
+        conn.execute(
+            "DELETE FROM token_balances WHERE LOWER(token_address)=?1 AND LOWER(wallet)=?2 AND (token_address!=?1 OR wallet!=?2)",
+            params![&ta, &w],
+        ).map_err(|e| format!("set_token_balance cleanup failed: {e}"))?;
         conn.execute(
             "INSERT OR REPLACE INTO token_balances (token_address, wallet, balance) VALUES (?1,?2,?3)",
-            params![token_address, wallet, balance],
+            params![&ta, &w, balance],
         )
         .map_err(|e| format!("set_token_balance failed: {e}"))?;
         Ok(())
@@ -27996,6 +28035,12 @@ async fn handle_miner_ws(
                     send_val(&out_tx, &json!({"type": "error", "message": "Not registered"}));
                     continue;
                 }
+                if let Some(ref b) = bound_miner_id {
+                    if &mid != b {
+                        send_val(&out_tx, &json!({"type": "error", "message": "Miner ID mismatch", "code": "auth_pending"}));
+                        continue;
+                    }
+                }
                 // ensure_miner_maze self-heals walled/OOB/no-path rows;
                 // the db-first-row path must go through it too.
                 let maze = if !mzid.is_empty() {
@@ -28059,6 +28104,15 @@ async fn handle_miner_ws(
                         &out_tx,
                         &json!({"type": "error", "message": "Not registered"}),
                     );
+                    continue;
+                }
+                if let Some(ref b) = bound_miner_id {
+                    if &mid != b {
+                        send_val(&out_tx, &json!({"type": "error", "message": "Miner ID mismatch", "code": "auth_pending"}));
+                        continue;
+                    }
+                } else {
+                    send_val(&out_tx, &json!({"type": "error", "message": "Not authenticated as miner", "code": "auth_pending", "retry_after_ms": 500}));
                     continue;
                 }
 
@@ -29218,7 +29272,7 @@ pub(crate) async fn json_rpc_handler(
         "web3_clientVersion" => Ok(json!(format!("Munex/{VERSION}/rust"))),
         "net_listening" => Ok(json!(true)),
         "eth_gasPrice" => Ok(json!(format!("0x{GAS_PRICE:x}"))),
-        "eth_blockNumber" => Ok(json!(format!("0x{:x}", state.consensus.height()))),
+        "eth_blockNumber" => Ok(json!(format!("0x{:x}", state.consensus.height().saturating_sub(1)))),
         "eth_getBalance" => {
             let addr = params
                 .and_then(|p| p.first())
@@ -29396,6 +29450,27 @@ pub(crate) async fn json_rpc_handler(
             let logs = state.db.get_contract_events_filtered(addr, from_b, to_b).unwrap_or_default();
             Ok(json!(logs))
         }
+        "eth_syncing" => Ok(json!(false)),
+        "eth_maxPriorityFeePerGas" => Ok(json!(format!("0x{:x}", GAS_PRICE / 2))),
+        "eth_feeHistory" => Err(json!({"code": -32000, "message": "eth_feeHistory not supported"})),
+        "net_peerCount" => Ok(json!(format!("0x{:x}", state.p2p.peer_count()))),
+        "mcx_getBurnedTotal" => Ok(json!(state.db.get_network_state("total_burned").ok().flatten().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))),
+        "eth_getBlockTransactionCountByNumber" => {
+            let tag = params.and_then(|p| p.first()).and_then(Value::as_str).unwrap_or("latest");
+            let bid = match tag {
+                "latest" | "pending" => state.consensus.height().saturating_sub(1),
+                "earliest" => 0,
+                s2 => {
+                    let clean = s2.strip_prefix("0x").or_else(|| s2.strip_prefix("0X")).unwrap_or(s2);
+                    u64::from_str_radix(clean, if s2.starts_with("0x") { 16 } else { 10 }).unwrap_or(0)
+                }
+            };
+            let n = state.db.get_block_by_id(bid).ok().flatten()
+                .and_then(|b| b.get("transactions").and_then(Value::as_array).map(|a| a.len()))
+                .unwrap_or(0);
+            Ok(json!(format!("0x{n:x}")))
+        }
+        "eth_sendRawTransaction" => Err(json!({"code": -32000, "message": "eth_sendRawTransaction not supported on Rust node; use WS send_tx"})),
         other => Err(json!({"code": -32601, "message": format!("Method not found: {other}")})),
     };
 
