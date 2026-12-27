@@ -1244,6 +1244,130 @@ def _gas_price_of(tx) -> int:
         _p = GAS_PRICE
     return _p if _p >= 0 else GAS_PRICE
 
+# DYN-FEE-1: dynamic size-based fees (EIP-1559 shape, Munex rules).
+# base_fee_per_gas moves +-12.5%/block toward GAS_TARGET parent gas;
+# sender sets maxFeePerGas (cap) + maxPriorityFeePerGas (tip);
+# effective price = min(maxFee, base+tip). Base+tip BOTH go to the
+# winning miner (not burned: miners run the power). Legacy txs (no
+# maxFeePerGas) price exactly as before (gasPrice, default 1) so
+# sealed history replays bit-for-bit. Immediate on new code (Xaver
+# order); constants deliberately NOT in genesis ruleset (join trap).
+BASE_FEE_MIN = 1
+GAS_TARGET = 420000
+BASE_FEE_ADJ_DENOM = 8
+
+def _fee_field_int(tx, *names):
+    if not isinstance(tx, dict):
+        return None
+    for _n in names:
+        if tx.get(_n) is not None:
+            try:
+                _v = tx.get(_n)
+                _v = int(_v, 16) if isinstance(_v, str) and _v.lower().startswith('0x') else int(_v)
+            except (TypeError, ValueError):
+                return None
+            return _v if _v >= 0 else None
+    return None
+
+def _tx_max_fee(tx):
+    return _fee_field_int(tx, 'maxFeePerGas', 'max_fee_per_gas')
+
+def _tx_tip(tx):
+    _t = _fee_field_int(tx, 'maxPriorityFeePerGas', 'max_priority_fee_per_gas')
+    return _t if _t is not None else 0
+
+def _effective_gas_price(tx, base_fee):
+    """Effective price per gas, or None if maxFeePerGas < base_fee
+    (not includable at this base fee). Legacy: gasPrice."""
+    _bf = max(BASE_FEE_MIN, int(base_fee or BASE_FEE_MIN))
+    _mf = _tx_max_fee(tx)
+    if _mf is None:
+        return _gas_price_of(tx)
+    if _mf < _bf:
+        return None
+    return min(_mf, _bf + _tx_tip(tx))
+
+def _block_gas_for_basefee(block) -> int:
+    _total = 0
+    for _tx in (block or {}).get('transactions') or []:
+        if not isinstance(_tx, dict):
+            continue
+        try:
+            _gu = int(_tx.get('_gas_used') or 0)
+        except (TypeError, ValueError):
+            _gu = 0
+        _total += max(_gas_intrinsic(_tx), _gu)
+    return _total
+
+def _next_base_fee(parent_block) -> int:
+    if not isinstance(parent_block, dict):
+        return BASE_FEE_MIN
+    try:
+        _pb = int(parent_block.get('base_fee_per_gas') or BASE_FEE_MIN)
+    except (TypeError, ValueError):
+        _pb = BASE_FEE_MIN
+    _pb = max(BASE_FEE_MIN, _pb)
+    _pg = _block_gas_for_basefee(parent_block)
+    if _pg > GAS_TARGET:
+        _delta = max(1, ((_pb * (_pg - GAS_TARGET)) // GAS_TARGET) // BASE_FEE_ADJ_DENOM)
+        return _pb + _delta
+    if _pg < GAS_TARGET:
+        _delta = ((_pb * (GAS_TARGET - _pg)) // GAS_TARGET) // BASE_FEE_ADJ_DENOM
+        return max(BASE_FEE_MIN, _pb - _delta)
+    return _pb
+
+def _base_fee_for_block(block, parent_block=None) -> int:
+    _declared = _fee_field_int(block, 'base_fee_per_gas') if isinstance(block, dict) else None
+    if _declared is not None:
+        return max(BASE_FEE_MIN, _declared)
+    if parent_block is not None:
+        return _next_base_fee(parent_block)
+    return BASE_FEE_MIN
+
+def _tx_priority_price(tx, base_fee) -> int:
+    _eff = _effective_gas_price(tx, base_fee)
+    return _eff if _eff is not None else -1
+
+def _tx_includable(tx, base_fee) -> bool:
+    _bf = max(BASE_FEE_MIN, int(base_fee or BASE_FEE_MIN))
+    _mf = _tx_max_fee(tx)
+    _t = str(tx.get('tx_type', 'send')) if isinstance(tx, dict) else 'send'
+    if _mf is not None:
+        return _mf >= _bf
+    if _t in ('token_transfer', 'token_burn', 'token_create'):
+        return _bf <= BASE_FEE_MIN
+    return _gas_price_of(tx) >= _bf
+
+def _native_fee_charged(tx, base_fee):
+    """Charged SVF native fee under DYN-FEE-1, or None if the tx
+    maxFeePerGas is below base_fee. Legacy token ops: exact old fee.
+    New-field token transfer/burn: size fee x effective price.
+    New-field token_create: flat create fee + intrinsic x eff."""
+    _t = str(tx.get('tx_type', 'send')) if isinstance(tx, dict) else 'send'
+    _native = _svf_native_fee(tx)
+    if _tx_max_fee(tx) is None:
+        return _native
+    _eff = _effective_gas_price(tx, base_fee)
+    if _eff is None:
+        return None
+    if _t == 'token_create':
+        return _native + _gas_intrinsic(tx) * _eff
+    return _native * _eff
+
+def _suggested_tip(pending_txs) -> int:
+    _gas = 0
+    _tips = []
+    for _tx in pending_txs or []:
+        if not isinstance(_tx, dict):
+            continue
+        _gas += _gas_intrinsic(_tx)
+        if _tx_max_fee(_tx) is not None:
+            _tips.append(_tx_tip(_tx))
+    if _gas <= GAS_TARGET or not _tips:
+        return 0
+    _tips.sort()
+    return max(1, _tips[len(_tips) // 2])
+
 def _tx_declared_gas(tx) -> int:
     """Gas counted against the block gas limit for a tx: its gas
     LIMIT (cap), so the limit bounds the maximum work a block can
@@ -1499,7 +1623,7 @@ SNAPSHOT_REQUEST_TIMEOUT = 30
 # from sync, so a node only fetches from alive nodes.
 PEER_ALIVE_WINDOW = 300
 CONSENSUS_EXCLUDED_FIELDS = {"hash", "signature", "pqc_signature", "finalized"}
-_BLOCK_PROOF_KEYS = {"winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw"}
+_BLOCK_PROOF_KEYS = {"winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw","base_fee_per_gas"}
 MAZE_ROW_COLS = frozenset({
     "maze_id", "minerid", "size", "walldensityppm", "seed", "posx", "posy",
     "posz", "goalx", "goaly", "goalz", "movenonce", "consecutivewallhits",
@@ -7059,7 +7183,7 @@ class BlockRepo:
             del row['proof']
         return row
     async def create(self, block):
-        proof_fields = {k: block[k] for k in ("winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw") if k in block}
+        proof_fields = {k: block[k] for k in ("winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw","base_fee_per_gas") if k in block}
         proof_json = json.dumps(proof_fields)
         if self.db.db_type == "sqlite":
             query = "INSERT INTO blocks (id,ts,phash,miners,hash,reward,tx_count,merkle_root,nonce,difficulty,version,challenge,coverage,total_tx_value,total_fees,tx_hashes,finalized,proof) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -8302,7 +8426,8 @@ class Mempool:
     async def get(self, limit: int = 100) -> List[Dict]:
         async with self._lock:
             await self._cleanup()
-            sorted_txs = sorted(self._transactions.values(), key=lambda t: (-t.get('fee', 0), t.get('nonce', 0)))
+            _bf = getattr(self, 'base_fee', BASE_FEE_MIN)
+            sorted_txs = sorted(self._transactions.values(), key=lambda t: (-_tx_priority_price(t, _bf), t.get('nonce', 0)))
             return sorted_txs[:limit]
 
     async def _cleanup(self):
@@ -28646,6 +28771,17 @@ class PoSWConsensus:
         _r50_t0 = time.monotonic()
         _r50_steps = {}
         winner_miner = None
+        _parent_block = self.node.blocks[-1] if getattr(self.node, 'blocks', None) and self.node.blocks[-1].get('id') == block_id - 1 else None
+        if _parent_block is None and block_id > 0:
+            try:
+                _parent_block = await self.block_repo.get_by_id(block_id - 1)
+            except Exception:
+                _parent_block = None
+        _base_fee = _next_base_fee(_parent_block)
+        try:
+            self.mempool.base_fee = _base_fee
+        except Exception:
+            pass
         pending_txs = list(tx_list) if tx_list is not None else await self.mempool.get(limit=min(MAX_TX_PER_BLOCK, MAX_BLOCK_TXS))
         executed_txs = []
         total_fees = 0
@@ -28662,8 +28798,10 @@ class PoSWConsensus:
                 continue
             if _blk_gas + _g > MAX_BLOCK_GAS:
                 continue
+            if not _tx_includable(tx_data, _base_fee):
+                continue
             try:
-                success, result = await self.node.execute_transaction(tx_data, block_id, block_ts=_stamped_ts)
+                success, result = await self.node.execute_transaction(tx_data, block_id, block_ts=_stamped_ts, base_fee=_base_fee)
             except Exception as exc:
                 # One malformed tx must not abort block production for
                 logger.warning(
@@ -28812,6 +28950,7 @@ class PoSWConsensus:
             "coverage": 1.0,
             "total_tx_value": sum(tx.get('value', 0) for tx in executed_txs),
             "total_fees": total_fees,
+            "base_fee_per_gas": _base_fee,
             "tx_hashes": [tx['tx_hash'] for tx in executed_txs],
             "transactions": executed_txs,
             "winner": winner_miner_id,
@@ -37665,7 +37804,7 @@ class MicroCoreNode:
         return MIN_MAZE_SIZE if _fallback_to_min else None
 
 
-    async def execute_transaction(self, tx_data: Dict, block_id: int, block_ts: float = None) -> Tuple[bool, Dict]:
+    async def execute_transaction(self, tx_data: Dict, block_id: int, block_ts: float = None, base_fee: int = BASE_FEE_MIN) -> Tuple[bool, Dict]:
         if block_ts is None:
             logger.warning("[Execute] execute_transaction called without block_ts; refusing (no clock on the validity path)")
             return False, {"error": "block_ts is required"}
@@ -37681,14 +37820,12 @@ class MicroCoreNode:
             tx_data['_fee_charged'] = 0
         if not self._verify_tx_signature(tx_data):
             return False, {"error": "Invalid signature"}
-        if tx_data.get('tx_type') == 'token_transfer':
-            _tt_fee = token_transfer_fee(tx_data)
-            if int(tx_data.get('fee', 0) or 0) != _tt_fee:
-                return False, {"error": f"token transfer fee must equal {_tt_fee} (canonical bytes x rate)"}
-        if tx_data.get('tx_type') == 'token_burn':
-            _tb_fee = token_burn_fee(tx_data)
-            if int(tx_data.get('fee', 0) or 0) != _tb_fee:
-                return False, {"error": f"token burn fee must equal {_tb_fee} (canonical bytes x rate)"}
+        if tx_data.get('tx_type') in ('token_transfer', 'token_burn'):
+            _dyn_fee = _native_fee_charged(tx_data, base_fee)
+            if _dyn_fee is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
+            if int(tx_data.get('fee', 0) or 0) < _dyn_fee:
+                return False, {"error": f"token fee cap {int(tx_data.get('fee', 0) or 0)} below charged fee {_dyn_fee} (size fee x effective price)"}
         tx_hash = tx_data.get('tx_hash')
         existing = await self.tx_repo.get_by_hash(tx_hash) if tx_hash else None
         if existing and existing.get('status') != 'pending':
@@ -37778,11 +37915,13 @@ class MicroCoreNode:
                 return False, {"error": "Invalid symbol length"}
             if total_supply <= 0 or total_supply > TOKEN_MAX_SUPPLY:
                 return False, {"error": "Invalid supply"}
-            fee_floor = get_token_creation_fee(0)
+            fee_floor = _native_fee_charged(tx_data, base_fee)
+            if fee_floor is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             if fee < fee_floor:
                 return False, {"error": f"Insufficient fee: need {fee_floor}"}
-            # GAS-USED-1 / v9.3: charge the COMPUTED fee (SVF_FEE_CREATE),
-            # not the tx fee field (which is only a cap).
+            # DYN-FEE-1: flat create fee + intrinsic x effective price
+            # for new-field txs; legacy exact flat fee. Fee field is cap.
             balance = await self.balance_repo.get(owner)
             if balance < fee_floor:
                 return False, {"error": f"Insufficient balance: need {fee_floor//SUBS} MCX"}
@@ -37841,7 +37980,9 @@ class MicroCoreNode:
             # gas-limit cap. A plain send costs exactly the intrinsic
             # 21000 gas (no data). The tx fee field is only a cap.
             _send_gas = _gas_intrinsic(tx_data)
-            _send_gp = _gas_price_of(tx_data)
+            _send_gp = _effective_gas_price(tx_data, base_fee)
+            if _send_gp is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             _send_fee = _send_gas * _send_gp
             if _send_fee > int(tx_data.get('fee', 0)):
                 return False, {"error": f"gas cost {_send_fee} exceeds tx fee cap {int(tx_data.get('fee', 0))}"}
@@ -37873,7 +38014,9 @@ class MicroCoreNode:
             amount = int(tx_data.get('value', 0))
             # GAS-USED-1 / v9.3: charge gas_used x gasPrice.
             _burn_gas = _gas_intrinsic(tx_data)
-            _burn_gp = _gas_price_of(tx_data)
+            _burn_gp = _effective_gas_price(tx_data, base_fee)
+            if _burn_gp is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             _burn_fee = _burn_gas * _burn_gp
             if _burn_fee > int(tx_data.get('fee', 0)):
                 return False, {"error": f"gas cost {_burn_fee} exceeds tx fee cap {int(tx_data.get('fee', 0))}"}
@@ -37914,7 +38057,7 @@ class MicroCoreNode:
             from_wallet = tx_data.get('from_wallet')
             to_wallet = tx_data.get('to_wallet')
             amount = int(tx_data.get('value', 0))
-            fee = int(tx_data.get('fee', 0))
+            fee = _native_fee_charged(tx_data, base_fee)
             mcx_balance = await self.balance_repo.get(from_wallet)
             if mcx_balance < fee:
                 return False, {"error": "Insufficient balance for fee"}
@@ -38013,7 +38156,7 @@ class MicroCoreNode:
                 return False, {"error": "Token not found"}
             from_wallet = tx_data.get('from_wallet')
             amount = int(tx_data.get('value', 0))
-            fee = int(tx_data.get('fee', 0))
+            fee = _native_fee_charged(tx_data, base_fee)
             mcx_balance = await self.balance_repo.get(from_wallet)
             if mcx_balance < fee:
                 return False, {"error": "Insufficient balance for fee"}
@@ -38072,7 +38215,9 @@ class MicroCoreNode:
             # cost + 32000 creation). The VM budget is gas_limit -
             # intrinsic; the VM gas_used is execution-only.
             _dep_intrinsic = _gas_intrinsic(tx_data)
-            _dep_gp = _gas_price_of(tx_data)
+            _dep_gp = _effective_gas_price(tx_data, base_fee)
+            if _dep_gp is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             if _dep_intrinsic > gas_limit:
                 return False, {"error": f"out of gas: intrinsic {_dep_intrinsic} exceeds gas limit {gas_limit}", "gas_used": gas_limit}
             if self.vm_manager is None:
@@ -38212,7 +38357,9 @@ class MicroCoreNode:
             # GAS-USED-1 / v9.3: intrinsic gas (21000 + calldata).
             # The VM budget is gas_limit - intrinsic.
             _call_intrinsic = _gas_intrinsic(tx_data)
-            _call_gp = _gas_price_of(tx_data)
+            _call_gp = _effective_gas_price(tx_data, base_fee)
+            if _call_gp is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             if _call_intrinsic > gas_limit:
                 return False, {"error": f"out of gas: intrinsic {_call_intrinsic} exceeds gas limit {gas_limit}", "gas_used": gas_limit}
             # state mutation. The pre-check must match the fee the forward
@@ -38336,7 +38483,9 @@ class MicroCoreNode:
             # precompile input; the VM budget is the default limit
             # minus intrinsic.
             _htlc_intrinsic = GAS_BASE_COST + _gas_data_cost(input_data)
-            _htlc_gp = _gas_price_of(tx_data)
+            _htlc_gp = _effective_gas_price(tx_data, base_fee)
+            if _htlc_gp is None:
+                return False, {"error": f"fee too low: maxFeePerGas {_tx_max_fee(tx_data)} < base fee {base_fee}"}
             if _htlc_intrinsic > GAS_LIMIT_DEFAULT:
                 if fee > 0:
                     await self.balance_repo.add(tx_data['from_wallet'], fee)
@@ -38587,6 +38736,9 @@ class MicroCoreNode:
         if tx.get('tx_type') == 'htlc_create':
             for _hf in ("receiver", "hashlock", "timelock", "amount"):
                 _type_parts.append(f"htlc_{_hf}={tx.get(_hf, '')}")
+        if _tx_max_fee(tx) is not None or _fee_field_int(tx, 'maxPriorityFeePerGas', 'max_priority_fee_per_gas') is not None:
+            _type_parts.append(f"maxFeePerGas={_tx_max_fee(tx) or 0}")
+            _type_parts.append(f"maxPriorityFeePerGas={_tx_tip(tx)}")
         message_parts_full = [
             str(CHAIN_ID),
             tx.get('from_wallet', ''),
@@ -38615,6 +38767,8 @@ class MicroCoreNode:
                 except Exception:
                     _tc = '{}'
                 msg_create = f"{CHAIN_ID}:create_token:{tx.get('from_wallet', '')}:{d.get('name', '')}:{d.get('symbol', '')}:{d.get('total_supply', 0)}:{d.get('decimals', 18)}:{int(bool(d.get('burnable', True)))}:{int(tx.get('nonce', 0))}:{int(_fee or 0)}:{int(tx.get('timestamp', 0))}:{_tc}"
+                if _tx_max_fee(tx) is not None or _fee_field_int(tx, 'maxPriorityFeePerGas', 'max_priority_fee_per_gas') is not None:
+                    msg_create += f":maxFeePerGas={_tx_max_fee(tx) or 0}:maxPriorityFeePerGas={_tx_tip(tx)}"
                 return verify_signature(pub_key, msg_create, signature)
             tx_type = tx.get('tx_type') or 'send'
             allow_legacy = (tx_type in ('send', 'burn')) and not tx.get('data') and not tx.get('contract_address') and not tx.get('token_address')
@@ -38651,19 +38805,22 @@ class MicroCoreNode:
                 return 400, {"success": False, "error": "invalid from_wallet or to_wallet"}
             if str(tx_data.get('from_wallet')).lower() == str(tx_data.get('to_wallet')).lower():
                 return 400, {"success": False, "error": "self-transfer not allowed"}
-        # GAS-USED-1 / v9.3: NO protocol min_fee. SVF token ops must
-        # pay exactly the node's computed fee.
-        if str(tx_data.get('tx_type', 'send')) == 'token_transfer' and int(_sf) != int(token_transfer_fee(tx_data)):
-            return 400, {"success": False, "error": f"token transfer fee must equal {token_transfer_fee(tx_data)}"}
-        if str(tx_data.get('tx_type', 'send')) == 'token_burn' and int(_sf) != int(token_burn_fee(tx_data)):
-            return 400, {"success": False, "error": f"token burn fee must equal {token_burn_fee(tx_data)}"}
+        # DYN-FEE-1 admission: fee field is a cap; charged fee is
+        # size-based x effective price at next-block base fee.
+        _adm_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+        if not _tx_includable(tx_data, _adm_base):
+            return 400, {"success": False, "error": f"fee too low: need maxFeePerGas/gasPrice >= base fee {_adm_base}"}
+        if str(tx_data.get('tx_type', 'send')) in ('token_transfer', 'token_burn', 'token_create'):
+            _adm_fee = _native_fee_charged(tx_data, _adm_base)
+            if _adm_fee is None or int(_sf) < int(_adm_fee):
+                return 400, {"success": False, "error": f"fee cap below charged fee {_adm_fee} at base fee {_adm_base}"}
         if not await self.mempool.add(tx_data):
             return 503, {"success": False, "error": "Mempool full or invalid"}
         if self.p2p:
             await self.p2p.broadcast_transaction(tx_data)
         return 200, {"success": True, "pending": True, "tx_hash": tx_data.get('tx_hash')}
 
-    async def _replay_transactions(self, tx_list: list, block_id: int = None, block_ts: float = None, _branch_state=None) -> bool:
+    async def _replay_transactions(self, tx_list: list, block_id: int = None, block_ts: float = None, _branch_state=None, base_fee: int = BASE_FEE_MIN) -> bool:
         """Shadow-reexecute every tx in a block without mutating live state.
         Returns True if all succeed, False otherwise. block_id is the sealed
         height. block_ts
@@ -38696,15 +38853,13 @@ class MicroCoreNode:
             return int(await self.balance_repo.get(wallet))
 
         for tx_data in tx_list:
-            if tx_data.get('tx_type') == 'token_transfer':
-                _rtt = token_transfer_fee(tx_data)
-                if int(tx_data.get('fee', 0) or 0) != _rtt:
-                    logger.warning(f"[Verify] Shadow re-exec: token transfer fee must be {_rtt} for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
+            if tx_data.get('tx_type') in ('token_transfer', 'token_burn'):
+                _rtt = _native_fee_charged(tx_data, base_fee)
+                if _rtt is None or int(tx_data.get('fee', 0) or 0) < _rtt:
+                    logger.warning(f"[Verify] Shadow re-exec: token fee cap below charged {_rtt} for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
                     return False
-            if tx_data.get('tx_type') == 'token_burn':
-                _rbt = token_burn_fee(tx_data)
-                if int(tx_data.get('fee', 0) or 0) != _rbt:
-                    logger.warning(f"[Verify] Shadow re-exec: token burn fee must be {_rbt} for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
+                if int(tx_data.get('_fee_charged', tx_data.get('fee', 0)) or 0) != _rtt:
+                    logger.warning(f"[Verify] Shadow re-exec: token _fee_charged must be {_rtt} for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
                     return False
             tx_type = tx_data.get('tx_type', 'send')
             val = int(tx_data.get('value', 0))
@@ -38726,7 +38881,11 @@ class MicroCoreNode:
                 # GAS-USED-1 / v9.3: the charged fee is intrinsic x
                 # gasPrice, not the cap. Reject if the producer's
                 # declared _fee_charged differs from it.
-                _sh_fee = _gas_intrinsic(tx_data) * _gas_price_of(tx_data)
+                _sh_eff = _effective_gas_price(tx_data, base_fee)
+                if _sh_eff is None:
+                    logger.warning(f"[Verify] Shadow re-exec: maxFeePerGas below base fee for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
+                    return False
+                _sh_fee = _gas_intrinsic(tx_data) * _sh_eff
                 if int(tx_data.get('_fee_charged', tx_data.get('fee', 0)) or 0) != _sh_fee:
                     logger.warning(f"[Verify] Shadow re-exec: fee mismatch for tx {str(tx_data.get('tx_hash') or '?')[:16]}")
                     return False
@@ -38743,12 +38902,15 @@ class MicroCoreNode:
             elif tx_type == 'token_transfer':
                 token_addr = tx_data.get('token_address', '')
                 amount = val
-                if fee > 0:
+                _sh_tfee = _native_fee_charged(tx_data, base_fee)
+                if _sh_tfee is None:
+                    return False
+                if _sh_tfee > 0:
                     _cb = await _get_bal(from_w)
-                    if _cb < fee:
+                    if _cb < _sh_tfee:
                         logger.warning(f"[Verify] Shadow re-exec: {from_w[:16]} insufficient balance for token fee")
                         return False
-                    shadow_balances[from_w] = _cb - fee
+                    shadow_balances[from_w] = _cb - _sh_tfee
                 _tcfg = await self.get_token_temporal_config(token_addr)
                 _lt_pending = None
                 if _tcfg:
@@ -38800,12 +38962,15 @@ class MicroCoreNode:
             elif tx_type == 'token_burn':
                 token_addr = tx_data.get('token_address', '')
                 amount = val
-                if fee > 0:
+                _sh_bfee = _native_fee_charged(tx_data, base_fee)
+                if _sh_bfee is None:
+                    return False
+                if _sh_bfee > 0:
                     _cb = await _get_bal(from_w)
-                    if _cb < fee:
+                    if _cb < _sh_bfee:
                         logger.warning(f"[Verify] Shadow re-exec: {from_w[:16]} insufficient balance for burn fee")
                         return False
-                    shadow_balances[from_w] = _cb - fee
+                    shadow_balances[from_w] = _cb - _sh_bfee
                 key_from = (token_addr, from_w)
                 if key_from in shadow_token_balances:
                     current_from = shadow_token_balances[key_from]
@@ -38843,7 +39008,10 @@ class MicroCoreNode:
                 # The shadow replay must match or valid blocks fail
                 # verification.
                 _sh_intrinsic = _gas_intrinsic(tx_data)
-                _sh_gp = _gas_price_of(tx_data)
+                _sh_gp = _effective_gas_price(tx_data, base_fee)
+                if _sh_gp is None:
+                    logger.warning("[Verify] Shadow re-exec: maxFeePerGas below base fee")
+                    return False
                 _sh_vm_budget = gas_limit - _sh_intrinsic
                 if _sh_vm_budget < 0:
                     logger.warning(f"[Verify] Shadow re-exec: intrinsic {_sh_intrinsic} exceeds gas limit {gas_limit}")
@@ -38975,7 +39143,10 @@ class MicroCoreNode:
 
             elif tx_type == 'token_create':
                 d = tx_data.get('data') or {}
-                fee_floor = get_token_creation_fee(0)
+                fee_floor = _native_fee_charged(tx_data, base_fee)
+                if fee_floor is None:
+                    logger.warning("[Verify] Shadow re-exec: token_create maxFeePerGas below base fee")
+                    return False
                 if fee < fee_floor:
                     logger.warning(f"[Verify] Shadow re-exec: token_create fee {fee} below floor {fee_floor}")
                     return False
@@ -39558,6 +39729,20 @@ class MicroCoreNode:
             seen_nonces: Dict[str, int] = {}
             if isinstance(_branch, dict):
                 seen_nonces = _branch.setdefault("nonces", {})
+            _vb_parent = None
+            if isinstance(_branch, dict) and isinstance(_branch.get("last_block"), dict) and _branch["last_block"].get("id") == block.get("id", 0) - 1:
+                _vb_parent = _branch["last_block"]
+            else:
+                _vb_parent = next((b for b in getattr(self, 'blocks', []) if b.get('id') == block.get('id', 0) - 1), None)
+            if block.get('base_fee_per_gas') is not None and (_fee_field_int(block, 'base_fee_per_gas') or 0) < BASE_FEE_MIN:
+                logger.warning(f"[Verify] Block {block['id']} base_fee_per_gas below minimum")
+                return False
+            _vb_base_fee = _base_fee_for_block(block, _vb_parent)
+            if block.get('base_fee_per_gas') is not None and _vb_parent is not None and _vb_base_fee != _next_base_fee(_vb_parent):
+                logger.warning(f"[Verify] Block {block['id']} base_fee_per_gas {block.get('base_fee_per_gas')} != computed {_next_base_fee(_vb_parent)}")
+                return False
+            if isinstance(_branch, dict):
+                _branch["last_block"] = block
             for tx_data in tx_list:
                 tx_hash = tx_data.get("tx_hash")
                 if not tx_hash:
@@ -39578,7 +39763,11 @@ class MicroCoreNode:
                 _vbt = str(tx_data.get('tx_type', 'send'))
                 if _vbt in ('send', 'burn'):
                     _vb_gas = _gas_intrinsic(tx_data)
-                    _vb_fee = _vb_gas * _gas_price_of(tx_data)
+                    _vb_eff = _effective_gas_price(tx_data, _vb_base_fee)
+                    if _vb_eff is None:
+                        logger.warning(f"[Verify] Block {block['id']} tx {tx_hash[:16]} maxFeePerGas below base fee")
+                        return False
+                    _vb_fee = _vb_gas * _vb_eff
                     if int(tx_data.get('_fee_charged', tx_data.get('fee', 0)) or 0) != _vb_fee:
                         logger.warning(f"[Verify] Block {block['id']} tx {tx_hash[:16]} fee mismatch: declares {tx_data.get('_fee_charged')}, recomputed {_vb_fee}")
                         return False
@@ -39594,7 +39783,9 @@ class MicroCoreNode:
                         return False
                 elif _vbt in ('token_create', 'token_transfer', 'token_burn'):
                     try:
-                        _vb_fee = _svf_native_fee(tx_data)
+                        _vb_fee = _native_fee_charged(tx_data, _vb_base_fee)
+                        if _vb_fee is None:
+                            raise ValueError("maxFeePerGas below base fee")
                     except (TypeError, ValueError):
                         logger.warning(f"[Verify] Block {block['id']} tx {tx_hash[:16]} SVF fee uncomputable")
                         return False
@@ -39648,7 +39839,8 @@ class MicroCoreNode:
                     else:
                         seen_nonces[from_w] = expected + 1
             if not await self._replay_transactions(tx_list, block.get("id"), block_ts=block.get("ts"),
-                                                       _branch_state=(_branch.setdefault("maps", {}) if isinstance(_branch, dict) else None)):
+                                                       _branch_state=(_branch.setdefault("maps", {}) if isinstance(_branch, dict) else None),
+                                                       base_fee=_vb_base_fee):
                 logger.warning(f"[Verify] Block {block['id']} transaction re-execution failed")
                 return False
 
@@ -42321,9 +42513,11 @@ class MicroCoreNode:
                 raise RuntimeError(f"transactions/tx_hashes presence mismatch in block {block.get('id')}")
             _replay_error = None
             _sealed_hashes: list = []
+            _imp_parent = next((b for b in getattr(self, 'blocks', []) if b.get('id') == block.get('id', 0) - 1), None)
+            _imp_base_fee = _base_fee_for_block(block, _imp_parent)
             for tx_data in block.get("transactions", []):
                 try:
-                    success, result = await self.execute_transaction(tx_data, block['id'], block_ts=block.get('ts'))
+                    success, result = await self.execute_transaction(tx_data, block['id'], block_ts=block.get('ts'), base_fee=_imp_base_fee)
                 except Exception as e:
                     _replay_error = f"crash on {str(tx_data.get('tx_hash') or '?')[:16]}: {e}"
                     break
@@ -45019,7 +45213,9 @@ class MicroCoreNode:
                     nonce = max(confirmed, pending)
                     result = hex(nonce)
                 elif method == 'eth_gasPrice':
-                    result = hex(GAS_PRICE)
+                    _eg_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+                    _eg_tip = _suggested_tip(list(getattr(self.mempool, '_transactions', {}).values()))
+                    result = hex(_eg_base + _eg_tip)
                 elif method == 'eth_maxPriorityFeePerGas':
                     result = hex(GAS_PRICE // 2)
                 elif method == 'eth_feeHistory':
@@ -47216,21 +47412,28 @@ class MicroCoreNode:
                     return
 
         elif msg_type == "get_fee":
-            # FEE-QUOTE-1: min_fee = plain send/burn intrinsic gas
-            # (21000 x GAS_PRICE). Token-transfer typical fee (1265)
-            # is a separate SVF schedule, quoted separately so no
-            # client can confuse the two (Rust quoted 1265 as min_fee
-            # and web send/burn was rejected fee-too-low).
-            min_fee = quote_transfer_fee(self.mempool.size())
-            token_fee = quote_token_creation_fee(self.mempool.size())
+            # DYN-FEE-1 quote: next-block base fee from parent gas vs
+            # target, suggested tip from pending demand (0 when
+            # uncongested), plain fee = intrinsic x (base+tip).
+            _q_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+            _q_tip = _suggested_tip(list(getattr(self.mempool, '_transactions', {}).values()))
+            _q_price = _q_base + _q_tip
+            try:
+                self.mempool.base_fee = _q_base
+            except Exception:
+                pass
             await ws.send_json({
                 "type": "fee_info",
-                "min_fee": min_fee,
+                "min_fee": GAS_BASE_COST * _q_price,
                 "base_fee": SVF_FEE_BASE,
+                "base_fee_per_gas": _q_base,
+                "suggested_priority_fee": _q_tip,
+                "max_fee_per_gas": 2 * _q_base + _q_tip,
+                "gas_target": GAS_TARGET,
                 "mempool_size": self.mempool.size(),
-                "token_creation_fee": token_fee,
-                "token_transfer_fee": quote_token_transfer_fee(),
-                "gas_price": int(GAS_PRICE)
+                "token_creation_fee": SVF_FEE_CREATE + GAS_BASE_COST * _q_price,
+                "token_transfer_fee": quote_token_transfer_fee() * _q_price,
+                "gas_price": int(_q_price)
             })
 
         elif msg_type == "send_tx":
@@ -47246,10 +47449,17 @@ class MicroCoreNode:
                 "pub_key": data.get("pub_key"),
                 "data": data.get("data", {})
             }
+            for _ff in ("maxFeePerGas", "maxPriorityFeePerGas", "gasPrice", "gas"):
+                if data.get(_ff) is not None:
+                    tx_data[_ff] = data.get(_ff)
             tx_hash = hash_tx(tx_data)
             tx_data["tx_hash"] = tx_hash
             if not self._verify_tx_signature(tx_data):
                 await ws.send_json({"type": "tx_failed", "error": "Invalid signature"})
+                return
+            _adm_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+            if not _tx_includable(tx_data, _adm_base):
+                await ws.send_json({"type": "tx_failed", "error": f"Fee too low: need maxFeePerGas/gasPrice >= base fee {_adm_base}"})
                 return
             if await self.mempool.add(tx_data):
                 await self.p2p.broadcast_transaction(tx_data)
@@ -47270,10 +47480,17 @@ class MicroCoreNode:
                 "token_address": data.get("token_address"),
                 "data": data.get("data", {})
             }
+            for _ff in ("maxFeePerGas", "maxPriorityFeePerGas", "gasPrice", "gas"):
+                if data.get(_ff) is not None:
+                    tx_data[_ff] = data.get(_ff)
             tx_hash = hash_tx(tx_data)
             tx_data["tx_hash"] = tx_hash
             if not self._verify_tx_signature(tx_data):
                 await ws.send_json({"type": "tx_failed", "error": "Invalid signature"})
+                return
+            _adm_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+            if not _tx_includable(tx_data, _adm_base):
+                await ws.send_json({"type": "tx_failed", "error": f"Fee too low: need maxFeePerGas/gasPrice >= base fee {_adm_base}"})
                 return
             if await self.mempool.add(tx_data):
                 await self.p2p.broadcast_transaction(tx_data)
@@ -47294,6 +47511,9 @@ class MicroCoreNode:
                 "bytecode": data.get("bytecode", ""),
                 "abi": data.get("abi", {})
             }
+            for _ff in ("maxFeePerGas", "maxPriorityFeePerGas", "gasPrice", "gas"):
+                if data.get(_ff) is not None:
+                    tx_data[_ff] = data.get(_ff)
             try:
                 _wsv = int(tx_data.get("value", 0) or 0)
             except (TypeError, ValueError):
@@ -47304,6 +47524,10 @@ class MicroCoreNode:
             tx_data["tx_hash"] = tx_hash
             if not self._verify_tx_signature(tx_data):
                 await ws.send_json({"type": "tx_failed", "error": "Invalid signature"})
+                return
+            _adm_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+            if not _tx_includable(tx_data, _adm_base):
+                await ws.send_json({"type": "tx_failed", "error": f"Fee too low: need maxFeePerGas/gasPrice >= base fee {_adm_base}"})
                 return
             if await self.mempool.add(tx_data):
                 await self.p2p.broadcast_transaction(tx_data)
@@ -47324,6 +47548,9 @@ class MicroCoreNode:
                 "input": data.get("input", ""),
                 "gas": data.get("gas_limit", GAS_LIMIT_DEFAULT)
             }
+            for _ff in ("maxFeePerGas", "maxPriorityFeePerGas", "gasPrice"):
+                if data.get(_ff) is not None:
+                    tx_data[_ff] = data.get(_ff)
             if tx_data.get("input") is not None and not tx_data.get("data"):
                 tx_data["data"] = tx_data.pop("input")
             try:
@@ -47336,6 +47563,10 @@ class MicroCoreNode:
             tx_data["tx_hash"] = tx_hash
             if not self._verify_tx_signature(tx_data):
                 await ws.send_json({"type": "tx_failed", "error": "Invalid signature"})
+                return
+            _adm_base = _next_base_fee(self.blocks[-1] if getattr(self, 'blocks', None) else None)
+            if not _tx_includable(tx_data, _adm_base):
+                await ws.send_json({"type": "tx_failed", "error": f"Fee too low: need maxFeePerGas/gasPrice >= base fee {_adm_base}"})
                 return
             if await self.mempool.add(tx_data):
                 await self.p2p.broadcast_transaction(tx_data)

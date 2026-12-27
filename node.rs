@@ -2135,8 +2135,9 @@ use crate::maze::{
     MazeData,
 };
 use crate::mempool::{
-    block_limits_ok, execute_block_txs_with_vm, gas_intrinsic, gas_price_of, shadow_replay_txs,
-    tx_envelope_hash_matches, verify_tx_signature, Mempool,
+    block_declared_base_fee, block_limits_ok, execute_block_txs_with_vm,
+    next_base_fee_from_parent, shadow_replay_txs, tx_envelope_hash_matches, validate_tx_pricing,
+    verify_tx_signature, Mempool,
 };
 use crate::state::{state_root_from_snapshot, value_as_i64, StateEngine};
 use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, SvfBlockEvidence, SVF_EPOCH_BLOCKS};
@@ -2737,6 +2738,8 @@ pub struct ConsensusEngine {
 
     height: AtomicU64,
     total_minted: AtomicU64,
+    /// DYN-FEE-1 base fee for the next block, tracked from the tip.
+    next_base_fee: AtomicU64,
     producing_enabled: AtomicBool,
     import_in_flight: AtomicUsize,
     ghost_cursor: AtomicUsize,
@@ -2845,6 +2848,7 @@ impl ConsensusEngine {
             config,
             height: AtomicU64::new(0),
             total_minted: AtomicU64::new(0),
+            next_base_fee: AtomicU64::new(crate::types::BASE_FEE_MIN),
             producing_enabled: AtomicBool::new(true),
             import_in_flight: AtomicUsize::new(0),
             ghost_cursor: AtomicUsize::new(0),
@@ -2888,10 +2892,14 @@ impl ConsensusEngine {
                 let ts = latest.get("ts").and_then(Value::as_f64).unwrap_or(unix_now_f64());
                 let next_t = unix_now_f64().max(ts + BLOCK_TIME as f64);
                 *self.next_block_time.write() = next_t;
+                self.next_base_fee
+                    .store(next_base_fee_from_parent(&latest), Ordering::Release);
             }
         } else {
             self.height.store(0, Ordering::Release);
             *self.last_hash.write() = "0".repeat(64);
+            self.next_base_fee
+                .store(crate::types::BASE_FEE_MIN, Ordering::Release);
         }
 
         if let Some(tm_str) = self.db.get_network_state("total_minted")? {
@@ -2957,6 +2965,48 @@ impl ConsensusEngine {
 
     pub fn total_minted(&self) -> u64 {
         self.total_minted.load(Ordering::Acquire)
+    }
+
+    /// DYN-FEE-1 base fee the next produced/admitted block prices at.
+    pub fn next_base_fee(&self) -> u64 {
+        self.next_base_fee.load(Ordering::Acquire).max(crate::types::BASE_FEE_MIN)
+    }
+
+    fn note_tip_for_base_fee(&self, tip_block: &Value) {
+        self.next_base_fee
+            .store(next_base_fee_from_parent(tip_block), Ordering::Release);
+    }
+
+    /// Pricing base fee for `block`: its declared base_fee_per_gas if
+    /// present, else computed from the parent when the parent is known
+    /// locally (looked up in the DB, never cache-only), else the floor.
+    /// Also returns the computed-from-parent value when the parent is
+    /// known, for the declared-vs-computed verify check. A parent row
+    /// whose hash does not match the block's phash is a fork row, not
+    /// the parent, and counts as unknown (snapshot window).
+    fn block_base_fee(&self, block: &Value) -> (u64, Option<u64>) {
+        let block_id = block.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let computed = if block_id > 0 {
+            match self.db.get_block_by_id(block_id - 1) {
+                Ok(Some(parent)) => {
+                    let parent_hash = parent.get("hash").and_then(Value::as_str).unwrap_or("");
+                    let phash = block.get("phash").and_then(Value::as_str).unwrap_or("");
+                    if !parent_hash.is_empty() && parent_hash.eq_ignore_ascii_case(phash) {
+                        Some(next_base_fee_from_parent(&parent))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pricing = block_declared_base_fee(block)
+            .or(computed)
+            .unwrap_or(crate::types::BASE_FEE_MIN)
+            .max(crate::types::BASE_FEE_MIN);
+        (pricing, computed)
     }
 
     pub fn producing_enabled(&self) -> bool {
@@ -3388,6 +3438,27 @@ impl ConsensusEngine {
             return Err(format!("block {block_id}: invalid producer signature"));
         }
 
+        // DYN-FEE-1: declared base fee must equal the value computed
+        // from the parent when the parent is known locally. Parent
+        // unknown (snapshot window): declared is accepted as-is, bound
+        // by the block hash / state root. No declared field (history):
+        // pricing falls back to computed-from-parent, else the floor.
+        let (block_base_fee, computed_base_fee) = self.block_base_fee(block);
+        if let Some(declared) = block_declared_base_fee(block) {
+            if declared < crate::types::BASE_FEE_MIN {
+                return Err(format!(
+                    "block {block_id}: base_fee_per_gas {declared} below minimum"
+                ));
+            }
+            if let Some(computed) = computed_base_fee {
+                if declared != computed {
+                    return Err(format!(
+                        "block {block_id}: base_fee_per_gas {declared} != computed {computed} from parent"
+                    ));
+                }
+            }
+        }
+
         // Median ancestor timestamp window
         let block_ts = block.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
         if block_ts <= 0.0 {
@@ -3673,22 +3744,10 @@ impl ConsensusEngine {
                 if !verify_tx_signature(tx, &pubs) {
                     return Err(format!("block {block_id}: tx {th} invalid signature"));
                 }
-                let ttype = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
-                if matches!(ttype, "send" | "burn") {
-                    let g = gas_intrinsic(tx);
-                    let f = g.saturating_mul(gas_price_of(tx));
-                    let claimed_f = tx
-                        .get("_fee_charged")
-                        .or_else(|| tx.get("fee"))
-                        .map(value_as_i64)
-                        .unwrap_or(-1);
-                    if claimed_f < 0 || (claimed_f as u64) < f {
-                        return Err(format!("block {block_id}: tx {th} fee mismatch"));
-                    }
-                    let claimed_gu = tx.get("_gas_used").map(value_as_i64).unwrap_or(-1);
-                    if claimed_gu < 0 || claimed_gu as u64 != g {
-                        return Err(format!("block {block_id}: tx {th} gas_used mismatch"));
-                    }
+                // DYN-FEE-1 pricing for every tx type at this block's
+                // base fee (legacy txs keep historical validation).
+                if let Err(e) = validate_tx_pricing(tx, block_base_fee) {
+                    return Err(format!("block {block_id}: tx {th} {e}"));
                 }
                 if !from_w.is_empty() {
                     let fl = from_w.to_ascii_lowercase();
@@ -3706,7 +3765,7 @@ impl ConsensusEngine {
                     seen_nonces.insert(fl, exp_n + 1);
                 }
             }
-            shadow_replay_txs(&self.db, tx_list)?;
+            shadow_replay_txs(&self.db, tx_list, block_base_fee)?;
         }
 
         // Reward & supply cap check
@@ -3757,6 +3816,7 @@ impl ConsensusEngine {
             self.set_genesis_hash(&block_hash);
             self.height.store(1, Ordering::Release);
             *self.last_hash.write() = block_hash;
+            self.note_tip_for_base_fee(block);
             return Ok(());
         }
 
@@ -3796,6 +3856,10 @@ impl ConsensusEngine {
                 })
             });
         let block_ts_pre = block.get("ts").and_then(Value::as_f64).unwrap_or_else(unix_now_f64);
+        // DYN-FEE-1 pricing base for this block (declared, else computed
+        // from the DB parent, else floor). Computed before insert_block
+        // so the parent lookup cannot see this block itself.
+        let (append_base_fee, _) = self.block_base_fee(block);
 
         if verify_state_root && !claimed_root.is_empty() && has_complex_txs {
             // Execute complex txs (tokens, contracts, HTLCs) inside a rolled-back savepoint
@@ -3813,6 +3877,8 @@ impl ConsensusEngine {
                         block_ts_pre,
                         txs,
                         self.config.consensus.htlc_v1_enabled,
+                        append_base_fee,
+                        None,
                     ) {
                         dry_err = Some(e);
                         return Err("__dry_run__".to_string());
@@ -4067,6 +4133,8 @@ impl ConsensusEngine {
                     block_ts_val,
                     txs,
                     self.config.consensus.htlc_v1_enabled,
+                    append_base_fee,
+                    None,
                 )?;
                 self.mempool.remove_txs(&tx_hashes);
             }
@@ -4406,6 +4474,7 @@ impl ConsensusEngine {
 
         self.clear_hot_mazes();
         // Advance engine tip
+        self.note_tip_for_base_fee(block);
         self.height.store(block_id + 1, Ordering::Release);
         *self.last_hash.write() = block_hash;
         let ts = block.get("ts").and_then(Value::as_f64).unwrap_or_else(unix_now_f64);
@@ -4476,6 +4545,7 @@ impl ConsensusEngine {
         // fork blocks above it so they cannot be served/imported later.
         let _ = self.db.delete_blocks_after(height);
         self.clear_hot_mazes();
+        self.note_tip_for_base_fee(tip_block);
         self.total_minted.store(minted, Ordering::Release);
         self.height.store(height + 1, Ordering::Release);
         let _ = self.db.refresh_tip_cache();
@@ -6845,7 +6915,18 @@ impl ConsensusEngine {
             return Ok(None);
         };
 
-        let txs = self.mempool.select_for_block(MAX_BLOCK_TXS, MAX_BLOCK_GAS, |w| {
+        // DYN-FEE-1: base fee for this block computed from the parent
+        // block read from the DB (never cache-only, never a silent
+        // floor fallback when the parent exists in the DB).
+        let base_fee = if block_id > 0 {
+            match self.db.get_block_by_id(block_id - 1)? {
+                Some(parent) => next_base_fee_from_parent(&parent),
+                None => self.next_base_fee(),
+            }
+        } else {
+            crate::types::BASE_FEE_MIN
+        };
+        let mut txs = self.mempool.select_for_block(MAX_BLOCK_TXS, MAX_BLOCK_GAS, base_fee, |w| {
             self.db.get_account_nonce(w).unwrap_or(0)
         });
         let mut tx_hashes = Vec::with_capacity(txs.len());
@@ -7081,14 +7162,17 @@ impl ConsensusEngine {
         let snap = if has_complex_seal_txs {
             let mut dry_snap: Option<BTreeMap<String, Value>> = None;
             let mut dry_fees: u64 = total_fees;
+            let dry_list = txs.clone();
             let _: Result<(), String> = self.db.with_atomic_tx(|| {
                 if let Ok((_, f, _)) = execute_block_txs_with_vm(
                     &self.db,
                     Some(&self.vm),
                     block_id,
                     stamped_ts,
-                    &txs,
+                    &dry_list,
                     self.config.consensus.htlc_v1_enabled,
+                    base_fee,
+                    Some(&mut txs),
                 ) {
                     dry_fees = f;
                     let rw = &winner_miner.wallet;
@@ -7208,6 +7292,7 @@ impl ConsensusEngine {
             "coverage": 0.0,
             "total_tx_value": total_tx_value,
             "total_fees": total_fees,
+            "base_fee_per_gas": base_fee,
             "tx_hashes": tx_hashes,
             "transactions": txs,
             "state_root": state_root,
@@ -14417,9 +14502,10 @@ use crate::crypto::{
 use crate::db::Database;
 use crate::svf::{evaluate_profile, svf_active_at, svf_parse_profile, svf_profile_hash, SvfBlockEvidence, SvfVerdict, SVF_EPOCH_BLOCKS, SVF_PRUNE_MATURITY_LAG};
 use crate::types::{
-    valid_wallet, TokenRow, Transaction, TransactionReceipt, BURN_ADDRESS_DEAD, BURN_ADDRESS_ZERO,
-    CHAIN_ID, GAS_BASE_COST, GAS_CODE_DEPOSIT_PER_BYTE, GAS_CREATE_COST, GAS_LIMIT_DEFAULT,
-    GAS_PER_NONZERO_BYTE, GAS_PER_ZERO_BYTE, GAS_PRICE, MAX_BLOCK_GAS, MAX_BLOCK_TXS, SUBS,
+    valid_wallet, TokenRow, Transaction, TransactionReceipt, BASE_FEE_ADJUST_DENOM, BASE_FEE_MIN,
+    BURN_ADDRESS_DEAD, BURN_ADDRESS_ZERO, CHAIN_ID, GAS_BASE_COST, GAS_CODE_DEPOSIT_PER_BYTE,
+    GAS_CREATE_COST, GAS_LIMIT_DEFAULT, GAS_PER_NONZERO_BYTE, GAS_PER_ZERO_BYTE, GAS_PRICE,
+    GAS_TARGET, MAX_BLOCK_GAS, MAX_BLOCK_TXS, SUBS,
 };
 use crate::vm::{compute_contract_address, VmManager};
 use parking_lot::RwLock;
@@ -14663,6 +14749,283 @@ pub fn gas_price_of(tx: &Value) -> u64 {
     if p < 0 { GAS_PRICE } else { p as u64 }
 }
 
+// --- DYN-FEE-1 dynamic fees -------------------------------------------------
+// EIP-1559-like size-based base fee, except base+tip BOTH go to the
+// winning miner (nothing burned). New-field txs carry maxFeePerGas /
+// maxPriorityFeePerGas; legacy txs (no maxFeePerGas) price at gasPrice
+// (default 1) exactly as before, so history is unchanged.
+
+/// Declared `maxFeePerGas` if the field is present and non-null.
+pub fn tx_max_fee_per_gas(tx: &Value) -> Option<u64> {
+    match tx.get("maxFeePerGas") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(val_u64(Some(v), 0)),
+    }
+}
+
+/// Declared `maxPriorityFeePerGas` (tip), default 0.
+pub fn tx_priority_tip(tx: &Value) -> u64 {
+    val_u64(tx.get("maxPriorityFeePerGas"), 0)
+}
+
+/// True when either dynamic-fee field is present (signature binding).
+pub fn tx_has_dyn_fee_fields(tx: &Value) -> bool {
+    matches!(tx.get("maxFeePerGas"), Some(v) if !v.is_null())
+        || matches!(tx.get("maxPriorityFeePerGas"), Some(v) if !v.is_null())
+}
+
+/// Effective gas price at `base_fee`: new txs pay
+/// `min(maxFeePerGas, base_fee + tip)`; legacy txs pay `gasPrice`.
+pub fn effective_gas_price(tx: &Value, base_fee: u64) -> u64 {
+    match tx_max_fee_per_gas(tx) {
+        Some(max_fee) => max_fee.min(base_fee.saturating_add(tx_priority_tip(tx))),
+        None => gas_price_of(tx),
+    }
+}
+
+fn tx_type_of(tx: &Value) -> &str {
+    let t = val_str(tx.get("tx_type"));
+    if t.is_empty() { "send" } else { t }
+}
+
+/// Producer includability at `base_fee` (below-base txs stay in the
+/// mempool, never dropped): new txs need maxFeePerGas >= base_fee;
+/// legacy gas-priced txs need gasPrice >= base_fee; legacy token ops
+/// (no gas price to scale) are only includable at the base-fee floor.
+pub fn tx_includable_at_base(tx: &Value, base_fee: u64) -> bool {
+    if let Some(max_fee) = tx_max_fee_per_gas(tx) {
+        return max_fee >= base_fee;
+    }
+    match tx_type_of(tx) {
+        "token_transfer" | "token_burn" | "token_create" => base_fee <= BASE_FEE_MIN,
+        _ => gas_price_of(tx) >= base_fee,
+    }
+}
+
+/// Minimum charged fee for `tx` at `base_fee` (contract/htlc actual
+/// charge is gas_used * eff, which is >= intrinsic * eff). The `fee`
+/// field is a cap: charged must be <= fee.
+pub fn tx_min_charged_fee(tx: &Value, base_fee: u64) -> u64 {
+    let eff = effective_gas_price(tx, base_fee);
+    match tx_type_of(tx) {
+        "token_transfer" => {
+            let native = token_transfer_fee(tx);
+            if tx_max_fee_per_gas(tx).is_some() {
+                native.saturating_mul(eff)
+            } else {
+                native
+            }
+        }
+        "token_burn" => {
+            let native = token_burn_fee(tx);
+            if tx_max_fee_per_gas(tx).is_some() {
+                native.saturating_mul(eff)
+            } else {
+                native
+            }
+        }
+        "token_create" => {
+            if tx_max_fee_per_gas(tx).is_some() {
+                SVF_FEE_CREATE.saturating_add(gas_intrinsic(tx).saturating_mul(eff))
+            } else {
+                SVF_FEE_CREATE
+            }
+        }
+        _ => gas_intrinsic(tx).saturating_mul(eff),
+    }
+}
+
+/// Exact charged fee for a tx whose gas_used is known (send/burn use
+/// intrinsic; contract/htlc use executed gas). Token ops scale their
+/// native size fee by eff only for new-field txs; legacy token ops and
+/// legacy token_create charge the exact historical amount.
+pub fn tx_charged_fee(tx: &Value, base_fee: u64, gas_used: u64) -> u64 {
+    match tx_type_of(tx) {
+        "token_transfer" | "token_burn" | "token_create" => tx_min_charged_fee(tx, base_fee),
+        _ => gas_used.saturating_mul(effective_gas_price(tx, base_fee)),
+    }
+}
+
+/// Validate block pricing for one tx at the block's `base_fee` and
+/// return the fee that execution must debit.
+///
+/// New-field txs are priced exactly: maxFeePerGas must cover the base
+/// fee (a block containing a below-base new tx is invalid), claimed
+/// `_fee_charged` must equal the computed charge, and the charge must
+/// fit the `fee` cap. Legacy txs keep historical validation (claimed
+/// >= intrinsic * gasPrice for send/burn; token/create floors) and
+/// debit the claimed amount, so pre-upgrade blocks re-verify and
+/// re-execute identically even where the computed base fee exceeds 1.
+pub fn validate_tx_pricing(tx: &Value, base_fee: u64) -> Result<u64, String> {
+    let tx_type = tx_type_of(tx);
+    let fee_cap = val_u64(tx.get("fee"), 0);
+    let claimed = val_i64(tx.get("_fee_charged").or_else(|| tx.get("fee")), -1);
+    if claimed < 0 {
+        return Err("missing or negative fee".to_string());
+    }
+    let claimed = claimed as u64;
+    if let Some(max_fee) = tx_max_fee_per_gas(tx) {
+        if max_fee < base_fee {
+            return Err(format!(
+                "maxFeePerGas {max_fee} below base_fee_per_gas {base_fee}"
+            ));
+        }
+        let expected = match tx_type {
+            "token_transfer" | "token_burn" | "token_create" => {
+                tx_min_charged_fee(tx, base_fee)
+            }
+            "send" | "burn" => {
+                let g = gas_intrinsic(tx);
+                let claimed_gu = val_i64(tx.get("_gas_used"), -1);
+                if claimed_gu < 0 || claimed_gu as u64 != g {
+                    return Err("gas_used mismatch".to_string());
+                }
+                tx_charged_fee(tx, base_fee, g)
+            }
+            // contract_deploy / contract_call / htlc_create: charge is
+            // executed gas_used * eff; only checkable when the block
+            // carries both _gas_used and _fee_charged.
+            _ => {
+                if tx.get("_fee_charged").is_some() && tx.get("_gas_used").is_some() {
+                    tx_charged_fee(tx, base_fee, val_u64(tx.get("_gas_used"), 0))
+                } else {
+                    claimed
+                }
+            }
+        };
+        if claimed != expected {
+            return Err(format!(
+                "fee mismatch: claimed {claimed}, expected {expected} at base_fee_per_gas {base_fee}"
+            ));
+        }
+        if expected > fee_cap {
+            return Err(format!(
+                "charged fee {expected} exceeds fee cap {fee_cap}"
+            ));
+        }
+        return Ok(expected);
+    }
+    // Legacy pricing, unchanged from pre-DYN-FEE-1.
+    match tx_type {
+        "send" | "burn" => {
+            let g = gas_intrinsic(tx);
+            let f = g.saturating_mul(gas_price_of(tx));
+            if claimed < f {
+                return Err("fee mismatch".to_string());
+            }
+            let claimed_gu = val_i64(tx.get("_gas_used"), -1);
+            if claimed_gu < 0 || claimed_gu as u64 != g {
+                return Err("gas_used mismatch".to_string());
+            }
+            Ok(claimed)
+        }
+        "token_transfer" => {
+            let req = token_transfer_fee(tx);
+            if claimed < req {
+                return Err(format!("token_transfer fee must be >= {req}, got {claimed}"));
+            }
+            Ok(req)
+        }
+        "token_burn" => {
+            let req = token_burn_fee(tx);
+            if claimed < req {
+                return Err(format!("token_burn fee must be >= {req}, got {claimed}"));
+            }
+            Ok(req)
+        }
+        "token_create" => {
+            if claimed < SVF_FEE_CREATE {
+                return Err(format!(
+                    "token_create fee must be >= {SVF_FEE_CREATE}, got {claimed}"
+                ));
+            }
+            Ok(SVF_FEE_CREATE)
+        }
+        _ => Ok(claimed),
+    }
+}
+
+/// Direct-client admission check at the current next-block base fee.
+/// Gossip/mempool-add does not reject below-base txs (producer skip is
+/// the safety there); this is only for WS client submit paths.
+pub fn admission_fee_check(tx: &Value, base_fee: u64) -> Result<(), String> {
+    let tx_type = tx_type_of(tx);
+    if let Some(max_fee) = tx_max_fee_per_gas(tx) {
+        if max_fee < base_fee {
+            return Err(format!(
+                "Fee too low: maxFeePerGas {max_fee} below base_fee_per_gas {base_fee}, need maxFeePerGas >= {base_fee}"
+            ));
+        }
+    } else {
+        match tx_type {
+            "token_transfer" | "token_burn" | "token_create" => {
+                if base_fee > BASE_FEE_MIN {
+                    return Err(format!(
+                        "Fee too low: base_fee_per_gas is {base_fee}, legacy {tx_type} cannot scale; need maxFeePerGas >= {base_fee}"
+                    ));
+                }
+            }
+            _ => {
+                let gp = gas_price_of(tx);
+                if gp < base_fee {
+                    return Err(format!(
+                        "Fee too low: gasPrice {gp} below base_fee_per_gas {base_fee}, need gasPrice >= {base_fee} or maxFeePerGas >= {base_fee}"
+                    ));
+                }
+            }
+        }
+    }
+    let min_fee = tx_min_charged_fee(tx, base_fee);
+    let got_fee = val_u64(tx.get("fee"), 0);
+    if got_fee < min_fee {
+        return Err(format!("Fee too low: need >= {min_fee}, got {got_fee}"));
+    }
+    Ok(())
+}
+
+/// Parent block gas: sum over parent txs of
+/// `max(intrinsic_gas(tx), tx._gas_used or 0)`.
+pub fn block_gas_used(block: &Value) -> u64 {
+    let mut total: u64 = 0;
+    if let Some(txs) = block.get("transactions").and_then(Value::as_array) {
+        for tx in txs {
+            let g = gas_intrinsic(tx).max(val_u64(tx.get("_gas_used"), 0));
+            total = total.saturating_add(g);
+        }
+    }
+    total
+}
+
+/// Declared `base_fee_per_gas` of a block, if present and non-null.
+pub fn block_declared_base_fee(block: &Value) -> Option<u64> {
+    match block.get("base_fee_per_gas") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(val_u64(Some(v), 0)),
+    }
+}
+
+/// Base fee for the block after `parent`, from the parent's declared
+/// base fee (absent = BASE_FEE_MIN, i.e. pre-upgrade history) and the
+/// parent's gas vs GAS_TARGET. Integer math order is consensus:
+/// `((parent_base * |parent_gas - target|) / target) / 8`.
+pub fn next_base_fee_from_parent(parent: &Value) -> u64 {
+    let parent_base = block_declared_base_fee(parent).unwrap_or(BASE_FEE_MIN).max(BASE_FEE_MIN);
+    let parent_gas = block_gas_used(parent);
+    if parent_gas > GAS_TARGET {
+        let delta = ((parent_base as u128 * (parent_gas - GAS_TARGET) as u128)
+            / GAS_TARGET as u128
+            / BASE_FEE_ADJUST_DENOM as u128) as u64;
+        parent_base.saturating_add(delta.max(1))
+    } else if parent_gas < GAS_TARGET {
+        let delta = ((parent_base as u128 * (GAS_TARGET - parent_gas) as u128)
+            / GAS_TARGET as u128
+            / BASE_FEE_ADJUST_DENOM as u128) as u64;
+        parent_base.saturating_sub(delta).max(BASE_FEE_MIN)
+    } else {
+        parent_base
+    }
+}
+
 pub fn tx_value_of(tx: &Value) -> i64 {
     if let Some(v) = tx.get("value") {
         val_i64(Some(v), 0)
@@ -14799,6 +15162,20 @@ pub fn verify_tx_signature(tx: &Value, miner_pubs_for_wallet: &[String]) -> bool
             type_parts.push(format!("htlc_{field}={fv}"));
         }
     }
+    // DYN-FEE-1: bind dynamic fee fields into the signature, after the
+    // existing type parts, in this exact order. Absent fields leave the
+    // message unchanged so old signatures still verify.
+    let dyn_present = tx_has_dyn_fee_fields(tx);
+    if dyn_present {
+        type_parts.push(format!(
+            "maxFeePerGas={}",
+            val_i64(tx.get("maxFeePerGas"), 0)
+        ));
+        type_parts.push(format!(
+            "maxPriorityFeePerGas={}",
+            val_i64(tx.get("maxPriorityFeePerGas"), 0)
+        ));
+    }
 
     let message_full = format!(
         "{CHAIN_ID}:{from_wallet}:{to_use}:{value}:{fee_use}:{nonce}:{ts_int}:{target}:{data_str}:{}",
@@ -14812,7 +15189,10 @@ pub fn verify_tx_signature(tx: &Value, miner_pubs_for_wallet: &[String]) -> bool
         Some(Value::Array(a)) => a.is_empty(),
         _ => false,
     };
-    let allow_legacy = matches!(tx_type, "send" | "burn") && data_empty && target.is_empty();
+    // A tx carrying dynamic fee fields must sign the full message;
+    // the legacy short message does not bind them.
+    let allow_legacy =
+        matches!(tx_type, "send" | "burn") && data_empty && target.is_empty() && !dyn_present;
 
     let pub_opt = tx
         .get("pub_key")
@@ -14839,13 +15219,20 @@ pub fn verify_tx_signature(tx: &Value, miner_pubs_for_wallet: &[String]) -> bool
                 Some(Value::Number(n)) => if n.as_i64().unwrap_or(1) != 0 { 1 } else { 0 },
                 _ => 1,
             };
-            let msg_create = format!(
+            let mut msg_create = format!(
                 "{CHAIN_ID}:create_token:{from_wallet}:{}:{}:{}:{}:{burnable}:{nonce}:{fee_use}:{ts_int}:{tc}",
                 val_str(d.get("name")),
                 val_str(d.get("symbol")),
                 val_i64(d.get("total_supply"), 0),
                 val_i64(d.get("decimals"), 18),
             );
+            if dyn_present {
+                msg_create.push_str(&format!(
+                    ":maxFeePerGas={}:maxPriorityFeePerGas={}",
+                    val_i64(tx.get("maxFeePerGas"), 0),
+                    val_i64(tx.get("maxPriorityFeePerGas"), 0)
+                ));
+            }
             return verify_signature(pub_key, &msg_create, signature);
         }
         if verify_signature(pub_key, &message_full, signature)
@@ -15127,10 +15514,45 @@ impl Mempool {
         next
     }
 
+    /// DYN-FEE-1 suggested priority fee: 0 while pending intrinsic gas
+    /// fits the target, else the median declared tip of pending
+    /// new-field txs (upper median), at least 1.
+    pub fn suggested_priority_fee(&self) -> u64 {
+        let guard = self.inner.read();
+        let pending_gas: u64 = guard
+            .by_hash
+            .values()
+            .map(|e| e.gas)
+            .fold(0u64, |a, g| a.saturating_add(g));
+        if pending_gas <= GAS_TARGET {
+            return 0;
+        }
+        let mut tips: Vec<u64> = guard
+            .by_hash
+            .values()
+            .filter(|e| tx_max_fee_per_gas(&e.tx).is_some())
+            .map(|e| tx_priority_tip(&e.tx))
+            .collect();
+        if tips.is_empty() {
+            return 1;
+        }
+        tips.sort_unstable();
+        tips[tips.len() / 2].max(1)
+    }
+
+    /// Select txs for the next block at `base_fee`: per-sender nonce
+    /// order is preserved, sender heads compete by effective gas price
+    /// descending (then nonce ascending). Below-base or under-capped
+    /// txs are skipped and stay in the mempool (never dropped); a
+    /// skipped head blocks only its own sender's later nonces.
+    /// Picked txs are stamped with `_gas_used` (intrinsic) and
+    /// `_fee_charged` (computed charge; contract/htlc actual charge is
+    /// rewritten by the producer dry-run once executed gas is known).
     pub fn select_for_block(
         &self,
         max_txs: usize,
         max_gas: u64,
+        base_fee: u64,
         get_confirmed_nonce: impl Fn(&str) -> u64,
     ) -> Vec<Value> {
         let entries: Vec<MempoolEntry> = {
@@ -15144,10 +15566,12 @@ impl Mempool {
         for e in entries {
             by_sender.entry(e.from_lower.clone()).or_default().push(e);
         }
-        let mut ordered: Vec<MempoolEntry> = Vec::new();
+        // Contiguous nonce queues per sender, starting at confirmed nonce.
+        let mut queues: Vec<std::collections::VecDeque<MempoolEntry>> = Vec::new();
         for (sender, mut txs) in by_sender {
             txs.sort_by_key(|e| e.nonce);
             let mut expected = get_confirmed_nonce(&sender);
+            let mut queue = std::collections::VecDeque::new();
             for e in txs {
                 if e.nonce < expected {
                     continue;
@@ -15155,42 +15579,57 @@ impl Mempool {
                 if e.nonce > expected {
                     break;
                 }
-                ordered.push(e);
+                queue.push_back(e);
                 expected += 1;
             }
+            if !queue.is_empty() {
+                queues.push(queue);
+            }
         }
-        // Sort ready txs by descending fee/gas then ascending nonce for sender order stability.
-        ordered.sort_by(|a, b| {
-            let score_a = (a.fee as f64) / (a.gas.max(1) as f64);
-            let score_b = (b.fee as f64) / (b.gas.max(1) as f64);
-            score_b
-                .partial_cmp(&score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.nonce.cmp(&b.nonce))
-        });
 
         let mut picked = Vec::new();
         let mut used_gas: u64 = 0;
-        let mut next_nonce: HashMap<String, u64> = HashMap::new();
-        for e in ordered {
-            if picked.len() >= max_txs {
-                break;
+        while picked.len() < max_txs {
+            // Best includable head by effective price desc, nonce asc.
+            let mut best: Option<usize> = None;
+            for (i, q) in queues.iter().enumerate() {
+                let Some(head) = q.front() else { continue };
+                if !tx_includable_at_base(&head.tx, base_fee) {
+                    continue;
+                }
+                if head.fee < tx_min_charged_fee(&head.tx, base_fee) {
+                    continue;
+                }
+                if used_gas.saturating_add(head.gas) > max_gas {
+                    continue;
+                }
+                best = Some(match best {
+                    None => i,
+                    Some(b) => {
+                        let bh = queues[b].front().expect("best queue non-empty");
+                        let eff_h = effective_gas_price(&head.tx, base_fee);
+                        let eff_b = effective_gas_price(&bh.tx, base_fee);
+                        if eff_h > eff_b || (eff_h == eff_b && head.nonce < bh.nonce) {
+                            i
+                        } else {
+                            b
+                        }
+                    }
+                });
             }
-            if used_gas.saturating_add(e.gas) > max_gas {
-                continue;
-            }
-            let exp = *next_nonce
-                .entry(e.from_lower.clone())
-                .or_insert_with(|| get_confirmed_nonce(&e.from_lower));
-            if e.nonce != exp {
-                continue;
-            }
-            next_nonce.insert(e.from_lower, exp + 1);
+            let Some(best_idx) = best else { break };
+            let e = queues[best_idx].pop_front().expect("best queue non-empty");
             used_gas = used_gas.saturating_add(e.gas);
+            let charged = match tx_type_of(&e.tx) {
+                // Actual charge needs executed gas; producer dry-run
+                // rewrites _fee_charged before sealing.
+                "contract_deploy" | "contract_call" | "htlc_create" => e.fee,
+                _ => tx_charged_fee(&e.tx, base_fee, e.gas),
+            };
             let mut tx_obj = e.tx;
             if let Some(m) = tx_obj.as_object_mut() {
                 m.insert("_gas_used".to_string(), Value::from(e.gas));
-                m.insert("_fee_charged".to_string(), Value::from(e.fee));
+                m.insert("_fee_charged".to_string(), Value::from(charged));
             }
             picked.push(tx_obj);
         }
@@ -15249,7 +15688,9 @@ impl Mempool {
 
 /// Validates tx list balances/nonces/fees against a shadow map without mutating DB.
 /// Supports all 8 upstream `tx_type`s. Returns total fees charged.
-pub fn shadow_replay_txs(db: &Database, tx_list: &[Value]) -> Result<u64, String> {
+/// DYN-FEE-1: fees are priced at the block's `base_fee` via
+/// `validate_tx_pricing`, identically to verify/execute.
+pub fn shadow_replay_txs(db: &Database, tx_list: &[Value], base_fee: u64) -> Result<u64, String> {
     let mut shadow_bal: HashMap<String, i64> = HashMap::new();
     let mut shadow_tok: HashMap<(String, String), i64> = HashMap::new();
     let mut seen_hashes: HashSet<String> = HashSet::new();
@@ -15271,10 +15712,11 @@ pub fn shadow_replay_txs(db: &Database, tx_list: &[Value]) -> Result<u64, String
         let to_w = val_str(tx.get("to_wallet")).to_ascii_lowercase();
         let tok_w = val_str(tx.get("token_address")).to_ascii_lowercase();
         let val = tx_value_of(tx);
-        let fee = val_i64(tx.get("_fee_charged").or_else(|| tx.get("fee")), 0);
-        if val < 0 || fee < 0 {
-            return Err(format!("negative value/fee in tx {tx_hash}"));
+        if val < 0 {
+            return Err(format!("negative value in tx {tx_hash}"));
         }
+        let fee = validate_tx_pricing(tx, base_fee)
+            .map_err(|e| format!("tx {tx_hash}: {e}"))? as i64;
         let get_bal = |map: &mut HashMap<String, i64>, w: &str| -> Result<i64, String> {
             if let Some(&b) = map.get(w) {
                 Ok(b)
@@ -15434,12 +15876,18 @@ pub fn execute_block_txs(
     block_id: u64,
     tx_list: &[Value],
 ) -> Result<(u64, u64, Vec<String>), String> {
-    execute_block_txs_with_vm(db, None, block_id, unix_now_f64(), tx_list, false)
+    execute_block_txs_with_vm(db, None, block_id, unix_now_f64(), tx_list, false, BASE_FEE_MIN, None)
 }
 
 /// Full 8-type block transaction executor matching `upstream_munex_node/node.py::execute_transaction`.
 /// Supports: `send`, `burn`, `token_create`, `token_transfer`, `token_burn`,
 /// `contract_deploy`, `contract_call`, `htlc_create`.
+/// DYN-FEE-1: charges are priced at the block's `base_fee` (new-field
+/// txs exactly; legacy txs at their historical claimed/native amounts).
+/// When `writeback` is given (producer dry-run), each entry's
+/// `_fee_charged` / `_gas_used` are rewritten to the executed values so
+/// the sealed block, total_fees and reward agree.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_block_txs_with_vm(
     db: &Database,
     vm: Option<&Arc<VmManager>>,
@@ -15447,12 +15895,14 @@ pub fn execute_block_txs_with_vm(
     block_ts: f64,
     tx_list: &[Value],
     htlc_v1_enabled: bool,
+    base_fee: u64,
+    mut writeback: Option<&mut [Value]>,
 ) -> Result<(u64, u64, Vec<String>), String> {
     let mut total_value: u64 = 0;
     let mut total_fees: u64 = 0;
     let mut tx_hashes: Vec<String> = Vec::with_capacity(tx_list.len());
 
-    for tx in tx_list {
+    for (tx_idx, tx) in tx_list.iter().enumerate() {
         let tx_hash = val_str(tx.get("tx_hash")).to_string();
         let tx_type = {
             let t = val_str(tx.get("tx_type"));
@@ -15464,7 +15914,17 @@ pub fn execute_block_txs_with_vm(
         let mut contract_addr = val_str(tx.get("contract_address")).to_ascii_lowercase();
         let val = tx_value_of(tx).max(0) as u64;
         let fee_cap = val_u64(tx.get("fee"), 0);
-        let mut fee_charged = val_u64(tx.get("_fee_charged").or_else(|| tx.get("fee")), 0);
+        // DYN-FEE-1: new-field send/burn charge intrinsic * eff exactly
+        // (never the producer-claimed amount); legacy send/burn debit
+        // the claimed _fee_charged as historically sealed. Other types
+        // recompute their charge in their match arm below.
+        let mut fee_charged = if tx_max_fee_per_gas(tx).is_some()
+            && matches!(tx_type.as_str(), "send" | "burn")
+        {
+            tx_charged_fee(tx, base_fee, gas_intrinsic(tx))
+        } else {
+            val_u64(tx.get("_fee_charged").or_else(|| tx.get("fee")), 0)
+        };
         let mut gas_used = val_u64(tx.get("_gas_used"), gas_intrinsic(tx));
         let mut tx_status = "confirmed".to_string();
         let mut receipt_status: i64 = 1;
@@ -15567,11 +16027,14 @@ pub fn execute_block_txs_with_vm(
                 if total_supply <= 0 || total_supply.saturating_mul(SUBS as i64) > TOKEN_MAX_SUPPLY {
                     return Err("Invalid token supply".to_string());
                 }
-                if fee_cap < SVF_FEE_CREATE {
-                    return Err(format!("Insufficient fee for token_create: need {SVF_FEE_CREATE}"));
+                // DYN-FEE-1: legacy create charges exactly SVF_FEE_CREATE;
+                // new-field create adds intrinsic * eff. Fee field is cap.
+                let create_charge = tx_min_charged_fee(tx, base_fee);
+                if fee_cap < create_charge {
+                    return Err(format!("Insufficient fee for token_create: need {create_charge}"));
                 }
                 let bal = db.get_balance(&from_w)?;
-                if bal < SVF_FEE_CREATE as i64 {
+                if bal < create_charge as i64 {
                     return Err("Insufficient balance for token_create fee".to_string());
                 }
                 db.append_exec_journal(
@@ -15580,9 +16043,9 @@ pub fn execute_block_txs_with_vm(
                     &from_w,
                     "bal",
                     Some(&bal.to_string()),
-                    Some(&(bal - SVF_FEE_CREATE as i64).to_string()),
+                    Some(&(bal - create_charge as i64).to_string()),
                 )?;
-                db.set_balance(&from_w, bal - SVF_FEE_CREATE as i64)?;
+                db.set_balance(&from_w, bal - create_charge as i64)?;
                 let derived = derive_token_address(&tx_hash, &from_w, &name, &symbol);
                 token_addr = derived.clone();
                 contract_addr = derived.clone();
@@ -15595,7 +16058,7 @@ pub fn execute_block_txs_with_vm(
                     total_supply: supply_sub,
                     decimals,
                     created_at: ts,
-                    fee_paid: SVF_FEE_CREATE as i64,
+                    fee_paid: create_charge as i64,
                     mintable: true,
                     burnable,
                     mining_type: String::new(),
@@ -15632,7 +16095,7 @@ pub fn execute_block_txs_with_vm(
                         db.set_contract_state(&derived, "temporal_config", &tc_str)?;
                     }
                 }
-                fee_charged = SVF_FEE_CREATE;
+                fee_charged = create_charge;
                 gas_used = 0;
                 receipt_result = "success".to_string();
                 let cur_n = db.get_account_nonce(&from_w)?;
@@ -15648,10 +16111,11 @@ pub fn execute_block_txs_with_vm(
                 let mut token = db
                     .get_token(&token_addr)?
                     .ok_or_else(|| format!("Token not found: {token_addr}"))?;
-                let req_fee = token_transfer_fee(tx);
-                let fee_use = if tx.get("_fee_charged").is_some() { fee_charged } else { fee_cap };
-                if fee_use < req_fee {
-                    return Err(format!("token_transfer fee must be >= {req_fee}, got {fee_use}"));
+                // DYN-FEE-1: native size fee scaled by eff for new-field
+                // txs, exact native fee for legacy; fee field is cap.
+                let req_fee = tx_min_charged_fee(tx, base_fee);
+                if fee_cap < req_fee {
+                    return Err(format!("token_transfer fee must be >= {req_fee}, got {fee_cap}"));
                 }
                 let mcx_bal = db.get_balance(&from_w)?;
                 if mcx_bal < req_fee as i64 {
@@ -15795,10 +16259,9 @@ pub fn execute_block_txs_with_vm(
                 let mut token = db
                     .get_token(&token_addr)?
                     .ok_or_else(|| format!("Token not found: {token_addr}"))?;
-                let req_fee = token_burn_fee(tx);
-                let fee_use = if tx.get("_fee_charged").is_some() { fee_charged } else { fee_cap };
-                if fee_use < req_fee {
-                    return Err(format!("token_burn fee must be >= {req_fee}, got {fee_use}"));
+                let req_fee = tx_min_charged_fee(tx, base_fee);
+                if fee_cap < req_fee {
+                    return Err(format!("token_burn fee must be >= {req_fee}, got {fee_cap}"));
                 }
                 let mcx_bal = db.get_balance(&from_w)?;
                 if mcx_bal < req_fee as i64 {
@@ -15887,7 +16350,7 @@ pub fn execute_block_txs_with_vm(
                 let deployed_addr = compute_contract_address(&from_w, nonce)?;
                 let gas_limit = val_u64(tx.get("gas"), GAS_LIMIT_DEFAULT).min(MAX_BLOCK_GAS);
                 let intrinsic = gas_intrinsic(tx);
-                let gp = gas_price_of(tx);
+                let gp = effective_gas_price(tx, base_fee);
                 if intrinsic > gas_limit {
                     return Err("out of gas: intrinsic exceeds gas limit".to_string());
                 }
@@ -15924,6 +16387,10 @@ pub fn execute_block_txs_with_vm(
                     return Err("out of gas: code deposit exceeds gas limit".to_string());
                 }
                 let charged = total_gas.saturating_mul(gp);
+                if tx_max_fee_per_gas(tx).is_some() && charged > fee_cap {
+                    db.set_balance(&from_w, bal)?;
+                    return Err("charged fee exceeds fee cap for contract_deploy".to_string());
+                }
                 if fee_cap > charged {
                     db.add_balance(&from_w, (fee_cap - charged) as i64)?;
                 }
@@ -15964,7 +16431,7 @@ pub fn execute_block_txs_with_vm(
                 };
                 let gas_limit = val_u64(tx.get("gas"), GAS_LIMIT_DEFAULT).min(MAX_BLOCK_GAS);
                 let intrinsic = gas_intrinsic(tx);
-                let gp = gas_price_of(tx);
+                let gp = effective_gas_price(tx, base_fee);
                 if intrinsic > gas_limit {
                     return Err("out of gas: intrinsic exceeds gas limit".to_string());
                 }
@@ -15990,6 +16457,10 @@ pub fn execute_block_txs_with_vm(
                 let total_gas = intrinsic.saturating_add(res.gas_used.max(0) as u64).min(gas_limit);
                 if res.success {
                     let charged = total_gas.saturating_mul(gp);
+                    if tx_max_fee_per_gas(tx).is_some() && charged > fee_cap {
+                        db.set_balance(&from_w, bal)?;
+                        return Err("charged fee exceeds fee cap for contract_call".to_string());
+                    }
                     if fee_cap > charged {
                         db.add_balance(&from_w, (fee_cap - charged) as i64)?;
                     }
@@ -16066,7 +16537,11 @@ pub fn execute_block_txs_with_vm(
                     return Err("HTLC creation failed".to_string());
                 }
                 let total_gas = intrinsic.saturating_add(res.gas_used.max(0) as u64).min(GAS_LIMIT_DEFAULT);
-                let charged = total_gas.saturating_mul(gas_price_of(tx)).min(fee_cap);
+                let charged = total_gas.saturating_mul(effective_gas_price(tx, base_fee));
+                if charged > fee_cap {
+                    db.set_balance(&from_w, bal)?;
+                    return Err("charged fee exceeds fee cap for htlc_create".to_string());
+                }
                 if fee_cap > charged {
                     db.add_balance(&from_w, (fee_cap - charged) as i64)?;
                 }
@@ -16105,7 +16580,7 @@ pub fn execute_block_txs_with_vm(
             function: val_str(tx.get("function")).to_string(),
             params: tx.get("params").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
             gas: Some(gas_used),
-            gas_price: Some(gas_price_of(tx)),
+            gas_price: Some(effective_gas_price(tx, base_fee)),
             pub_key: tx.get("pub_key").or_else(|| tx.get("pub")).and_then(Value::as_str).map(String::from),
             extra: std::collections::BTreeMap::new(),
         };
@@ -16122,12 +16597,314 @@ pub fn execute_block_txs_with_vm(
         };
         db.upsert_receipt(&receipt)?;
 
+        if let Some(wb) = writeback.as_deref_mut() {
+            if let Some(entry) = wb.get_mut(tx_idx) {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("_fee_charged".to_string(), Value::from(fee_charged));
+                    // Token/create execute with gas_used 0; the sealed
+                    // _gas_used stays intrinsic as before (parent gas
+                    // takes max(intrinsic, _gas_used) either way). A
+                    // fully refunded revert charges 0 with _gas_used 0
+                    // so claimed == gas_used * eff still holds.
+                    let sealed_gas = if fee_charged == 0 {
+                        0
+                    } else {
+                        gas_used.max(gas_intrinsic(tx))
+                    };
+                    obj.insert("_gas_used".to_string(), Value::from(sealed_gas));
+                }
+            }
+        }
+
         total_value = total_value.saturating_add(val);
         total_fees = total_fees.saturating_add(fee_charged);
         tx_hashes.push(tx_hash);
     }
 
     Ok((total_value, total_fees, tx_hashes))
+}
+
+
+#[cfg(test)]
+mod dyn_fee_tests {
+    use super::*;
+    use crate::crypto::{calculate_block_hash_value, NodeKeypair};
+
+    fn parent_block(base: Option<u64>, txs: Vec<Value>) -> Value {
+        let mut b = json!({"id": 7, "transactions": txs});
+        if let Some(v) = base {
+            b.as_object_mut().unwrap().insert("base_fee_per_gas".into(), json!(v));
+        }
+        b
+    }
+
+    fn send_tx(extra: Value) -> Value {
+        let mut tx = json!({
+            "tx_type": "send",
+            "from_wallet": "0x1111111111111111111111111111111111111111",
+            "to_wallet": "0x2222222222222222222222222222222222222222",
+            "value": 1000, "fee": 10_000_000, "nonce": 0, "timestamp": 1_700_000_000,
+            "data": {},
+        });
+        if let (Some(o), Some(e)) = (tx.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        tx
+    }
+
+    #[test]
+    fn dyn_fee_base_up_down_floor() {
+        // Absent parent base = 1; empty parent gas -> stays at floor 1.
+        assert_eq!(next_base_fee_from_parent(&parent_block(None, vec![])), 1);
+        // Exactly target gas (20 plain sends = 420_000) -> unchanged.
+        let txs: Vec<Value> = (0..20).map(|_| send_tx(json!({}))).collect();
+        assert_eq!(block_gas_used(&parent_block(Some(10), txs)), GAS_TARGET);
+        let txs: Vec<Value> = (0..20).map(|_| send_tx(json!({}))).collect();
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(10), txs)), 10);
+        // Double target gas: delta = ((10 * 420000) / 420000) / 8 = 1.
+        let txs: Vec<Value> = (0..40).map(|_| send_tx(json!({}))).collect();
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(10), txs)), 11);
+        // Zero gas from base 80: delta = ((80 * 420000) / 420000) / 8 = 10.
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(80), vec![])), 70);
+        // Floor: base 2, zero gas -> delta 0 -> stays 2; base 1 stays 1.
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(2), vec![])), 2);
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(1), vec![])), 1);
+        // Up-move minimum delta 1 even when integer math gives 0:
+        // base 1, gas just above target.
+        let mut txs: Vec<Value> = (0..20).map(|_| send_tx(json!({}))).collect();
+        txs.push(send_tx(json!({"data": "0x00"})));
+        assert!(block_gas_used(&parent_block(Some(1), txs.clone())) > GAS_TARGET);
+        assert_eq!(next_base_fee_from_parent(&parent_block(Some(1), txs)), 2);
+        // _gas_used above intrinsic counts toward parent gas.
+        let txs = vec![send_tx(json!({"_gas_used": 840_000}))];
+        assert_eq!(block_gas_used(&parent_block(Some(8), txs)), 840_000);
+    }
+
+    #[test]
+    fn dyn_fee_effective_price_cap_and_tip() {
+        // eff = min(maxFee, base + tip)
+        let tx = send_tx(json!({"maxFeePerGas": 100, "maxPriorityFeePerGas": 3}));
+        assert_eq!(effective_gas_price(&tx, 10), 13);
+        let tx = send_tx(json!({"maxFeePerGas": 11, "maxPriorityFeePerGas": 3}));
+        assert_eq!(effective_gas_price(&tx, 10), 11);
+        // Tip defaults to 0.
+        let tx = send_tx(json!({"maxFeePerGas": 100}));
+        assert_eq!(effective_gas_price(&tx, 10), 10);
+        // Below-base new tx is not includable; at-base is.
+        let tx = send_tx(json!({"maxFeePerGas": 9, "maxPriorityFeePerGas": 5}));
+        assert!(!tx_includable_at_base(&tx, 10));
+        let tx = send_tx(json!({"maxFeePerGas": 10}));
+        assert!(tx_includable_at_base(&tx, 10));
+        // Legacy: gasPrice is the effective price, default 1.
+        assert_eq!(effective_gas_price(&send_tx(json!({})), 10), 1);
+        assert_eq!(effective_gas_price(&send_tx(json!({"gasPrice": 7})), 10), 7);
+        assert!(!tx_includable_at_base(&send_tx(json!({})), 10));
+        assert!(tx_includable_at_base(&send_tx(json!({"gasPrice": 10})), 10));
+        // Charged send fee = intrinsic * eff, capped by fee field.
+        let tx = send_tx(json!({"maxFeePerGas": 100, "maxPriorityFeePerGas": 3,
+                                "_gas_used": 21_000, "_fee_charged": 21_000 * 13}));
+        assert_eq!(validate_tx_pricing(&tx, 10).unwrap(), 21_000 * 13);
+        let tx = send_tx(json!({"maxFeePerGas": 9, "_gas_used": 21_000,
+                                "_fee_charged": 21_000 * 9}));
+        assert!(validate_tx_pricing(&tx, 10).is_err());
+        let tx = send_tx(json!({"maxFeePerGas": 100, "fee": 1000,
+                                "_gas_used": 21_000, "_fee_charged": 21_000 * 10}));
+        assert!(validate_tx_pricing(&tx, 10).is_err(), "charged over cap");
+    }
+
+    #[test]
+    fn dyn_fee_legacy_unchanged() {
+        // Legacy send at computed base 10 still validates/debits the
+        // historical claimed amount (history must re-verify).
+        let tx = send_tx(json!({"fee": 21_000, "_gas_used": 21_000, "_fee_charged": 21_000}));
+        assert_eq!(validate_tx_pricing(&tx, 10).unwrap(), 21_000);
+        assert_eq!(validate_tx_pricing(&tx, 1).unwrap(), 21_000);
+        // Legacy overpay claim is preserved.
+        let tx = send_tx(json!({"fee": 50_000, "_gas_used": 21_000, "_fee_charged": 50_000}));
+        assert_eq!(validate_tx_pricing(&tx, 1).unwrap(), 50_000);
+        // Legacy token transfer charges exact native fee at any base.
+        let tx = json!({"tx_type": "token_transfer",
+            "from_wallet": "0x1111111111111111111111111111111111111111",
+            "to_wallet": "0x2222222222222222222222222222222222222222",
+            "token_address": "0x3333333333333333333333333333333333333333",
+            "value": 5, "fee": 999_999, "nonce": 0, "timestamp": 1_700_000_000, "data": {}});
+        let native = token_transfer_fee(&tx);
+        let mut tx2 = tx.clone();
+        tx2.as_object_mut().unwrap().insert("_fee_charged".into(), json!(native));
+        assert_eq!(validate_tx_pricing(&tx2, 10).unwrap(), native);
+        // Legacy token create charges exactly SVF_FEE_CREATE.
+        let tx = json!({"tx_type": "token_create", "fee": SVF_FEE_CREATE,
+            "_fee_charged": SVF_FEE_CREATE, "data": {"name": "Test", "symbol": "TST"}});
+        assert_eq!(validate_tx_pricing(&tx, 10).unwrap(), SVF_FEE_CREATE);
+        // Admission: legacy token at base > 1 rejected naming maxFeePerGas;
+        // legacy send below base rejected; both fine at base 1.
+        let err = admission_fee_check(&tx2, 10).unwrap_err();
+        assert!(err.contains("maxFeePerGas"), "{err}");
+        assert!(admission_fee_check(&send_tx(json!({"fee": 21_000})), 10).is_err());
+        assert!(admission_fee_check(&send_tx(json!({"fee": 21_000})), 1).is_ok());
+    }
+
+    #[test]
+    fn dyn_fee_token_scaling_and_create_extra() {
+        let base_tx = json!({"tx_type": "token_transfer",
+            "from_wallet": "0x1111111111111111111111111111111111111111",
+            "to_wallet": "0x2222222222222222222222222222222222222222",
+            "token_address": "0x3333333333333333333333333333333333333333",
+            "value": 5, "nonce": 0, "timestamp": 1_700_000_000, "data": {}});
+        let native = token_transfer_fee(&base_tx);
+        // eff = min(100, 10 + 2) = 12 -> charged native * 12, fee is cap.
+        let mut tx = base_tx.clone();
+        let o = tx.as_object_mut().unwrap();
+        o.insert("maxFeePerGas".into(), json!(100));
+        o.insert("maxPriorityFeePerGas".into(), json!(2));
+        o.insert("fee".into(), json!(native * 12 + 500));
+        o.insert("_fee_charged".into(), json!(native * 12));
+        assert_eq!(tx_min_charged_fee(&tx, 10), native * 12);
+        assert_eq!(validate_tx_pricing(&tx, 10).unwrap(), native * 12);
+        // Token burn scales the same way.
+        let mut burn = json!({"tx_type": "token_burn",
+            "from_wallet": "0x1111111111111111111111111111111111111111",
+            "token_address": "0x3333333333333333333333333333333333333333",
+            "value": 5, "nonce": 0, "timestamp": 1_700_000_000,
+            "maxFeePerGas": 100, "maxPriorityFeePerGas": 2, "fee": 10_000_000});
+        let burn_native = token_burn_fee(&burn);
+        burn.as_object_mut().unwrap().insert("_fee_charged".into(), json!(burn_native * 12));
+        assert_eq!(validate_tx_pricing(&burn, 10).unwrap(), burn_native * 12);
+        // Create: 100M + intrinsic * eff only for new-field txs.
+        let create = json!({"tx_type": "token_create", "fee": 200_000_000,
+            "maxFeePerGas": 100, "maxPriorityFeePerGas": 2,
+            "data": {"name": "Test", "symbol": "TST"}});
+        let intrinsic = gas_intrinsic(&create);
+        let expected = SVF_FEE_CREATE + intrinsic * 12;
+        assert_eq!(tx_min_charged_fee(&create, 10), expected);
+        let mut create2 = create.clone();
+        create2.as_object_mut().unwrap().insert("_fee_charged".into(), json!(expected));
+        assert_eq!(validate_tx_pricing(&create2, 10).unwrap(), expected);
+    }
+
+    #[test]
+    fn dyn_fee_signature_parts() {
+        let kp = NodeKeypair::from_priv_hex(
+            "0000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let from = kp.address.clone();
+        let to = "0x2222222222222222222222222222222222222222";
+        let mk = |extra: Value| {
+            let mut tx = json!({"tx_type": "send", "from_wallet": from, "to_wallet": to,
+                "value": 1000, "fee": 500_000, "nonce": 0, "timestamp": 1_700_000_000,
+                "data": {}, "pub_key": kp.pub_hex});
+            if let (Some(o), Some(e)) = (tx.as_object_mut(), extra.as_object()) {
+                for (k, v) in e {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            tx
+        };
+        // New-field message appends both parts after tx_type.
+        let msg = format!(
+            "{CHAIN_ID}:{from}:{to}:1000:500000:0:1700000000::{{}}:tx_type=send:maxFeePerGas=20:maxPriorityFeePerGas=3"
+        );
+        let mut tx = mk(json!({"maxFeePerGas": 20, "maxPriorityFeePerGas": 3}));
+        tx.as_object_mut().unwrap().insert("signature".into(), json!(kp.sign_message(&msg)));
+        assert!(verify_tx_signature(&tx, &[]));
+        // Tampering with the tip breaks the signature.
+        let mut bad = tx.clone();
+        bad.as_object_mut().unwrap().insert("maxPriorityFeePerGas".into(), json!(4));
+        assert!(!verify_tx_signature(&bad, &[]));
+        // Legacy message unchanged; old signatures still verify.
+        let legacy_msg = format!("{CHAIN_ID}:{from}:{to}:1000:500000:0:1700000000::{{}}:tx_type=send");
+        let mut tx = mk(json!({}));
+        tx.as_object_mut().unwrap().insert("signature".into(), json!(kp.sign_message(&legacy_msg)));
+        assert!(verify_tx_signature(&tx, &[]));
+        // token_create appends :maxFeePerGas=..:maxPriorityFeePerGas=.. at end.
+        let create_msg = format!(
+            "{CHAIN_ID}:create_token:{from}:Test:TST:1000000:18:1:0:200000000:1700000000:{{}}:maxFeePerGas=20:maxPriorityFeePerGas=3"
+        );
+        let create = json!({"tx_type": "token_create", "from_wallet": from, "to_wallet": from,
+            "value": 0, "fee": 200_000_000, "nonce": 0, "timestamp": 1_700_000_000,
+            "maxFeePerGas": 20, "maxPriorityFeePerGas": 3, "pub_key": kp.pub_hex,
+            "signature": kp.sign_message(&create_msg),
+            "data": {"name": "Test", "symbol": "TST", "total_supply": 1000000,
+                     "decimals": 18, "burnable": true}});
+        assert!(verify_tx_signature(&create, &[]));
+    }
+
+    #[test]
+    fn dyn_fee_mempool_order_and_skip() {
+        let kp = NodeKeypair::from_priv_hex(
+            "0000000000000000000000000000000000000000000000000000000000000002",
+        )
+        .unwrap();
+        let from = kp.address.clone();
+        let to = "0x2222222222222222222222222222222222222222";
+        let signed = |nonce: u64, max_fee: u64, tip: u64| {
+            let msg = format!(
+                "{CHAIN_ID}:{from}:{to}:1000:10000000:{nonce}:1700000000::{{}}:tx_type=send:maxFeePerGas={max_fee}:maxPriorityFeePerGas={tip}"
+            );
+            json!({"tx_type": "send", "from_wallet": from, "to_wallet": to,
+                "value": 1000, "fee": 10_000_000, "nonce": nonce,
+                "timestamp": 1_700_000_000, "data": {}, "pub_key": kp.pub_hex,
+                "maxFeePerGas": max_fee, "maxPriorityFeePerGas": tip,
+                "signature": kp.sign_message(&msg)})
+        };
+        let pool = Mempool::new(100, 3600, 1.1);
+        // nonce 0 below base 10 (maxFee 5): skipped, stays in mempool,
+        // and blocks nonce 1 from the same sender.
+        pool.add_tx(signed(0, 5, 0), 0, i64::MAX / 2, &[]).unwrap();
+        pool.add_tx(signed(1, 100, 50), 0, i64::MAX / 2, &[]).unwrap();
+        let picked = pool.select_for_block(10, MAX_BLOCK_GAS, 10, |_| 0);
+        assert!(picked.is_empty());
+        assert_eq!(pool.len(), 2, "below-base txs stay in mempool");
+        // At base 5 both are includable, nonce order preserved, charged
+        // stamped at intrinsic * eff (eff0 = min(5,5+0)=5, eff1 = min(100,5+50)=55).
+        let picked = pool.select_for_block(10, MAX_BLOCK_GAS, 5, |_| 0);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].get("nonce").and_then(Value::as_u64), Some(0));
+        assert_eq!(picked[0].get("_fee_charged").and_then(Value::as_u64), Some(21_000 * 5));
+        assert_eq!(picked[1].get("_fee_charged").and_then(Value::as_u64), Some(21_000 * 55));
+        // Suggested tip: pending gas 42_000 <= target -> 0.
+        assert_eq!(pool.suggested_priority_fee(), 0);
+    }
+
+    #[test]
+    fn dyn_fee_block_storage_reload_roundtrip() {
+        // base_fee_per_gas must survive DB storage (proof whitelist)
+        // and the reloaded block hash must round-trip.
+        let db = Database::open_in_memory().unwrap();
+        let mut block = json!({
+            "id": 42, "ts": 1_700_000_000.0, "phash": "a".repeat(64),
+            "miners": ["PC_TEST"], "winner": "PC_TEST",
+            "producer_pub": "04".to_string() + &"b".repeat(128),
+            "signature": "c".repeat(128),
+            "reward": 1_000_000, "reward_wallet": "0x2222222222222222222222222222222222222222",
+            "tx_count": 1, "merkle_root": "d".repeat(64), "nonce": 0, "difficulty": 0,
+            "version": crate::types::VERSION, "challenge": "", "coverage": 1.0,
+            "total_tx_value": 1000, "total_fees": 273_000, "base_fee_per_gas": 13,
+            "tx_hashes": ["e".repeat(64)],
+            "transactions": [send_tx(json!({"tx_hash": "e".repeat(64),
+                "maxFeePerGas": 100, "maxPriorityFeePerGas": 3,
+                "_gas_used": 21_000, "_fee_charged": 273_000}))],
+            "state_root": "f".repeat(64),
+            "maze_attestation": {"maze_id": "m", "pubkey": "m", "size": 6},
+            "maze_updates": [], "attestation_proof": [],
+            "global_shrink_factor": 1.0, "slashes": [], "maze_state": [],
+            "lottery_draw": {"candidates": [], "rank": 0, "winner_index": 0, "takeover": false},
+        });
+        let hash = calculate_block_hash_value(&block);
+        block.as_object_mut().unwrap().insert("hash".into(), json!(hash));
+        db.insert_block(&block).unwrap();
+        // Reload from DB rows (not the cached tip clone).
+        let reloaded = db.get_block_by_id(42).unwrap().expect("block stored");
+        assert_eq!(reloaded.get("base_fee_per_gas").and_then(Value::as_u64), Some(13));
+        assert_eq!(calculate_block_hash_value(&reloaded), hash);
+        db.refresh_tip_cache().unwrap();
+        let tip = db.get_latest_block().unwrap().expect("tip");
+        assert_eq!(tip.get("base_fee_per_gas").and_then(Value::as_u64), Some(13));
+        assert_eq!(next_base_fee_from_parent(&tip), 12);
+    }
 }
 
 }
@@ -24946,7 +25723,7 @@ pub const CONSENSUS_EXCLUDED_FIELDS: [&str; 4] = [
     "finalized",
 ];
 
-pub const BLOCK_PROOF_KEYS: [&str; 14] = [
+pub const BLOCK_PROOF_KEYS: [&str; 15] = [
     "winner",
     "producer_pub",
     "signature",
@@ -24961,6 +25738,10 @@ pub const BLOCK_PROOF_KEYS: [&str; 14] = [
     "maze_state",
     "svf_epoch_certificates",
     "lottery_draw",
+    // DYN-FEE-1: hash-bound block field; must persist in the proof
+    // whitelist or it is lost on restart and the reloaded block hash
+    // no longer round-trips.
+    "base_fee_per_gas",
 ];
 
 pub const BLOCK_TIME: u64 = 50;
@@ -24990,6 +25771,13 @@ pub const FIRST_ERA_MINT_HEIGHTS: u64 = HALVING_INTERVAL - 1;
 pub const MAX_SUPPLY: u64 = 2 * FIRST_ERA_MINT_HEIGHTS * INITIAL_BLOCK_REWARD + GENESIS_SUPPLY;
 
 pub const GAS_PRICE: u64 = 1;
+// DYN-FEE-1 dynamic size-based fees (EIP-1559-like, base+tip both to
+// the winning miner). Immediate on new code, no VERSION bump, and
+// deliberately NOT part of the genesis consensus ruleset: a fresh join
+// against an old genesis must keep working.
+pub const BASE_FEE_MIN: u64 = 1;
+pub const GAS_TARGET: u64 = 420_000;
+pub const BASE_FEE_ADJUST_DENOM: u64 = 8;
 pub const GAS_LIMIT_DEFAULT: u64 = 100_000;
 pub const GAS_BASE_COST: u64 = 21_000;
 pub const GAS_PER_ZERO_BYTE: u64 = 4;
@@ -27982,8 +28770,8 @@ use crate::crypto::{
 };
 use crate::db::Database;
 use crate::mempool::{
-    gas_intrinsic, gas_price_of, token_burn_fee, token_transfer_fee, tx_envelope_hash_matches,
-    verify_tx_signature, Mempool, SVF_FEE_BASE, SVF_FEE_CREATE,
+    admission_fee_check, tx_envelope_hash_matches, verify_tx_signature, Mempool, SVF_FEE_BASE,
+    SVF_FEE_CREATE,
 };
 use crate::p2p::{miner_outbound_channel, HealthTracker, MinerHub, MinerOutbound, MinerOutboundReceiver, P2pManager};
 use crate::seed::SeedManager;
@@ -30602,24 +31390,31 @@ async fn handle_miner_ws(
             }
 
             "get_fee" => {
-                // FEE-QUOTE-1: min_fee is the plain MCX send/burn quote
-                // (intrinsic gas x default gas price), exact Python
-                // quote_transfer_fee. The SVF token-transfer typical fee
-                // (1000 + 200 + 65 = 1265) is a different schedule and
-                // must never be quoted as min_fee: web send/burn used it
-                // and admission rejected fee 1265 < 21000.
-                let min_fee = GAS_BASE_COST.saturating_mul(GAS_PRICE);
-                let token_transfer_fee = SVF_FEE_BASE + 265;
+                // FEE-QUOTE-1 + DYN-FEE-1: quote at the next block's
+                // base fee plus the suggested priority tip. min_fee is
+                // the plain MCX send/burn quote (intrinsic gas x
+                // effective price); the SVF token-transfer typical
+                // native fee (1000 + 200 + 65 = 1265) scales by the
+                // same effective price. Existing fields keep their
+                // names; base_fee stays the SVF native base.
+                let base_fee = state.consensus.next_base_fee();
+                let tip = state.mempool.suggested_priority_fee();
+                let eff = base_fee.saturating_add(tip);
+                let min_fee = GAS_BASE_COST.saturating_mul(eff);
+                let typical_native = SVF_FEE_BASE + 265;
                 send_val(
                     &out_tx,
                     &json!({
                         "type": "fee_info",
                         "min_fee": min_fee,
                         "base_fee": SVF_FEE_BASE,
+                        "base_fee_per_gas": base_fee,
+                        "suggested_priority_fee": tip,
+                        "max_fee_per_gas": base_fee.saturating_mul(2).saturating_add(tip),
                         "mempool_size": state.mempool.len(),
-                        "token_creation_fee": SVF_FEE_CREATE,
-                        "token_transfer_fee": token_transfer_fee,
-                        "gas_price": GAS_PRICE,
+                        "token_creation_fee": SVF_FEE_CREATE.saturating_add(GAS_BASE_COST.saturating_mul(eff)),
+                        "token_transfer_fee": typical_native.saturating_mul(eff),
+                        "gas_price": eff,
                     }),
                 );
             }
@@ -30809,6 +31604,9 @@ async fn handle_miner_ws(
                     if let Some(bc) = val.get("bytecode") { obj.insert("bytecode".into(), bc.clone()); }
                     if let Some(abi) = val.get("abi") { obj.insert("abi".into(), abi.clone()); }
                     if let Some(gl) = val.get("gas_limit").or_else(|| val.get("gas")) { obj.insert("gas".into(), gl.clone()); }
+                    if let Some(v) = val.get("maxFeePerGas") { obj.insert("maxFeePerGas".into(), v.clone()); }
+                    if let Some(v) = val.get("maxPriorityFeePerGas") { obj.insert("maxPriorityFeePerGas".into(), v.clone()); }
+                    if let Some(v) = val.get("gasPrice") { obj.insert("gasPrice".into(), v.clone()); }
                     if let Some(r) = val.get("receiver") { obj.insert("receiver".into(), r.clone()); }
                     if let Some(hl) = val.get("hashlock") { obj.insert("hashlock".into(), hl.clone()); }
                     if let Some(tl) = val.get("timelock") { obj.insert("timelock".into(), tl.clone()); }
@@ -30823,20 +31621,9 @@ async fn handle_miner_ws(
                     send_val(&out_tx, &json!({"type": "tx_failed", "error": "Invalid signature"}));
                     continue;
                 }
-                if mapped_type == "token_transfer" {
-                    let req = token_transfer_fee(&tx_data);
-                    let got = tx_data.get("fee").and_then(value_as_u64).unwrap_or(0);
-                    if got < req {
-                        send_val(&out_tx, &json!({"type": "tx_failed", "error": format!("token_transfer fee must be >= {req}, got {got}")}));
-                        continue;
-                    }
-                } else if mapped_type == "token_burn" {
-                    let req = token_burn_fee(&tx_data);
-                    let got = tx_data.get("fee").and_then(value_as_u64).unwrap_or(0);
-                    if got < req {
-                        send_val(&out_tx, &json!({"type": "tx_failed", "error": format!("token_burn fee must be >= {req}, got {got}")}));
-                        continue;
-                    }
+                if let Err(e) = admission_fee_check(&tx_data, state.consensus.next_base_fee()) {
+                    send_val(&out_tx, &json!({"type": "tx_failed", "error": e}));
+                    continue;
                 }
                 let sender_bal = state.db.get_balance(&from_w).unwrap_or(0);
                 let confirmed_nonce = state.db.get_account_nonce(&from_w).unwrap_or(0);
@@ -30925,6 +31712,16 @@ async fn handle_miner_ws(
                         "pub_key": pub_k,
                         "data": data,
                     });
+                    // DYN-FEE-1 pass-through: dynamic fee fields (and
+                    // legacy gasPrice/gas) from the client into tx_data
+                    // before hashing/signing checks.
+                    if let Some(obj) = tx_data.as_object_mut() {
+                        for field in ["maxFeePerGas", "maxPriorityFeePerGas", "gasPrice", "gas", "token_address", "contract_address", "bytecode", "abi", "receiver", "hashlock", "timelock"] {
+                            if let Some(v) = val.get(field) {
+                                obj.insert(field.to_string(), v.clone());
+                            }
+                        }
+                    }
                     let h = hash_tx(&tx_data);
                     if let Some(obj) = tx_data.as_object_mut() {
                         obj.insert("tx_hash".to_string(), Value::String(h));
@@ -30949,20 +31746,15 @@ async fn handle_miner_ws(
                     );
                     continue;
                 }
-                let tx_type = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
-                if matches!(tx_type, "send" | "burn") {
-                    let min_fee = gas_intrinsic(&tx).saturating_mul(gas_price_of(&tx));
-                    let got_fee = tx.get("fee").and_then(value_as_u64).unwrap_or(0);
-                    if got_fee < min_fee {
-                        send_val(
-                            &out_tx,
-                            &json!({
-                                "type": "tx_failed",
-                                "error": format!("Fee too low: need >= {min_fee}, got {got_fee}"),
-                            }),
-                        );
-                        continue;
-                    }
+                if let Err(e) = admission_fee_check(&tx, state.consensus.next_base_fee()) {
+                    send_val(
+                        &out_tx,
+                        &json!({
+                            "type": "tx_failed",
+                            "error": e,
+                        }),
+                    );
+                    continue;
                 }
                 let sender_bal = state.db.get_balance(&from).unwrap_or(0);
                 let confirmed_nonce = state.db.get_account_nonce(&from).unwrap_or(0);
@@ -31041,7 +31833,10 @@ pub(crate) async fn json_rpc_handler(
         "net_version" => Ok(json!(CHAIN_ID.to_string())),
         "web3_clientVersion" => Ok(json!(format!("Munex/{VERSION}/rust"))),
         "net_listening" => Ok(json!(true)),
-        "eth_gasPrice" => Ok(json!(format!("0x{GAS_PRICE:x}"))),
+        "eth_gasPrice" => Ok(json!(format!(
+            "0x{:x}",
+            state.consensus.next_base_fee().saturating_add(state.mempool.suggested_priority_fee())
+        ))),
         "eth_blockNumber" => Ok(json!(format!("0x{:x}", state.consensus.height().saturating_sub(1)))),
         "eth_getBalance" => {
             let addr = params
@@ -31221,7 +32016,10 @@ pub(crate) async fn json_rpc_handler(
             Ok(json!(logs))
         }
         "eth_syncing" => Ok(json!(false)),
-        "eth_maxPriorityFeePerGas" => Ok(json!(format!("0x{:x}", GAS_PRICE / 2))),
+        "eth_maxPriorityFeePerGas" => Ok(json!(format!(
+            "0x{:x}",
+            state.mempool.suggested_priority_fee()
+        ))),
         "eth_feeHistory" => Err(json!({"code": -32000, "message": "eth_feeHistory not supported"})),
         "net_peerCount" => Ok(json!(format!("0x{:x}", state.p2p.peer_count()))),
         "mcx_getBurnedTotal" => Ok(json!(state.db.get_network_state("total_burned").ok().flatten().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))),
