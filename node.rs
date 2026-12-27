@@ -3928,7 +3928,7 @@ impl ConsensusEngine {
                     if let Some(ms) = block.get("maze_state").and_then(Value::as_array) {
                         for e in ms {
                             let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
-                            if !mid.is_empty() && snap.contains_key(&format!("mazeatt:{mid}")) {
+                            if !mid.is_empty() { // STATE-ROOT-LOCAL-1: addition candidate without local mazeatt
                                 let entry = json!({
                                         "maze_id": mid,
                                         "minerid": e.get("minerid").and_then(Value::as_str).unwrap_or(""),
@@ -4039,10 +4039,10 @@ impl ConsensusEngine {
                     {
                         continue;
                     }
-                    let att_key = format!("mazeatt:{mid}");
-                    if !snap.contains_key(&att_key) {
-                        continue;
-                    }
+                    // STATE-ROOT-LOCAL-1: no mazeatt gate — a
+                    // block-carried entry this follower never
+                    // attested is an addition candidate (exact
+                    // sealed root still required).
                     let mk = format!("maze:{mid}");
                     let prev = snap.get(&mk).cloned().unwrap_or_else(|| json!({}));
                     let minerid = u
@@ -4092,8 +4092,7 @@ impl ConsensusEngine {
                     if mid.is_empty() {
                         continue;
                     }
-                    let att_key = format!("mazeatt:{mid}");
-                    if snap.contains_key(&att_key) {
+                    {
                         let mk = format!("maze:{mid}");
                         let entry = json!({
                                 "maze_id": mid,
@@ -18829,8 +18828,8 @@ impl P2pManager {
         };
 
         let (mut ws_sink, mut ws_stream) = ws.split();
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8); // MEMLEAK-2: was 128 frames, byte-unbounded
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8); // MEMLEAK-2: was 128 frames, byte-unbounded
 
         let pump_in = tokio::spawn(async move {
             while let Some(item) = ws_stream.next().await {
@@ -19077,8 +19076,8 @@ impl P2pManager {
         };
 
         let (mut ws_sink, mut ws_read) = ws_stream.split();
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8) // MEMLEAK-2: was 128 frames, byte-unbounded;
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8); // MEMLEAK-2: was 128 frames, byte-unbounded
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8); // MEMLEAK-2: was 128 frames, byte-unbounded
 
         let pump_in = tokio::spawn(async move {
             while let Some(item) = ws_read.next().await {
@@ -25093,6 +25092,9 @@ pub fn build_state_snapshot(
         snap.insert(
             format!("svfcert:{ep}"),
             json!({
+                // STATE-ROOT-LOCAL-1: Python commits evidence_epoch
+                // inside the svfcert value; omitting it split roots.
+                "evidence_epoch": ep,
                 "anchor_block_hash": cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or(""),
                 "evidence_root": cert.get("evidence_root").and_then(Value::as_str).unwrap_or(""),
                 "inclusion_block": cert.get("inclusion_block").map(value_as_i64).unwrap_or(0),
@@ -32758,6 +32760,51 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // STATE-ROOT-LOCAL-1 (issue #3): backfill complete SVF epoch
+    // roots from persisted evidence (exact 100 contiguous heights,
+    // recomputed — no new trust) so a snapshot-joined / restarted
+    // node's epoch set matches the producer's DB-complete set.
+    {
+        if let Ok(counts) = db.get_svf_evidence_counts_by_epoch() {
+            for (epoch_id, cnt) in counts {
+                if cnt != crate::svf::SVF_EPOCH_BLOCKS {
+                    continue;
+                }
+                if db.get_svf_epoch_root(epoch_id as i64).ok().flatten().is_some() {
+                    continue;
+                }
+                if let Ok(rows) = db.get_svf_evidence_for_epoch(epoch_id as i64) {
+                    let recs: Vec<crate::svf::SvfBlockEvidence> = rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            let rh_b = hex::decode(r.get("record_hash")?.as_str()?).ok()?;
+                            if rh_b.len() != 32 { return None; }
+                            let mut rh = [0u8; 32];
+                            rh.copy_from_slice(&rh_b);
+                            Some(crate::svf::SvfBlockEvidence {
+                                block_id: r.get("height")?.as_i64()? as u64,
+                                block_hash: r.get("block_hash")?.as_str()?.to_string(),
+                                winner_pubkey: r.get("winner_pubkey")?.as_str()?.to_string(),
+                                attested_size: r.get("attested_size")?.as_i64()? as u64,
+                                attestation_weight: r.get("attestation_weight")?.as_str()?.parse().ok()?,
+                                growth_present: r.get("growth_present")?.as_i64()? != 0,
+                                record_hash: rh,
+                            })
+                        })
+                        .collect();
+                    if let Some(root) = crate::svf::epoch_root_if_complete(&recs, epoch_id) {
+                        let _ = db.upsert_svf_epoch_root(
+                            epoch_id as i64,
+                            &hex::encode(root),
+                            crate::svf::SVF_EPOCH_BLOCKS as i64,
+                            1,
+                        );
+                        info!("[SVF] epoch {epoch_id} root backfilled from evidence");
+                    }
+                }
+            }
+        }
+    }
     let state_engine = Arc::new(StateEngine::new(Arc::clone(&db)));
     let maze_cache = Arc::new(MazeCache::new(1024)); // MEMLEAK-1
     let mempool = Arc::new(Mempool::new(
