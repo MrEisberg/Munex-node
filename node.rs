@@ -2415,20 +2415,18 @@ pub fn select_open_cell(
     seed_bytes: &[u8],
     exclude: Option<(i32, i32, i32)>,
 ) -> (i32, i32, i32) {
-    let mut cells = maze.open_cells();
-    if cells.is_empty() {
+    let total = maze.open_count();
+    if total == 0 {
         return (0, 0, 0);
     }
-    if let Some(ex) = exclude {
-        if cells.len() > 1 {
-            cells.retain(|&(x, y, z)| (x as i32, y as i32, z as i32) != ex);
-        }
-    }
+    let effective = if total > 1 && exclude.is_some_and(|e| maze.is_open(e.0, e.1, e.2)) {
+        total - 1
+    } else { total };
     let mut pre = Vec::with_capacity(12 + seed_bytes.len());
     pre.extend_from_slice(b"MCXPOGGOALV1");
     pre.extend_from_slice(seed_bytes);
-    let idx = u256_be_mod_u128(&keccak256(&pre), cells.len() as u128) as usize;
-    let (x, y, z) = cells[idx];
+    let idx = u256_be_mod_u128(&keccak256(&pre), effective as u128) as usize;
+    let (x, y, z) = maze.nth_open_cell(idx, exclude).unwrap_or((0, 0, 0));
     (x as i32, y as i32, z as i32)
 }
 
@@ -2437,8 +2435,8 @@ pub fn select_spawn(
     prev_pos: Option<(i32, i32, i32)>,
     seed_bytes: &[u8],
 ) -> (i32, i32, i32) {
-    let cells = maze.open_cells();
-    if cells.is_empty() {
+    let total = maze.open_count();
+    if total == 0 {
         return (0, 0, 0);
     }
     if let Some((px, py, pz)) = prev_pos {
@@ -2449,8 +2447,8 @@ pub fn select_spawn(
     let mut pre = Vec::with_capacity(13 + seed_bytes.len());
     pre.extend_from_slice(b"MCXPOGSPAWNV1");
     pre.extend_from_slice(seed_bytes);
-    let idx = u256_be_mod_u128(&keccak256(&pre), cells.len() as u128) as usize;
-    let (x, y, z) = cells[idx];
+    let idx = u256_be_mod_u128(&keccak256(&pre), total as u128) as usize;
+    let (x, y, z) = maze.nth_open_cell(idx, None).unwrap_or((0, 0, 0));
     (x as i32, y as i32, z as i32)
 }
 
@@ -2476,7 +2474,7 @@ pub fn repair_spawn_goal(
     if pos_ok && goal_ok && pos != goal {
         let p = (pos.0 as usize, pos.1 as usize, pos.2 as usize);
         let g = (goal.0 as usize, goal.1 as usize, goal.2 as usize);
-        if maze.bfs_path(p, g).is_some() {
+        if maze.connected(p, g) {
             return None;
         }
     }
@@ -2492,9 +2490,7 @@ pub fn repair_spawn_goal(
     let reachable = |g: (i32, i32, i32)| {
         g != spawn
             && maze.is_open(g.0, g.1, g.2)
-            && maze
-                .bfs_path(sp, (g.0 as usize, g.1 as usize, g.2 as usize))
-                .is_some()
+            && maze.connected(sp, (g.0 as usize, g.1 as usize, g.2 as usize))
     };
     if !reachable(new_goal) {
         // Disconnected maze (generation guarantees this cannot happen;
@@ -2683,6 +2679,8 @@ pub struct BatchMoveOutcome {
     pub row: MazeRow,
     pub caught: bool,
     pub shrink: bool,
+    pub ghost_caught: bool,
+    pub goal_moved: bool,
     pub wall_hit: Option<Value>,
     pub error: Option<String>,
     pub gossip_payload: Option<Value>,
@@ -2758,6 +2756,26 @@ pub struct ConsensusEngine {
     maze_visited: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
     hot_mazes: RwLock<HashMap<String, (MazeRow, bool)>>,
     in_flight_prewarms: Arc<Mutex<HashSet<String>>>,
+}
+
+
+fn old_miner_state_json(row: &MazeRow, caught: bool, shrink: bool, ghost_caught: bool) -> Value {
+    json!({
+        "caught": caught,
+        "shrink": shrink,
+        "ghost_caught": ghost_caught,
+        "size": row.size,
+        "newsize": row.size,
+        "position": [row.posx, row.posy, row.posz],
+        "newspawn": [row.posx, row.posy, row.posz],
+        "goal": [row.goalx, row.goaly, row.goalz],
+        "newgoal": [row.goalx, row.goaly, row.goalz],
+        "growthcount": row.growthcount,
+        "new_growthcount": row.growthcount,
+        "movenonce": row.movenonce,
+        "new_movenonce": row.movenonce,
+        "ghost": row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
+    })
 }
 
 impl ConsensusEngine {
@@ -3362,8 +3380,13 @@ impl ConsensusEngine {
                     last_by_miner.insert(mid.to_string(), u);
                 }
             }
-            for u in last_by_miner.values() {
-                self.verify_maze_proof_entry(block_id, u, "maze_update")?;
+            let entries: Vec<&Value> = last_by_miner.values().copied().collect();
+            let results: Vec<Result<(), String>> = entries
+                .par_iter()
+                .map(|u| self.verify_maze_proof_entry(block_id, u, "maze_update"))
+                .collect();
+            for result in results {
+                result?;
             }
         }
 
@@ -3375,6 +3398,7 @@ impl ConsensusEngine {
         }
         let mut seen_proof = HashSet::new();
         if let Some(ap) = block.get("attestation_proof").and_then(Value::as_array) {
+            let mut proof_entries: Vec<&Value> = Vec::with_capacity(ap.len());
             for pe in ap {
                 let pmid = pe
                     .get("maze_id")
@@ -3401,7 +3425,14 @@ impl ConsensusEngine {
                         "block {block_id}: attestation_proof size {psz} != expected {exp_sz}"
                     ));
                 }
-                self.verify_maze_proof_entry(block_id, pe, "attestation_proof")?;
+                proof_entries.push(pe);
+            }
+            let results: Vec<Result<(), String>> = proof_entries
+                .par_iter()
+                .map(|pe| self.verify_maze_proof_entry(block_id, pe, "attestation_proof"))
+                .collect();
+            for result in results {
+                result?;
             }
         }
 
@@ -3531,8 +3562,7 @@ impl ConsensusEngine {
                     self.db.set_network_state("genesis_alloc_applied", "1")?;
                     self.db
                         .set_network_state("total_minted", &minted.to_string())?;
-                    self.clear_hot_mazes();
-        self.total_minted.store(minted, Ordering::Release);
+                    self.total_minted.store(minted, Ordering::Release);
                 }
             }
             self.set_genesis_hash(&block_hash);
@@ -3582,6 +3612,7 @@ impl ConsensusEngine {
             // Execute complex txs (tokens, contracts, HTLCs) inside a rolled-back savepoint
             // to compute the exact post-apply state_root before mutating persistent state.
             let mut dry_snap: Option<BTreeMap<String, Value>> = None;
+            let mut dry_inserted: BTreeMap<String, Value> = BTreeMap::new();
             let mut dry_first_chk = false;
             let mut dry_err: Option<String> = None;
             let _: Result<(), String> = self.db.with_atomic_tx(|| {
@@ -3613,9 +3644,7 @@ impl ConsensusEngine {
                         for e in ms {
                             let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
                             if !mid.is_empty() && snap.contains_key(&format!("mazeatt:{mid}")) {
-                                snap.insert(
-                                    format!("maze:{mid}"),
-                                    json!({
+                                let entry = json!({
                                         "maze_id": mid,
                                         "minerid": e.get("minerid").and_then(Value::as_str).unwrap_or(""),
                                         "walldensityppm": e.get("walldensityppm").map(value_as_i64).unwrap_or(0),
@@ -3623,8 +3652,9 @@ impl ConsensusEngine {
                                         "goalx": e.get("goalx").map(value_as_i64).unwrap_or(0) as i32,
                                         "goaly": e.get("goaly").map(value_as_i64).unwrap_or(0) as i32,
                                         "goalz": e.get("goalz").map(value_as_i64).unwrap_or(0) as i32,
-                                    }),
-                                );
+                                    });
+                                let mk = format!("maze:{mid}");
+                                if snap.contains_key(&mk) { snap.insert(mk, entry); } else { dry_inserted.insert(mk, entry); }
                             }
                         }
                     }
@@ -3637,11 +3667,12 @@ impl ConsensusEngine {
             }
             let snap = dry_snap.ok_or_else(|| "failed to build post-apply dry-run snapshot".to_string())?;
             first_chk_r66 = dry_first_chk;
-            let check = crate::state::state_root_case_match(
+            let check = crate::state::state_root_maze_case_match(
                 &snap,
                 claimed_root,
                 reward_wallet,
                 reward,
+                &dry_inserted,
             );
             if !check.matched {
                 return Err(format!(
@@ -3651,6 +3682,7 @@ impl ConsensusEngine {
             matched_snap = Some(check.snapshot);
         } else if verify_state_root && !claimed_root.is_empty() {
             let mut snap = self.state.build_snapshot(block_id)?;
+            let mut inserted_maze_entries: BTreeMap<String, Value> = BTreeMap::new();
             // Apply transaction balance deltas to shadow snapshot (before mutating SQLite).
             if let Some(txs) = block.get("transactions").and_then(Value::as_array) {
                 for tx in txs {
@@ -3756,9 +3788,7 @@ impl ConsensusEngine {
                         .and_then(|a| a.get(2))
                         .map(value_as_i64)
                         .unwrap_or_else(|| prev.get("goalz").map(value_as_i64).unwrap_or(0)) as i32;
-                    snap.insert(
-                        mk,
-                        json!({
+                    let entry = json!({
                             "maze_id": mid,
                             "minerid": minerid,
                             "walldensityppm": dens,
@@ -3766,8 +3796,8 @@ impl ConsensusEngine {
                             "goalx": gx,
                             "goaly": gy,
                             "goalz": gz,
-                        }),
-                    );
+                        });
+                    if snap.contains_key(&mk) { snap.insert(mk, entry); } else { inserted_maze_entries.insert(mk, entry); }
                 }
             }
             // Update or insert `maze:{id}` entries for attested mazes carried in `maze_state`.
@@ -3780,9 +3810,7 @@ impl ConsensusEngine {
                     let att_key = format!("mazeatt:{mid}");
                     if snap.contains_key(&att_key) {
                         let mk = format!("maze:{mid}");
-                        snap.insert(
-                            mk,
-                            json!({
+                        let entry = json!({
                                 "maze_id": mid,
                                 "minerid": e.get("minerid").and_then(Value::as_str).unwrap_or(""),
                                 "walldensityppm": e.get("walldensityppm").map(value_as_i64).unwrap_or(0),
@@ -3790,8 +3818,8 @@ impl ConsensusEngine {
                                 "goalx": e.get("goalx").map(value_as_i64).unwrap_or(0) as i32,
                                 "goaly": e.get("goaly").map(value_as_i64).unwrap_or(0) as i32,
                                 "goalz": e.get("goalz").map(value_as_i64).unwrap_or(0) as i32,
-                            }),
-                        );
+                            });
+                        if snap.contains_key(&mk) { snap.insert(mk, entry); } else { inserted_maze_entries.insert(mk, entry); }
                     }
                 }
             }
@@ -3809,11 +3837,12 @@ impl ConsensusEngine {
                 }
                 snap.insert(format!("bal:{rw_lower}"), Value::from(total));
             }
-            let check = crate::state::state_root_case_match(
+            let check = crate::state::state_root_maze_case_match(
                 &snap,
                 claimed_root,
                 reward_wallet,
                 reward,
+                &inserted_maze_entries,
             );
             if !check.matched {
                 return Err(format!(
@@ -4205,20 +4234,32 @@ impl ConsensusEngine {
         history_blocks: &[Value],
     ) -> Result<(), String> {
         let _guard = self.begin_import_guard();
-        let mut added_ids: Vec<u64> = Vec::new();
-
-        for b in history_blocks {
+        // SNAP-HIST-1: replace differing local fork rows in the window
+        // (Python parity); capture originals for rollback on failure.
+        let mut originals: Vec<(u64, Option<Value>)> = Vec::new();
+        let mut supplied: Vec<&Value> = history_blocks.iter().collect();
+        supplied.push(tip_block);
+        for b in supplied {
             if let Some(bid) = b.get("id").and_then(Value::as_u64) {
-                if self.db.get_block_by_id(bid)?.is_none() {
+                let existing = self.db.get_block_by_id(bid)?;
+                let same = existing.as_ref().is_some_and(|e| {
+                    e.get("hash").and_then(Value::as_str) == b.get("hash").and_then(Value::as_str)
+                });
+                if !same {
+                    originals.push((bid, existing));
                     self.db.insert_block(b)?;
-                    added_ids.push(bid);
                 }
             }
         }
-        if self.db.get_block_by_id(height)?.is_none() {
-            self.db.insert_block(tip_block)?;
-            added_ids.push(height);
-        }
+        let rollback = |db: &crate::db::Database, originals: &[(u64, Option<Value>)]| {
+            for (bid, orig) in originals.iter().rev() {
+                match orig {
+                    Some(v) => { let _ = db.insert_block(v); }
+                    None => { let _ = db.delete_block_by_id(*bid); }
+                }
+            }
+            let _ = db.refresh_tip_cache();
+        };
 
         let snap_att: HashMap<String, i64> = snapshot
             .iter()
@@ -4230,22 +4271,21 @@ impl ConsensusEngine {
             .collect();
 
         if let Err(err) = self.verify_block_proof(tip_block, Some(&snap_att), true) {
-            for bid in added_ids {
-                let _ = self.db.delete_blocks_after(bid.saturating_sub(1));
-            }
+            rollback(&self.db, &originals);
             return Err(format!("snapshot tip {height} failed verification: {err}"));
         }
 
         let minted = match self.state.apply_snapshot(snapshot, height, Some(tip_block)) {
             Ok(m) => m,
             Err(err) => {
-                for bid in added_ids {
-                    let _ = self.db.delete_blocks_after(bid.saturating_sub(1));
-                }
+                rollback(&self.db, &originals);
                 return Err(err);
             }
         };
 
+        // Snapshot tip is authoritative for this window: drop any local
+        // fork blocks above it so they cannot be served/imported later.
+        let _ = self.db.delete_blocks_after(height);
         self.clear_hot_mazes();
         self.total_minted.store(minted, Ordering::Release);
         self.height.store(height + 1, Ordering::Release);
@@ -4321,8 +4361,8 @@ impl ConsensusEngine {
             .values()
             .filter_map(|(row, dirty)| if *dirty { Some(row.clone()) } else { None })
             .collect();
+        self.db.upsert_mazes(&dirty_rows)?;
         for row in dirty_rows {
-            self.db.upsert_maze(&row)?;
             let mut guard = self.hot_mazes.write();
             if let Some((cur, dirty)) = guard.get_mut(&row.maze_id) {
                 if cur.movenonce == row.movenonce && cur.updatedat == row.updatedat {
@@ -4344,6 +4384,13 @@ impl ConsensusEngine {
     /// when changed. Caller must hold the per-maze lock (or be the
     /// register path, which takes it in `ensure_miner_maze`).
     pub fn repair_row_persist(&self, row: &mut MazeRow) -> Result<MazeRepair, String> {
+        Ok(self.repair_row_persist_with_maze(row)?.0)
+    }
+
+    pub fn repair_row_persist_with_maze(
+        &self,
+        row: &mut MazeRow,
+    ) -> Result<(MazeRepair, Arc<MazeData>), String> {
         let size = valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE);
         let density = row.walldensityppm.clamp(0, 1_000_000) as u32;
         let turb = row.turbulenceppm.clamp(0, 1_000_000) as u32;
@@ -4360,8 +4407,15 @@ impl ConsensusEngine {
                 .write()
                 .insert(row.maze_id.clone(), (row.clone(), false));
             if repair.relocated {
+                static SELF_HEAL_LOG_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let heal_n = SELF_HEAL_LOG_COUNT
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if heal_n == 1 || heal_n % 100 == 0 {
                 info!(
-                    "[MAZE-SELF-HEAL] {} pos {:?} -> ({},{},{}) goal {:?} -> ({},{},{}) size {}",
+                    "[MAZE-SELF-HEAL] count={} {} pos {:?} -> ({},{},{}) goal {:?} -> ({},{},{}) size {}",
+                    heal_n,
                     row.maze_id,
                     old_pos,
                     row.posx,
@@ -4373,9 +4427,10 @@ impl ConsensusEngine {
                     row.goalz,
                     row.size
                 );
+                }
             }
         }
-        Ok(repair)
+        Ok((repair, maze))
     }
 
     /// Seal a ghost-shrink into pending maze_updates (Python appends on
@@ -4673,6 +4728,18 @@ impl ConsensusEngine {
         signature: &str,
         move_nonce_opt: Option<u64>,
     ) -> Result<MoveOutcome, String> {
+        self.process_move_with_gossip(miner_id, maze_id, direction, signature, move_nonce_opt, true)
+    }
+
+    pub fn process_move_with_gossip(
+        &self,
+        miner_id: &str,
+        maze_id: &str,
+        direction: &str,
+        signature: &str,
+        move_nonce_opt: Option<u64>,
+        build_gossip: bool,
+    ) -> Result<MoveOutcome, String> {
         let mlock = self.lock_for_maze(maze_id);
         let _guard = mlock.lock();
 
@@ -4768,7 +4835,7 @@ impl ConsensusEngine {
         // move path). A relocation invalidates the direction the miner
         // planned from its old position, so the nonce is NOT consumed
         // and the miner resyncs from the repaired maze in the reply.
-        let repair = self.repair_row_persist(&mut row)?;
+        let (repair, maze) = self.repair_row_persist_with_maze(&mut row)?;
         if repair.relocated {
             return Ok(MoveOutcome {
                 accepted: false,
@@ -4784,9 +4851,20 @@ impl ConsensusEngine {
                     "size": row.size,
                     "growthcount": row.growthcount,
                     "seed": row.seed,
+                    "seed_hex": row.seed,
                     "mazeroot": row.mazeroot,
                     "walldensityppm": row.walldensityppm,
                     "turbulenceppm": row.turbulenceppm,
+                    "caught": true,
+                    "shrink": true,
+                    "ghost_caught": false,
+                    "newsize": row.size,
+                    "newspawn": [row.posx, row.posy, row.posz],
+                    "newgoal": [row.goalx, row.goaly, row.goalz],
+                    "new_growthcount": row.growthcount,
+                    "new_movenonce": row.movenonce,
+                    "start": [row.posx, row.posy, row.posz],
+                    "state": old_miner_state_json(&row, true, true, false),
                 }),
                 gossip_payload: None,
             });
@@ -4807,9 +4885,25 @@ impl ConsensusEngine {
                             "seed": seed,
                             "difficulty": diff,
                             "position": [row.posx, row.posy, row.posz],
+                            "start": [row.posx, row.posy, row.posz],
+                            "goal": [row.goalx, row.goaly, row.goalz],
+                            "ghost": row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
                             "size": row.size,
-                            "movenonce": row.movenonce,
+                            "movenonce": move_nonce,
                             "growthcount": row.growthcount,
+                            "caught": false,
+                            "shrink": false,
+                            "ghost_caught": false,
+                            "newsize": row.size,
+                            "newspawn": [row.posx, row.posy, row.posz],
+                            "newgoal": [row.goalx, row.goaly, row.goalz],
+                            "new_growthcount": row.growthcount,
+                            "new_movenonce": row.movenonce,
+                            "seed_hex": row.seed,
+                            "mazeroot": row.mazeroot,
+                            "walldensityppm": row.walldensityppm,
+                            "turbulenceppm": row.turbulenceppm,
+                            "state": old_miner_state_json(&row, false, false, false),
                         }),
                         gossip_payload: None,
                     });
@@ -4831,21 +4925,30 @@ impl ConsensusEngine {
                     "type": "error",
                     "message": "Out of bounds",
                     "position": [sx, sy, sz],
+                    "start": [sx, sy, sz],
                     "size": size,
                     "goal": [row.goalx, row.goaly, row.goalz],
+                    "ghost": row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
                     "movenonce": row.movenonce,
                     "growthcount": row.growthcount,
+                    "caught": true,
+                    "shrink": true,
+                    "ghost_caught": false,
+                    "newsize": row.size,
+                    "newspawn": [row.posx, row.posy, row.posz],
+                    "newgoal": [row.goalx, row.goaly, row.goalz],
+                    "new_growthcount": row.growthcount,
+                    "new_movenonce": row.movenonce,
+                    "seed": row.seed,
+                    "seed_hex": row.seed,
+                    "mazeroot": row.mazeroot,
+                    "walldensityppm": row.walldensityppm,
+                    "turbulenceppm": row.turbulenceppm,
+                    "state": old_miner_state_json(&row, true, true, false),
                 }),
                 gossip_payload: None,
             });
         }
-
-        let maze = self.maze_cache.get_or_generate(
-            &row.seed,
-            size,
-            row.walldensityppm.max(0) as u32,
-            row.turbulenceppm.max(0) as u32,
-        )?;
 
         // Wall hit -> PoW challenge + ghost advance
         if maze.is_wall(nx as usize, ny as usize, nz as usize) {
@@ -4910,8 +5013,11 @@ impl ConsensusEngine {
                     "position": [row.posx, row.posy, row.posz],
                     "goal": [row.goalx, row.goaly, row.goalz],
                     "size": row.size,
-                    "movenonce": row.movenonce,
+                    "movenonce": move_nonce,
                     "growthcount": row.growthcount,
+                    "caught": wall_ghost_shrunk,
+                    "start": [row.posx, row.posy, row.posz],
+                    "state": old_miner_state_json(&row, wall_ghost_shrunk, wall_ghost_shrunk, wall_ghost_shrunk),
                     "mazeroot": row.mazeroot,
                     "walldensityppm": row.walldensityppm,
                     "turbulenceppm": row.turbulenceppm,
@@ -5035,6 +5141,9 @@ impl ConsensusEngine {
                 obj.insert("new_movenonce".to_string(), Value::from(row.movenonce));
                 obj.insert("mazeroot".to_string(), Value::String(new_maze.root_hex.clone()));
                 obj.insert("seed".to_string(), Value::String(params.seed.clone()));
+                obj.insert("seed_hex".to_string(), Value::String(params.seed.clone()));
+                obj.insert("shrink".to_string(), Value::Bool(false));
+                obj.insert("ghost_caught".to_string(), Value::Bool(false));
                 obj.insert("walldensityppm".to_string(), Value::from(params.walldensityppm));
                 obj.insert("turbulenceppm".to_string(), Value::from(params.turbulenceppm));
             }
@@ -5091,6 +5200,7 @@ impl ConsensusEngine {
                         self.append_shrink_update(&old_row, &row);
                         if let Some(obj) = response.as_object_mut() {
                             obj.insert("ghost_caught".to_string(), Value::Bool(true));
+                            obj.insert("caught".to_string(), Value::Bool(true));
                             obj.insert("size".to_string(), Value::from(row.size));
                             obj.insert("position".to_string(), json!([row.posx, row.posy, row.posz]));
                             obj.insert("goal".to_string(), json!([row.goalx, row.goaly, row.goalz]));
@@ -5101,6 +5211,7 @@ impl ConsensusEngine {
                             obj.insert("new_growthcount".to_string(), Value::from(row.growthcount));
                             obj.insert("new_movenonce".to_string(), Value::from(row.movenonce));
                             obj.insert("seed".to_string(), Value::String(row.seed.clone()));
+                            obj.insert("seed_hex".to_string(), Value::String(row.seed.clone()));
                             obj.insert("mazeroot".to_string(), Value::String(row.mazeroot.clone()));
                             obj.insert("walldensityppm".to_string(), Value::from(row.walldensityppm));
                             obj.insert("turbulenceppm".to_string(), Value::from(row.turbulenceppm));
@@ -5213,6 +5324,7 @@ impl ConsensusEngine {
                                                         obj.insert("new_growthcount".to_string(), Value::from(row.growthcount));
                                                         obj.insert("new_movenonce".to_string(), Value::from(row.movenonce));
                                                         obj.insert("seed".to_string(), Value::String(row.seed.clone()));
+                            obj.insert("seed_hex".to_string(), Value::String(row.seed.clone()));
                                                         obj.insert("mazeroot".to_string(), Value::String(row.mazeroot.clone()));
                                                         obj.insert("walldensityppm".to_string(), Value::from(row.walldensityppm));
                                                         obj.insert("turbulenceppm".to_string(), Value::from(row.turbulenceppm));
@@ -5267,29 +5379,34 @@ impl ConsensusEngine {
             }
         }
 
-        let mut gossip = json!({
-            "miner_id": miner_id,
-            "maze_id": maze_id,
-            "direction": direction,
-            "signature": signature,
-            "move_nonce": move_nonce,
-            "growthcount": pre_row.growthcount,
-            "pub": miner.pub_key,
-            "row": row,
-            "pos_hist": hist_vec.iter().map(|&(x, y, z)| json!([x, y, z])).collect::<Vec<_>>(),
-            "oscillating": detected_osc,
-        });
-        if let Some(ref upd) = catch_update {
-            if let Some(obj) = gossip.as_object_mut() {
-                obj.insert("catch".to_string(), serde_json::to_value(upd).unwrap_or(Value::Null));
+        let gossip_payload = if build_gossip {
+            let mut gossip = json!({
+                "miner_id": miner_id,
+                "maze_id": maze_id,
+                "direction": direction,
+                "signature": signature,
+                "move_nonce": move_nonce,
+                "growthcount": pre_row.growthcount,
+                "pub": miner.pub_key,
+                "row": row,
+                "pos_hist": hist_vec.iter().map(|&(x, y, z)| json!([x, y, z])).collect::<Vec<_>>(),
+                "oscillating": detected_osc,
+            });
+            if let Some(ref upd) = catch_update {
+                if let Some(obj) = gossip.as_object_mut() {
+                    obj.insert("catch".to_string(), serde_json::to_value(upd).unwrap_or(Value::Null));
+                }
             }
-        }
+            Some(gossip)
+        } else {
+            None
+        };
 
         Ok(MoveOutcome {
             accepted: true,
             reason: "ok".to_string(),
             response,
-            gossip_payload: Some(gossip),
+            gossip_payload,
         })
     }
 
@@ -5480,13 +5597,16 @@ impl ConsensusEngine {
 
         // TRAPPED-MAZE-1: repair before applying any batched move; a
         // relocation resyncs via the shrink-style ack (full maze).
-        if self.repair_row_persist(&mut row)?.relocated {
+        let (repair, maze) = self.repair_row_persist_with_maze(&mut row)?;
+        if repair.relocated {
             return Ok(BatchMoveOutcome {
                 accepted: 0,
                 total: moves.len(),
                 row,
                 caught: false,
                 shrink: true,
+                ghost_caught: false,
+                goal_moved: false,
                 wall_hit: None,
                 error: Some("maze_repaired".to_string()),
                 gossip_payload: None,
@@ -5501,6 +5621,8 @@ impl ConsensusEngine {
                 row,
                 caught: false,
                 shrink: true,
+                ghost_caught: false,
+                goal_moved: false,
                 wall_hit: None,
                 error: Some("Maze size changed".to_string()),
                 gossip_payload: None,
@@ -5524,13 +5646,30 @@ impl ConsensusEngine {
                             "difficulty": diff,
                             "ghost": ghost_json,
                             "position": [row.posx, row.posy, row.posz],
+                            "start": [row.posx, row.posy, row.posz],
+                            "goal": [row.goalx, row.goaly, row.goalz],
                             "size": row.size,
-                            "movenonce": row.movenonce,
+                            "movenonce": moves.first().map(|m| m.move_nonce).unwrap_or(row.movenonce as u64),
                             "growthcount": row.growthcount,
+                            "caught": false,
+                            "shrink": false,
+                            "ghost_caught": false,
+                            "newsize": row.size,
+                            "newspawn": [row.posx, row.posy, row.posz],
+                            "newgoal": [row.goalx, row.goaly, row.goalz],
+                            "new_growthcount": row.growthcount,
+                            "new_movenonce": row.movenonce,
+                            "seed_hex": row.seed,
+                            "mazeroot": row.mazeroot,
+                            "walldensityppm": row.walldensityppm,
+                            "turbulenceppm": row.turbulenceppm,
+                            "state": old_miner_state_json(&row, false, false, false),
                         })),
                         row,
                         caught: false,
                         shrink: false,
+                        ghost_caught: false,
+                        goal_moved: false,
                         error: None,
                         gossip_payload: None,
                     });
@@ -5547,6 +5686,8 @@ impl ConsensusEngine {
                     row,
                     caught: false,
                     shrink: false,
+                    ghost_caught: false,
+                    goal_moved: false,
                     wall_hit: None,
                     error: Some("Missing boundary signature".to_string()),
                     gossip_payload: None,
@@ -5562,6 +5703,8 @@ impl ConsensusEngine {
                     row,
                     caught: false,
                     shrink: false,
+                    ghost_caught: false,
+                    goal_moved: false,
                     wall_hit: None,
                     error: Some(format!(
                         "Nonce mismatch: expected {expected_start}..={expected_end}, got {}..={}",
@@ -5577,6 +5720,8 @@ impl ConsensusEngine {
                     row,
                     caught: false,
                     shrink: false,
+                    ghost_caught: false,
+                    goal_moved: false,
                     wall_hit: None,
                     error: Some("Invalid direction".to_string()),
                     gossip_payload: None,
@@ -5598,6 +5743,8 @@ impl ConsensusEngine {
                     row,
                     caught: false,
                     shrink: false,
+                    ghost_caught: false,
+                    goal_moved: false,
                     wall_hit: None,
                     error: Some("Invalid signature".to_string()),
                     gossip_payload: None,
@@ -5613,17 +5760,13 @@ impl ConsensusEngine {
             && row.growthcount.max(0) as u64 == snap_gc;
 
         let size = row.size.max(MIN_MAZE_SIZE as i64) as usize;
-        let maze = self.maze_cache.get_or_generate(
-            &row.seed,
-            size,
-            row.walldensityppm.max(0) as u32,
-            row.turbulenceppm.max(0) as u32,
-        )?;
         let cur_height = self.height();
         let now = unix_now_f64();
         let mut accepted: usize = 0;
         let mut caught = false;
         let mut shrink = false;
+        let mut ghost_caught = false;
+        let mut goal_moved = false;
         let mut wall_hit: Option<Value> = None;
         let mut error: Option<String> = None;
         let mut last_dir: &'static str = "";
@@ -5740,6 +5883,7 @@ impl ConsensusEngine {
                                     {
                                         row = restarted;
                                         shrink = true;
+                                        ghost_caught = true;
                                         self.append_shrink_update(&old_row, &row);
                                     }
                                 }
@@ -5758,9 +5902,24 @@ impl ConsensusEngine {
                     "difficulty": difficulty,
                     "ghost": ghost_json,
                     "position": [row.posx, row.posy, row.posz],
+                    "start": [row.posx, row.posy, row.posz],
+                    "goal": [row.goalx, row.goaly, row.goalz],
                     "size": row.size,
-                    "movenonce": row.movenonce,
+                    "movenonce": expected_nonce,
                     "growthcount": row.growthcount,
+                    "caught": shrink,
+                    "shrink": shrink,
+                    "ghost_caught": ghost_caught,
+                    "newsize": row.size,
+                    "newspawn": [row.posx, row.posy, row.posz],
+                    "newgoal": [row.goalx, row.goaly, row.goalz],
+                    "new_growthcount": row.growthcount,
+                    "new_movenonce": row.movenonce,
+                    "seed_hex": row.seed,
+                    "mazeroot": row.mazeroot,
+                    "walldensityppm": row.walldensityppm,
+                    "turbulenceppm": row.turbulenceppm,
+                    "state": old_miner_state_json(&row, shrink, shrink, ghost_caught),
                 }));
                 break;
             }
@@ -5918,8 +6077,68 @@ impl ConsensusEngine {
                     if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
                         row = restarted;
                         shrink = true;
+                        ghost_caught = true;
                         self.append_shrink_update(&old_row, &row);
                         break;
+                    }
+                }
+            }
+            // Batch parity with ordinary/Python: goal flee, then inline
+            // ghost advance every 5 accepted moves (same gate/acc).
+            let flee_period = (2 * size).max(5) as u64;
+            if expected_nonce % flee_period == 0 {
+                if let Some(new_goal) = self.maybe_flee_goal(&row, &maze, expected_nonce) {
+                    if new_goal != (row.goalx, row.goaly, row.goalz) && new_goal != (nx, ny, nz) {
+                        row.goalx = new_goal.0;
+                        row.goaly = new_goal.1;
+                        row.goalz = new_goal.2;
+                        goal_moved = true;
+                    }
+                }
+            }
+            if expected_nonce % 5 == 0 {
+                if let Some(gpos) = row.ghost_tuple() {
+                    if gpos != (row.goalx, row.goaly, row.goalz) && size > MIN_MAZE_SIZE {
+                        let gate = {
+                            let mut g = self.ghost_step_nonce.lock();
+                            *g.entry(row.maze_id.clone())
+                                .or_insert((expected_nonce as i64 - 5).max(0))
+                        };
+                        let delta = (expected_nonce as i64 - gate).max(0) as u64;
+                        if delta > 0 {
+                            let half = r64_ghost_avg_half_steps(size, row.growthcount.max(0) as u64) as u64;
+                            let (steps, rem) = {
+                                let acc = *self.r64_ghost_acc2.lock().get(&row.maze_id).unwrap_or(&0) as u64;
+                                let total = acc + delta * half;
+                                ((total / 2) as usize, (total % 2) as u32)
+                            };
+                            if steps == 0 {
+                                self.r64_ghost_acc2.lock().insert(row.maze_id.clone(), rem);
+                                self.ghost_step_nonce.lock().insert(row.maze_id.clone(), expected_nonce as i64);
+                            } else {
+                                let gpos_u = (gpos.0.max(0) as usize, gpos.1.max(0) as usize, gpos.2.max(0) as usize);
+                                let spos_u = (nx as usize, ny as usize, nz as usize);
+                                if let Some(path) = maze.bfs_path(gpos_u, spos_u) {
+                                    self.r64_ghost_acc2.lock().insert(row.maze_id.clone(), rem);
+                                    self.ghost_step_nonce.lock().insert(row.maze_id.clone(), expected_nonce as i64);
+                                    if !path.is_empty() {
+                                        let adv = &path[..steps.min(path.len())];
+                                        let last = *adv.last().unwrap();
+                                        row.set_ghost(Some((last.0 as i32, last.1 as i32, last.2 as i32)));
+                                        if adv.contains(&spos_u) {
+                                            let old_row = row.clone();
+                                            if let Some(restarted) = self.restart_on_ghost_catch(&row, size)? {
+                                                row = restarted;
+                                                shrink = true;
+                                                ghost_caught = true;
+                                                self.append_shrink_update(&old_row, &row);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6028,6 +6247,8 @@ impl ConsensusEngine {
             row,
             caught,
             shrink,
+            ghost_caught,
+            goal_moved,
             wall_hit,
             error,
             gossip_payload,
@@ -6371,21 +6592,23 @@ impl ConsensusEngine {
         let mut att_proofs: Vec<Value> = Vec::new();
         {
             let mut seen_ap: HashSet<String> = HashSet::new();
-            let pend_copy: Vec<PendingMazeUpdate> =
-                self.pending_maze_updates.lock().iter().cloned().collect();
+            let pend_index: HashMap<(String, i64), PendingMazeUpdate> = {
+                let q = self.pending_maze_updates.lock();
+                let mut idx: HashMap<(String, i64), PendingMazeUpdate> = HashMap::new();
+                for u in q.iter() {
+                    if u.caught_at_nonce.is_some() {
+                        idx.insert((u.maze_id.to_ascii_lowercase(), u.new_size), u.clone());
+                    }
+                }
+                idx
+            };
             for cand in std::iter::once(winner_cand).chain(candidates.iter()) {
                 let key = cand.maze_id.to_ascii_lowercase();
                 if cand.size <= MIN_MAZE_SIZE as i64 || !seen_ap.insert(key) {
                     continue;
                 }
-                let mut found: Option<Value> = pend_copy
-                    .iter()
-                    .rev()
-                    .find(|u| {
-                        u.maze_id.eq_ignore_ascii_case(&cand.maze_id)
-                            && u.new_size == cand.size
-                            && u.caught_at_nonce.is_some()
-                    })
+                let mut found: Option<Value> = pend_index
+                    .get(&(cand.maze_id.to_ascii_lowercase(), cand.size))
                     .and_then(|u| serde_json::to_value(u).ok());
                 if found.is_none() {
                     if let Ok(Some(pr)) = self.db.get_maze_proof_for_size(&cand.maze_id, cand.size)
@@ -6413,7 +6636,11 @@ impl ConsensusEngine {
             }
         }
 
-        let maze_state: Vec<Value> = rows_by_maze.values().map(|r| r.maze_state_entry()).collect();
+        let mut maze_state: Vec<Value> = rows_by_maze.values().map(|r| r.maze_state_entry()).collect();
+        maze_state.sort_by(|a, b| {
+            a.get("maze_id").and_then(Value::as_str).unwrap_or("")
+                .cmp(b.get("maze_id").and_then(Value::as_str).unwrap_or(""))
+        });
         let has_complex_seal_txs = txs.iter().any(|tx| {
             let t = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
             !matches!(t, "send" | "burn")
@@ -7739,6 +7966,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 const BALANCE_CACHE_MAX: usize = 16_384;
+const MAZE_CACHE_MAX: usize = 16_384;
 
 fn unix_now_f64() -> f64 {
     SystemTime::now()
@@ -8000,6 +8228,11 @@ CREATE TABLE IF NOT EXISTS minermazes (
     ghostx INTEGER, ghosty INTEGER, ghostz INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_minermazes_minerid ON minermazes(minerid);
+CREATE INDEX IF NOT EXISTS idx_minermazes_eligible ON minermazes(lastactiveheight, size);
+CREATE INDEX IF NOT EXISTS idx_balances_lower_wallet ON balances(LOWER(wallet));
+CREATE INDEX IF NOT EXISTS idx_token_balances_lower ON token_balances(LOWER(token_address), LOWER(wallet));
+CREATE INDEX IF NOT EXISTS idx_miners_lower_wallet ON miners(LOWER(wallet));
+CREATE INDEX IF NOT EXISTS idx_account_nonces_lower ON account_nonces(LOWER(wallet));
 
 CREATE TABLE IF NOT EXISTS maze_attestations (
     maze_id TEXT PRIMARY KEY, last_size INTEGER NOT NULL,
@@ -8116,7 +8349,9 @@ impl Database {
              PRAGMA cache_size = -65536;
              PRAGMA temp_store = MEMORY;
              PRAGMA mmap_size = 268435456;
-             PRAGMA busy_timeout = 30000;",
+             PRAGMA busy_timeout = 30000;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 67108864;",
         )
         .map_err(|e| format!("failed to set SQLite PRAGMAs: {e}"))?;
 
@@ -8740,6 +8975,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_block_by_id(&self, block_id: u64) -> Result<usize, String> {
+        let deleted = {
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM blocks WHERE id = ?1", params![block_id as i64])
+                .map_err(|e| format!("delete_block_by_id failed: {e}"))?
+        };
+        let _ = self.refresh_tip_cache();
+        Ok(deleted)
+    }
+
     pub fn delete_blocks_after(&self, keep_through_id: u64) -> Result<usize, String> {
         let deleted = {
             let conn = self.conn.lock();
@@ -9136,10 +9381,19 @@ impl Database {
         Ok(())
     }
 
+    fn cache_put_maze(&self, m: &MazeRow) {
+        let mut cache = self.maze_cache.write();
+        if cache.len() >= MAZE_CACHE_MAX && !cache.contains_key(&m.maze_id) {
+            cache.clear();
+        }
+        cache.insert(m.maze_id.clone(), m.clone());
+    }
+
     pub fn get_miner(&self, miner_id: &str) -> Result<Option<MinerRow>, String> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT * FROM miners WHERE miner_id = ?1",
+        let mut conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT * FROM miners WHERE miner_id = ?1")
+            .map_err(|e| format!("get_miner prepare failed: {e}"))?;
+        stmt.query_row(
             params![miner_id],
             Self::row_to_miner,
         )
@@ -9288,7 +9542,27 @@ impl Database {
             )
             .map_err(|e| format!("upsert_maze failed: {e}"))?;
         }
-        self.maze_cache.write().insert(m.maze_id.clone(), m.clone());
+        self.cache_put_maze(m);
+        Ok(())
+    }
+
+    pub fn upsert_mazes(&self, rows: &[MazeRow]) -> Result<(), String> {
+        if rows.is_empty() { return Ok(()); }
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(|e| format!("upsert_mazes begin failed: {e}"))?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO minermazes (maze_id,minerid,size,walldensityppm,seed,posx,posy,posz,goalx,goaly,goalz,movenonce,consecutivewallhits,turbulenceppm,growthcount,knowledge,lastgoalheight,lastactiveheight,mazeroot,invitedguest,guestlock,lastknowledgeheight,createdat,updatedat,ghostx,ghosty,ghostz) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                ).map_err(|e| format!("upsert_mazes prepare failed: {e}"))?;
+                for m in rows {
+                    stmt.execute(params![m.maze_id,m.minerid,m.size,m.walldensityppm,m.seed,m.posx,m.posy,m.posz,m.goalx,m.goaly,m.goalz,m.movenonce,m.consecutivewallhits,m.turbulenceppm,m.growthcount,m.knowledge,m.lastgoalheight,m.lastactiveheight,m.mazeroot,m.invitedguest,i64::from(m.guestlock),m.lastknowledgeheight,m.createdat,m.updatedat,m.ghostx,m.ghosty,m.ghostz])
+                        .map_err(|e| format!("upsert_mazes failed: {e}"))?;
+                }
+            }
+            tx.commit().map_err(|e| format!("upsert_mazes commit failed: {e}"))?;
+        }
+        for m in rows { self.cache_put_maze(m); }
         Ok(())
     }
 
@@ -9307,7 +9581,7 @@ impl Database {
             .map_err(|e| format!("get_maze_by_id failed: {e}"))?;
         drop(conn);
         if let Some(ref m) = row {
-            self.maze_cache.write().insert(m.maze_id.clone(), m.clone());
+            self.cache_put_maze(m);
         }
         Ok(row)
     }
@@ -9333,10 +9607,12 @@ impl Database {
         miner_id: &str,
         maze_id: &str,
     ) -> Result<Option<MazeRow>, String> {
-        let owned = self.get_mazes_by_miner(miner_id)?;
-        if let Some(exact) = owned.iter().find(|r| r.maze_id == maze_id) {
-            return Ok(Some(exact.clone()));
+        if let Some(exact) = self.get_maze_by_id(maze_id)? {
+            if exact.minerid == miner_id {
+                return Ok(Some(exact));
+            }
         }
+        let owned = self.get_mazes_by_miner(miner_id)?;
         if let Some(freshest) = owned.into_iter().max_by_key(|r| r.movenonce) {
             return Ok(Some(freshest));
         }
@@ -9633,7 +9909,7 @@ impl Database {
             tx.commit()
                 .map_err(|e| format!("persist_maze_goal_catch commit failed: {e}"))?;
         }
-        self.maze_cache.write().insert(m.maze_id.clone(), m.clone());
+        self.cache_put_maze(m);
         Ok(())
     }
 
@@ -11956,7 +12232,7 @@ impl DhtServer {
         node_id_str: String,
         advertise_p2p_addr: Option<String>,
         dht_seeds: Vec<SocketAddr>,
-        peer_tx: mpsc::UnboundedSender<String>,
+        peer_tx: mpsc::Sender<String>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let srv = Arc::clone(self);
@@ -12031,7 +12307,7 @@ impl DhtServer {
                             continue;
                         }
                         srv.discovered_peers.fetch_add(1, Ordering::Relaxed);
-                        let _ = peer_tx.send(addr.to_string());
+                        let _ = peer_tx.try_send(addr.to_string());
                     }
                 }
                 cycle = cycle.wrapping_add(1);
@@ -12061,7 +12337,7 @@ use parking_lot::RwLock;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // 27-bit 3x3x3 cube wrap-prevention masks: bit = ((dz+1)*3 + (dy+1))*3 + (dx+1)
 const MASK_NOT_X2: u32 = 0o333_333_333;
@@ -12734,9 +13010,96 @@ pub struct MazeData {
     pub flat: Vec<u8>,
     pub root: [u8; 32],
     pub root_hex: String,
+    /// Lazily-built connected-component labels (wall = u32::MAX).
+    /// Repair checks run on every move; labelling once makes the
+    /// healthy pos/goal connectivity check O(1) instead of a full BFS
+    /// with a size^3 predecessor allocation per move.
+    components: Arc<OnceLock<Vec<u32>>>,
 }
 
 impl MazeData {
+    pub fn new(size: usize, flat: Vec<u8>, root: [u8; 32], root_hex: String) -> Self {
+        Self { size, flat, root, root_hex, components: Arc::new(OnceLock::new()) }
+    }
+
+    /// Worst-case resident bytes including component labels, for cache budgeting.
+    pub fn estimated_bytes(&self) -> usize {
+        self.flat.len().saturating_mul(5).saturating_add(self.root_hex.len()).saturating_add(128)
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.flat.iter().filter(|&&c| c == 0).count()
+    }
+
+    /// The `idx`-th open cell in z/y/x scan order, optionally skipping
+    /// `exclude` (only when another open cell exists, matching the old
+    /// open_cells()+retain selection exactly) without allocating the list.
+    pub fn nth_open_cell(&self, idx: usize, exclude: Option<(i32, i32, i32)>) -> Option<(usize, usize, usize)> {
+        let total = self.open_count();
+        if total == 0 { return None; }
+        let skip_exclude = total > 1 && exclude.is_some_and(|e| self.is_open(e.0, e.1, e.2));
+        let effective = if skip_exclude { total - 1 } else { total };
+        let mut want = idx % effective;
+        let s = self.size;
+        let mut flat_idx = 0usize;
+        for z in 0..s { for y in 0..s { for x in 0..s {
+            if self.flat[flat_idx] == 0 {
+                if skip_exclude && exclude == Some((x as i32, y as i32, z as i32)) {
+                    flat_idx += 1; continue;
+                }
+                if want == 0 { return Some((x, y, z)); }
+                want -= 1;
+            }
+            flat_idx += 1;
+        }}}
+        None
+    }
+
+    fn component_labels(&self) -> &[u32] {
+        self.components.get_or_init(|| {
+            let s = self.size;
+            let s2 = s * s;
+            let total = self.flat.len();
+            let mut labels = vec![u32::MAX; total];
+            let mut queue: Vec<u32> = Vec::new();
+            let mut next_label = 0u32;
+            for start in 0..total {
+                if self.flat[start] != 0 || labels[start] != u32::MAX { continue; }
+                labels[start] = next_label;
+                queue.clear();
+                queue.push(start as u32);
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let c = queue[head] as usize; head += 1;
+                    let cz = c / s2; let rem = c - cz * s2; let cy = rem / s; let cx = rem - cy * s;
+                    macro_rules! step { ($n:expr) => {{ let n = $n; if self.flat[n] == 0 && labels[n] == u32::MAX { labels[n] = next_label; queue.push(n as u32); } }}; }
+                    if cx + 1 < s { step!(c + 1); }
+                    if cx > 0 { step!(c - 1); }
+                    if cy + 1 < s { step!(c + s); }
+                    if cy > 0 { step!(c - s); }
+                    if cz + 1 < s { step!(c + s2); }
+                    if cz > 0 { step!(c - s2); }
+                }
+                next_label += 1;
+            }
+            labels
+        })
+    }
+
+    /// Exact connectivity (same boolean as bfs_path(...).is_some() for
+    /// open endpoints), O(1) after the first call per cached maze.
+    pub fn connected(&self, a: (usize, usize, usize), b: (usize, usize, usize)) -> bool {
+        if a.0 >= self.size || a.1 >= self.size || a.2 >= self.size || b.0 >= self.size || b.1 >= self.size || b.2 >= self.size {
+            return false;
+        }
+        let ia = self.flat_index(a.0, a.1, a.2);
+        let ib = self.flat_index(b.0, b.1, b.2);
+        if self.flat[ia] != 0 || self.flat[ib] != 0 { return false; }
+        if ia == ib { return true; }
+        let labels = self.component_labels();
+        labels[ia] == labels[ib]
+    }
+
     #[inline(always)]
     pub fn flat_index(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.size + y) * self.size + x
@@ -12820,10 +13183,12 @@ impl MazeData {
         let s2 = s * s;
         let src = start.2 * s2 + start.1 * s + start.0;
         dist[src] = 0;
-        let mut q = VecDeque::new();
-        q.push_back(src);
+        let mut q: Vec<usize> = Vec::with_capacity(1024);
+        q.push(src);
+        let mut head = 0usize;
         let sm1 = s - 1;
-        while let Some(c) = q.pop_front() {
+        while head < q.len() {
+            let c = q[head]; head += 1;
             let cz = c / s2;
             let rem = c - cz * s2;
             let cy = rem / s;
@@ -12834,7 +13199,7 @@ impl MazeData {
                     let n = $n;
                     if dist[n] < 0 && self.flat[n] == 0 {
                         dist[n] = d;
-                        q.push_back(n);
+                        q.push(n);
                     }
                 }};
             }
@@ -13072,12 +13437,7 @@ pub fn generate_maze(seed_bytes: &[u8], size: usize, density_ppm: u32) -> Result
     }
     let (flat, root) = generate_maze_flat_inner(seed_bytes, size, density_ppm);
     let root_hex = hex::encode(root);
-    Ok(MazeData {
-        size,
-        flat,
-        root,
-        root_hex,
-    })
+    Ok(MazeData::new(size, flat, root, root_hex))
 }
 
 /// Generate a deterministic 3D maze from hex-encoded seed string.
@@ -13342,6 +13702,7 @@ pub type MazeCacheKey = (String, usize, u32, u32);
 
 struct CacheInner {
     map: HashMap<MazeCacheKey, (Arc<MazeData>, u64)>,
+    bytes: usize,
     tick: u64,
     gc_samples: HashMap<u64, DrawChallengeSample>,
 }
@@ -13349,6 +13710,7 @@ struct CacheInner {
 /// Thread-safe bounded maze cache with Rayon parallel prewarm.
 pub struct MazeCache {
     max_entries: usize,
+    max_bytes: usize,
     inner: RwLock<CacheInner>,
 }
 
@@ -13356,8 +13718,12 @@ impl MazeCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(16),
+            // Component labels make a size-40 maze ~320KB resident; an
+            // entry-count cap alone (4096) could pin >1GB. 256MiB budget.
+            max_bytes: 256 * 1024 * 1024,
             inner: RwLock::new(CacheInner {
                 map: HashMap::with_capacity(max_entries.min(1024)),
+                bytes: 0,
                 tick: 0,
                 gc_samples: HashMap::with_capacity(4),
             }),
@@ -13385,22 +13751,31 @@ impl MazeCache {
         maze: Arc<MazeData>,
     ) {
         let key = (seed_hex, size, density_ppm, turb_ppm);
+        let new_bytes = maze.estimated_bytes();
         let mut guard = self.inner.write();
         guard.tick = guard.tick.wrapping_add(1);
         let t = guard.tick;
-        if guard.map.len() >= self.max_entries && !guard.map.contains_key(&key) {
-            // Evict oldest 10% (at least 1)
-            let evict_n = (self.max_entries / 10).max(1);
+        if let Some((old, _)) = guard.map.remove(&key) {
+            guard.bytes = guard.bytes.saturating_sub(old.estimated_bytes());
+        }
+        // Evict oldest until both entry and byte budgets fit; always keep
+        // room for the incoming maze even if it alone exceeds the budget.
+        if guard.map.len() >= self.max_entries || guard.bytes.saturating_add(new_bytes) > self.max_bytes {
             let mut entries: Vec<(u64, MazeCacheKey)> = guard
                 .map
                 .iter()
                 .map(|(k, (_, ts))| (*ts, k.clone()))
                 .collect();
             entries.sort_unstable_by_key(|(ts, _)| *ts);
-            for (_, old_k) in entries.into_iter().take(evict_n) {
-                guard.map.remove(&old_k);
+            for (_, old_k) in entries {
+                if guard.map.len() < self.max_entries
+                    && guard.bytes.saturating_add(new_bytes) <= self.max_bytes { break; }
+                if let Some((old, _)) = guard.map.remove(&old_k) {
+                    guard.bytes = guard.bytes.saturating_sub(old.estimated_bytes());
+                }
             }
         }
+        guard.bytes = guard.bytes.saturating_add(new_bytes);
         guard.map.insert(key, (maze, t));
     }
 
@@ -15287,8 +15662,14 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 const SEND_QUEUE_MAX: usize = 1000;
+const SEND_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const LOW_PRIO_SOFT_CAP: usize = 32;
+const LOW_PRIO_MAX_BYTES: usize = 1024 * 1024;
 const MOVE_GOSSIP_MAX_PER_SEC: usize = 15;
+pub const MINER_OUTBOUND_MAX_MSGS: usize = 256;
+pub const MINER_OUTBOUND_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const WS_MAX_CONNECTIONS: usize = 4096;
+pub const WS_MAX_CONNECTIONS_PER_IP: usize = 1024;
 const HANDSHAKE_TIMEOUT_SEC: u64 = 10;
 const PEER_IDLE_TIMEOUT_SEC: f64 = 90.0;
 const SNAPSHOT_REQUEST_TIMEOUT_SEC: u64 = 30;
@@ -15374,12 +15755,148 @@ impl Default for HealthTracker {
 
 // --- Shared Miner Connection Hub -------------------------------------------
 
+/// Bounded per-miner outbound queue (CHOKE-1). Critical messages
+/// (acks, signing, maze_init) close the connection when the queue is
+/// full instead of accumulating without bound behind a slow client;
+/// droppable height updates coalesce to the newest one.
+#[derive(Clone)]
+pub struct MinerOutbound {
+    inner: Arc<MinerOutboundInner>,
+}
+
+struct MinerOutboundInner {
+    state: Mutex<MinerOutboundState>,
+    notify: Notify,
+}
+
+struct MinerOutboundState {
+    queue: VecDeque<(bool, Arc<str>)>,
+    bytes: usize,
+    closed: bool,
+}
+
+pub struct MinerOutboundReceiver {
+    inner: Arc<MinerOutboundInner>,
+}
+
+pub fn miner_outbound_channel() -> (MinerOutbound, MinerOutboundReceiver) {
+    let inner = Arc::new(MinerOutboundInner {
+        state: Mutex::new(MinerOutboundState {
+            queue: VecDeque::new(),
+            bytes: 0,
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        MinerOutbound {
+            inner: Arc::clone(&inner),
+        },
+        MinerOutboundReceiver { inner },
+    )
+}
+
+impl MinerOutbound {
+    pub fn send(&self, text: String) -> Result<(), String> {
+        self.send_arc(Arc::<str>::from(text.as_str()))
+    }
+
+    pub fn send_arc(&self, text: Arc<str>) -> Result<(), String> {
+        let mut guard = self.inner.state.lock();
+        if guard.closed {
+            return Err("closed".to_string());
+        }
+        if guard.queue.len() >= MINER_OUTBOUND_MAX_MSGS
+            || guard.bytes.saturating_add(text.len()) > MINER_OUTBOUND_MAX_BYTES
+        {
+            guard.closed = true;
+            guard.queue.clear();
+            guard.bytes = 0;
+            drop(guard);
+            self.inner.notify.notify_waiters();
+            return Err("outbound queue full; closing slow client".to_string());
+        }
+        guard.bytes += text.len();
+        guard.queue.push_back((false, text));
+        drop(guard);
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn send_droppable(&self, text: Arc<str>) {
+        let mut guard = self.inner.state.lock();
+        if guard.closed {
+            return;
+        }
+        if let Some(pos) = guard.queue.iter().position(|(droppable, _)| *droppable) {
+            let old_len = guard.queue[pos].1.len();
+            guard.bytes = guard.bytes.saturating_sub(old_len) + text.len();
+            guard.queue[pos].1 = text;
+            return;
+        }
+        if guard.queue.len() >= MINER_OUTBOUND_MAX_MSGS
+            || guard.bytes.saturating_add(text.len()) > MINER_OUTBOUND_MAX_BYTES
+        {
+            return;
+        }
+        guard.bytes += text.len();
+        guard.queue.push_back((true, text));
+        drop(guard);
+        self.inner.notify.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.state.lock().closed
+    }
+
+    pub fn close(&self) {
+        let mut guard = self.inner.state.lock();
+        guard.closed = true;
+        guard.queue.clear();
+        guard.bytes = 0;
+        drop(guard);
+        self.inner.notify.notify_waiters();
+    }
+}
+
+impl MinerOutboundReceiver {
+    pub fn try_recv(&mut self) -> Option<Arc<str>> {
+        let mut guard = self.inner.state.lock();
+        let (_, text) = guard.queue.pop_front()?;
+        guard.bytes = guard.bytes.saturating_sub(text.len());
+        Some(text)
+    }
+
+    pub async fn recv(&mut self) -> Option<Arc<str>> {
+        loop {
+            if let Some(text) = self.try_recv() {
+                return Some(text);
+            }
+            if self.inner.state.lock().closed {
+                return None;
+            }
+            self.inner.notify.notified().await;
+        }
+    }
+}
+
+impl Drop for MinerOutboundReceiver {
+    fn drop(&mut self) {
+        let mut guard = self.inner.state.lock();
+        guard.closed = true;
+        guard.queue.clear();
+        guard.bytes = 0;
+        drop(guard);
+        self.inner.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub struct ConnectedMiner {
     pub miner_id: String,
     pub maze_id: String,
     pub wallet: String,
-    pub tx: mpsc::UnboundedSender<String>,
+    pub tx: MinerOutbound,
     pub conn_id: u64,
     pub ctm_compact: bool,
 }
@@ -15389,6 +15906,8 @@ pub struct MinerHub {
     sign_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     next_conn_id: AtomicU64,
     ws_connections: AtomicUsize,
+    ws_connections_per_ip: Mutex<HashMap<String, usize>>,
+    move_sem: Arc<Semaphore>,
     ctm_active_slots: AtomicUsize,
     ctm_moves_processed: AtomicU64,
     ctm_batches_processed: AtomicU64,
@@ -15402,6 +15921,8 @@ impl MinerHub {
             sign_waiters: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             ws_connections: AtomicUsize::new(0),
+            ws_connections_per_ip: Mutex::new(HashMap::new()),
+            move_sem: Arc::new(Semaphore::new(512)),
             ctm_active_slots: AtomicUsize::new(0),
             ctm_moves_processed: AtomicU64::new(0),
             ctm_batches_processed: AtomicU64::new(0),
@@ -15485,12 +16006,41 @@ impl MinerHub {
         self.ws_connections.load(Ordering::Acquire)
     }
 
+    pub fn try_acquire_ws_connection(&self, client_ip: &str) -> bool {
+        if self.ws_connections.load(Ordering::Acquire) >= WS_MAX_CONNECTIONS {
+            return false;
+        }
+        let mut per_ip = self.ws_connections_per_ip.lock();
+        let count = per_ip.entry(client_ip.to_string()).or_insert(0);
+        if *count >= WS_MAX_CONNECTIONS_PER_IP {
+            return false;
+        }
+        *count += 1;
+        self.ws_connections.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    pub fn release_ws_connection(&self, client_ip: &str) {
+        self.dec_ws_connections();
+        let mut per_ip = self.ws_connections_per_ip.lock();
+        if let Some(count) = per_ip.get_mut(client_ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                per_ip.remove(client_ip);
+            }
+        }
+    }
+
+    pub fn move_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.move_sem)
+    }
+
     pub fn register_connection(
         &self,
         miner_id: String,
         maze_id: String,
         wallet: String,
-        tx: mpsc::UnboundedSender<String>,
+        tx: MinerOutbound,
         conn_id: u64,
     ) {
         self.miners.write().insert(
@@ -15583,10 +16133,11 @@ impl MinerHub {
             Ok(s) => s,
             Err(_) => return,
         };
-        let senders: Vec<mpsc::UnboundedSender<String>> =
+        let msg: Arc<str> = Arc::from(msg.as_str());
+        let senders: Vec<MinerOutbound> =
             self.miners.read().values().map(|m| m.tx.clone()).collect();
         for tx in senders {
-            let _ = tx.send(msg.clone());
+            tx.send_droppable(Arc::clone(&msg));
         }
     }
 
@@ -15621,7 +16172,7 @@ struct QueuedFrame {
     prio: u8,
     seq: u64,
     msg_type: u8,
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
 }
 
 impl PartialEq for QueuedFrame {
@@ -15650,6 +16201,8 @@ impl Ord for QueuedFrame {
 struct SendQueueState {
     heap: BinaryHeap<QueuedFrame>,
     seq: u64,
+    bytes: usize,
+    low_bytes: usize,
     move_out_ts: VecDeque<Instant>,
     closed: bool,
 }
@@ -15665,6 +16218,8 @@ impl PrioritySendQueue {
             state: Mutex::new(SendQueueState {
                 heap: BinaryHeap::with_capacity(64),
                 seq: 0,
+                bytes: 0,
+                low_bytes: 0,
                 move_out_ts: VecDeque::with_capacity(32),
                 closed: false,
             }),
@@ -15683,26 +16238,52 @@ impl PrioritySendQueue {
         }
     }
 
+    fn prune_move_ts(guard: &mut SendQueueState, now: Instant) {
+        while let Some(&front) = guard.move_out_ts.front() {
+            if now.duration_since(front) >= Duration::from_secs(1) {
+                guard.move_out_ts.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Reserve one ordinary move-gossip pacing slot before the caller
+    /// serializes the payload. Catch/shrink gossip is exempt and must
+    /// not call this.
+    pub fn reserve_move_gossip(&self) -> bool {
+        let mut guard = self.state.lock();
+        if guard.closed || guard.heap.len() >= LOW_PRIO_SOFT_CAP {
+            return false;
+        }
+        let now = Instant::now();
+        Self::prune_move_ts(&mut guard, now);
+        if guard.move_out_ts.len() >= MOVE_GOSSIP_MAX_PER_SEC {
+            return false;
+        }
+        guard.move_out_ts.push_back(now);
+        true
+    }
+
     pub fn enqueue(&self, msg_type: u8, payload: Vec<u8>) -> bool {
+        self.enqueue_arc(msg_type, Arc::from(payload.into_boxed_slice()), false)
+    }
+
+    pub fn enqueue_arc(&self, msg_type: u8, payload: Arc<[u8]>, move_reserved: bool) -> bool {
         let prio = Self::msg_priority(msg_type);
         let mut guard = self.state.lock();
         if guard.closed {
             return false;
         }
-        // Soft-cap 32 for low-priority traffic (move gossip, peer gossip)
-        if prio >= 3 && guard.heap.len() >= LOW_PRIO_SOFT_CAP {
+        if prio >= 3
+            && (guard.heap.len() >= LOW_PRIO_SOFT_CAP
+                || guard.low_bytes.saturating_add(payload.len()) > LOW_PRIO_MAX_BYTES)
+        {
             return false;
         }
-        // Per-peer 15 moves/sec outbound pacing for MSG_NEW_MOVE, exempting `"catch":` growth payloads
-        if msg_type == MSG_NEW_MOVE && !contains_subslice(&payload, b"\"catch\":") {
+        if msg_type == MSG_NEW_MOVE && !move_reserved && !contains_subslice(&payload, b"\"catch\":") {
             let now = Instant::now();
-            while let Some(&front) = guard.move_out_ts.front() {
-                if now.duration_since(front) >= Duration::from_secs(1) {
-                    guard.move_out_ts.pop_front();
-                } else {
-                    break;
-                }
-            }
+            Self::prune_move_ts(&mut guard, now);
             if guard.move_out_ts.len() >= MOVE_GOSSIP_MAX_PER_SEC {
                 return false;
             }
@@ -15711,8 +16292,19 @@ impl PrioritySendQueue {
         if guard.heap.len() >= SEND_QUEUE_MAX {
             return false;
         }
+        // Byte budget: one oversized critical frame may queue on an
+        // empty queue (snapshot/block), never an unbounded pile.
+        if !guard.heap.is_empty()
+            && guard.bytes.saturating_add(payload.len()) > SEND_QUEUE_MAX_BYTES
+        {
+            return false;
+        }
         guard.seq = guard.seq.wrapping_add(1);
         let seq = guard.seq;
+        guard.bytes = guard.bytes.saturating_add(payload.len());
+        if prio >= 3 {
+            guard.low_bytes = guard.low_bytes.saturating_add(payload.len());
+        }
         guard.heap.push(QueuedFrame {
             prio,
             seq,
@@ -15724,11 +16316,15 @@ impl PrioritySendQueue {
         true
     }
 
-    pub async fn pop(&self) -> Option<(u8, Vec<u8>)> {
+    pub async fn pop(&self) -> Option<(u8, Arc<[u8]>)> {
         loop {
             {
                 let mut guard = self.state.lock();
                 if let Some(frame) = guard.heap.pop() {
+                    guard.bytes = guard.bytes.saturating_sub(frame.payload.len());
+                    if frame.prio >= 3 {
+                        guard.low_bytes = guard.low_bytes.saturating_sub(frame.payload.len());
+                    }
                     return Some((frame.msg_type, frame.payload));
                 }
                 if guard.closed {
@@ -16253,6 +16849,7 @@ pub struct P2pManager {
     seen_regs: Mutex<HashSet<String>>,
     dht: RwLock<Option<Arc<crate::dht::DhtServer>>>,
 
+    future_blocks: Mutex<BTreeMap<u64, Value>>,
     import_lock: tokio::sync::Mutex<()>,
     shutdown: AtomicBool,
     shutdown_notify: Notify,
@@ -16335,6 +16932,7 @@ impl P2pManager {
             foreign_miners: RwLock::new(HashMap::new()),
             seen_regs: Mutex::new(HashSet::new()),
             dht: RwLock::new(None),
+            future_blocks: Mutex::new(BTreeMap::new()),
             import_lock: tokio::sync::Mutex::new(()),
             shutdown: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -17267,8 +17865,11 @@ impl P2pManager {
             list.shuffle(&mut rng);
             list.truncate(fanout);
         }
+        let payload: Arc<[u8]> = Arc::from(payload.into_boxed_slice());
         for p in list {
-            let _ = self.send_message(&p, msg_type, payload.clone());
+            if !p.banned.load(Ordering::Acquire) {
+                let _ = p.send_queue.enqueue_arc(msg_type, Arc::clone(&payload), false);
+            }
         }
     }
 
@@ -17297,8 +17898,45 @@ impl P2pManager {
     }
 
     pub fn broadcast_move_gossip(&self, gossip: &Value) {
+        // Reserve pacing slots before serializing: at 61+ miners most
+        // ordinary gossip would otherwise be serialized then dropped.
+        let catch = gossip.get("catch").is_some()
+            || gossip
+                .get("row")
+                .is_some_and(|_| gossip.get("catch").is_some());
+        let mut list: Vec<Arc<PeerHandle>> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.banned.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let fanout = if self.seed.seed_mode { 8 } else { 3 };
+        if list.len() > fanout {
+            let mut rng = rand::thread_rng();
+            list.shuffle(&mut rng);
+            list.truncate(fanout);
+        }
+        let reserved: Vec<Arc<PeerHandle>> = if catch {
+            list
+        } else {
+            list.into_iter()
+                .filter(|p| p.send_queue.reserve_move_gossip())
+                .collect()
+        };
+        if reserved.is_empty() {
+            return;
+        }
         if let Ok(bytes) = serde_json::to_vec(gossip) {
-            self.broadcast_message(MSG_NEW_MOVE, bytes, None);
+            let payload: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            for p in reserved {
+                let _ = p
+                    .send_queue
+                    .enqueue_arc(MSG_NEW_MOVE, Arc::clone(&payload), !catch);
+            }
         }
     }
 
@@ -17514,7 +18152,59 @@ impl P2pManager {
                     };
 
                     if !routed_to_hist && !blocks.is_empty() {
-                        let imported = self.import_blocks(blocks).await;
+                        let local_h = self.consensus.height();
+                        let ids: Vec<u64> = blocks
+                            .iter()
+                            .filter_map(|b| b.get("id").and_then(Value::as_u64))
+                            .collect();
+                        let pure_forward = ids.iter().all(|id| *id >= local_h)
+                            && ids.iter().min().is_some_and(|id| *id > local_h);
+                        let blocks = if pure_forward {
+                            // Bounded future buffer for pipelined sync:
+                            // ancestor/fork batches bypass it so fork
+                            // detection in import_blocks is unchanged.
+                            let mut future = self.future_blocks.lock();
+                            future.retain(|id, _| {
+                                *id >= local_h && *id < local_h.saturating_add(200)
+                            });
+                            for block in blocks {
+                                if let Some(id) = block.get("id").and_then(Value::as_u64) {
+                                    if id >= local_h
+                                        && id < local_h.saturating_add(200)
+                                        && future.len() < 200
+                                    {
+                                        future.entry(id).or_insert(block);
+                                    }
+                                }
+                            }
+                            let mut ready = Vec::new();
+                            let mut next = local_h;
+                            while let Some(block) = future.remove(&next) {
+                                ready.push(block);
+                                next += 1;
+                            }
+                            ready
+                        } else {
+                            let mut future = self.future_blocks.lock();
+                            future.retain(|id, _| *id >= local_h);
+                            let mut combined = blocks;
+                            let mut next = combined
+                                .iter()
+                                .filter_map(|b| b.get("id").and_then(Value::as_u64))
+                                .max()
+                                .map(|id| id + 1)
+                                .unwrap_or(local_h);
+                            while let Some(block) = future.remove(&next) {
+                                combined.push(block);
+                                next += 1;
+                            }
+                            combined
+                        };
+                        let imported = if blocks.is_empty() {
+                            0
+                        } else {
+                            self.import_blocks(blocks).await
+                        };
                         if imported > 0 {
                             info!(
                                 "[P2P] Imported {} blocks from {} (height={})",
@@ -17986,15 +18676,46 @@ impl P2pManager {
             return Some(Vec::new());
         }
 
-        let mut missing = Vec::new();
-        for bid in start..=end {
-            if self.db.get_block_by_id(bid).ok().flatten().is_none() {
-                missing.push(bid);
+        // SNAP-FORK-WINDOW-1: a local fork row at any window height must be
+        // replaced, so "present" is not enough. If the whole local window
+        // already hash-chains into the snapshot tip, reuse it without network
+        // traffic; otherwise fetch the entire window (Python parity) so
+        // apply_verified_snapshot can replace differing fork rows.
+        {
+            let mut local: Vec<Value> = Vec::new();
+            let mut local_ok = true;
+            for bid in start..=end {
+                match self.db.get_block_by_id(bid).ok().flatten() {
+                    Some(b)
+                        if b.get("id").and_then(Value::as_u64) == Some(bid)
+                            && b.get("hash").and_then(Value::as_str)
+                                == Some(calculate_block_hash_value(&b).as_str()) =>
+                    {
+                        local.push(b);
+                    }
+                    _ => {
+                        local_ok = false;
+                        break;
+                    }
+                }
+            }
+            if local_ok {
+                for pair in local.windows(2) {
+                    if pair[1].get("phash") != pair[0].get("hash") {
+                        local_ok = false;
+                        break;
+                    }
+                }
+            }
+            if local_ok
+                && local
+                    .last()
+                    .is_some_and(|b| tip_block.get("phash") == b.get("hash"))
+            {
+                return Some(local);
             }
         }
-        if missing.is_empty() {
-            return Some(Vec::new());
-        }
+        let missing: Vec<u64> = (start..=end).collect();
 
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut r0 = missing[0];
@@ -18330,7 +19051,15 @@ impl P2pManager {
                 let _import_guard = self.import_lock.lock().await;
                 let consensus = Arc::clone(&self.consensus);
                 let tip_clone = tip_block.clone();
-                let snap_val = resp.get("snapshot").cloned().unwrap_or(Value::Null);
+                // Record the CASE-transformed snapshot actually applied, not
+                // the raw wire snapshot: serving recomputes the root and a
+                // raw split-case snapshot would be refused as mismatched.
+                let snap_val = Value::Object(
+                    snap_map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                );
                 let gh_owned = snap_gh.to_string();
                 let apply_res = tokio::task::spawn_blocking(move || {
                     if consensus.genesis_hash().is_empty() {
@@ -18417,10 +19146,29 @@ impl P2pManager {
         if best_h <= local_h {
             return;
         }
-        let batch_end = best_h.min(local_h + (SYNC_BATCH_BLOCKS as u64) - 1);
-        let payload = json!({ "start": local_h, "end": batch_end });
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
+        // Pipelined verified sync: up to 4x50 windows in flight for
+        // gaps <=200; import remains sequential/exact via future buffer.
+        let peers_sorted: Vec<Arc<PeerHandle>> = {
+            let mut v = peers.clone();
+            v.sort_by_key(|p| std::cmp::Reverse(p.raw_height.load(Ordering::Acquire)));
+            v
+        };
+        let gap = best_h.saturating_sub(local_h);
+        let windows = if gap > (SYNC_BATCH_BLOCKS as u64) && gap <= 200 {
+            4
+        } else {
+            1
+        };
+        for w in 0..windows {
+            let start = local_h + w * (SYNC_BATCH_BLOCKS as u64);
+            if start >= best_h {
+                break;
+            }
+            let end = best_h.min(start + (SYNC_BATCH_BLOCKS as u64) - 1);
+            let peer = &peers_sorted[(w as usize) % peers_sorted.len()];
+            if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": end })) {
+                let _ = self.send_message(peer, MSG_GET_BLOCKS, bytes);
+            }
         }
     }
 
@@ -18501,8 +19249,23 @@ impl P2pManager {
                     break;
                 }
                 let end = best_h.min(start + (SYNC_BATCH_BLOCKS as u64) - 1);
-                if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": end })) {
-                    let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
+                let gap_now = best_h.saturating_sub(start);
+                let windows = if gap_now > (SYNC_BATCH_BLOCKS as u64) && gap_now <= 200 {
+                    4
+                } else {
+                    1
+                };
+                for w in 0..windows {
+                    let wstart = start + w * (SYNC_BATCH_BLOCKS as u64);
+                    if wstart >= best_h {
+                        break;
+                    }
+                    let wend = best_h.min(wstart + (SYNC_BATCH_BLOCKS as u64) - 1);
+                    if let Ok(bytes) =
+                        serde_json::to_vec(&json!({ "start": wstart, "end": wend }))
+                    {
+                        let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
+                    }
                 }
 
                 let mut waited = 0.0f64;
@@ -21988,6 +22751,30 @@ pub fn state_root_case_match(
         }
     }
 
+    // Count flex groups before building checksum options: live chains
+    // have ~912 split groups and building options first burned CPU/RAM
+    // only to skip the bounded mix search below.
+    let flex_count = groups
+        .iter()
+        .filter(|(gkey, keys)| {
+            let wallet = match gkey {
+                CaseGroupKey::Bal(w) => w.as_str(),
+                CaseGroupKey::Tok(_, w) => w.as_str(),
+            };
+            !(keys.len() < 2
+                && keys
+                    .iter()
+                    .all(|k| k.rsplit(':').next().unwrap_or("") == wallet))
+        })
+        .count();
+    if flex_count > 24 {
+        return CaseRootMatch {
+            matched: false,
+            label: String::new(),
+            snapshot: snapshot.clone(),
+        };
+    }
+
     let mut flex: Vec<(Vec<String>, Vec<BTreeMap<String, Value>>)> = Vec::new();
     for (gkey, keys) in groups {
         let wallet = match &gkey {
@@ -22168,6 +22955,45 @@ pub fn state_root_case_match(
 
 /// Enumerates every consensus state group in SQLite into the canonical
 /// snapshot map, matching upstream `_state_snapshot_for_block(db, node, block_id)`.
+pub fn state_root_maze_case_match(
+    snapshot: &BTreeMap<String, Value>,
+    sealed_root: &str,
+    winner_wallet: &str,
+    reward: i64,
+    inserted_maze_entries: &BTreeMap<String, Value>,
+) -> CaseRootMatch {
+    // SNAP-MAZE-1: producer snapshot includes maze:{id} only when its
+    // local DB held the attested row; a snapshot-joined follower may
+    // lack that row while the block carries maze_state/maze_updates.
+    // Accept exact sealed root under either inclusion of those
+    // block-carried entries (values fixed by block); other keys exact.
+    let base = state_root_case_match(snapshot, sealed_root, winner_wallet, reward);
+    if base.matched || inserted_maze_entries.is_empty() {
+        return base;
+    }
+    let entries: Vec<(&String, &Value)> = inserted_maze_entries.iter().collect();
+    let mut masks: Vec<u64> = Vec::new();
+    if entries.len() <= 10 {
+        masks.extend(1..(1u64 << entries.len()));
+    } else {
+        masks.push(u64::MAX);
+        for i in 0..entries.len().min(63) { masks.push(1u64 << i); }
+    }
+    for mask in masks {
+        let mut v = snapshot.clone();
+        for (i, (k, val)) in entries.iter().enumerate() {
+            if (entries.len() > 10 && mask == u64::MAX) || (mask >> i) & 1 == 1 {
+                v.insert((*k).clone(), (*val).clone());
+            }
+        }
+        let m = state_root_case_match(&v, sealed_root, winner_wallet, reward);
+        if m.matched {
+            return CaseRootMatch { matched: true, label: format!("maze-inclusion+{}", m.label), snapshot: m.snapshot };
+        }
+    }
+    base
+}
+
 pub fn build_state_snapshot(
     db: &Database,
     block_id: u64,
@@ -22268,6 +23094,27 @@ pub fn build_state_snapshot(
     }
 
     for prof in db.get_all_svf_profiles()? {
+        // DB rows carry only canonical_profile_bytes; decode it so the
+        // snapshot round-trip preserves sample/distinct/growth/weight
+        // instead of rebuilding them as 0 (root mismatch next block).
+        let prof = {
+            let mut p = prof;
+            if let Some(hexs) = p.get("canonical_profile_bytes").and_then(Value::as_str) {
+                if let Ok(raw) = hex::decode(hexs) {
+                    if raw.len() == 42 && &raw[0..4] == b"MCXS" {
+                        if let Some(o) = p.as_object_mut() {
+                            o.insert("sample_blocks".into(), Value::from(raw[7]));
+                            o.insert("min_distinct_winners".into(), Value::from(raw[8]));
+                            o.insert("min_growth_blocks".into(), Value::from(raw[9]));
+                            let mut w = ruint::aliases::U256::ZERO;
+                            for &b in &raw[10..42] { w = (w << 8) | ruint::aliases::U256::from(b); }
+                            o.insert("min_total_attestation_weight".into(), Value::String(w.to_string()));
+                        }
+                    }
+                }
+            }
+            p
+        };
         let tok = prof
             .get("token_address")
             .and_then(Value::as_str)
@@ -22478,7 +23325,7 @@ pub fn apply_state_snapshot(
     }
 
     // SYNC-SLOW-1: preserve local maze progress across snapshot wipe
-    let preserved: HashMap<String, (String,i32,i32,i32,i64,i64,i64,i64,i32,i32,i32)> = db.get_all_mazes().unwrap_or_default().into_iter().map(|r| (r.maze_id.clone(), (r.minerid.clone(), r.posx, r.posy, r.posz, r.movenonce, r.consecutivewallhits, r.turbulenceppm, r.growthcount, r.ghostx.unwrap_or(0), r.ghosty.unwrap_or(0), r.ghostz.unwrap_or(0)))).collect();
+    let preserved: HashMap<String, (String,i32,i32,i32,i64,i64,i64,i64,i32,i32,i32,i64,i64,String,i64)> = db.get_all_mazes().unwrap_or_default().into_iter().map(|r| (r.maze_id.clone(), (r.minerid.clone(), r.posx, r.posy, r.posz, r.movenonce, r.consecutivewallhits, r.turbulenceppm, r.growthcount, r.ghostx.unwrap_or(0), r.ghosty.unwrap_or(0), r.ghostz.unwrap_or(0), r.knowledge, r.lastgoalheight, r.mazeroot.clone(), r.lastknowledgeheight))).collect();
     db.with_transaction(|conn| {
         for table in [
             "balances",
@@ -22631,7 +23478,7 @@ pub fn apply_state_snapshot(
                 .prepare(
                     "INSERT OR REPLACE INTO minermazes \
                      (maze_id, minerid, size, walldensityppm, seed, posx, posy, posz, goalx, goaly, goalz, movenonce, consecutivewallhits, turbulenceppm, growthcount, knowledge, lastgoalheight, lastactiveheight, mazeroot, invitedguest, guestlock, lastknowledgeheight, createdat, updatedat, ghostx, ghosty, ghostz) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, ?6, ?7, ?8, ?14, ?15, ?16, ?17, 0, 0, ?9, '', '', 0, 0, ?10, ?10, ?18, ?19, ?20)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, ?6, ?7, ?8, ?14, ?15, ?16, ?17, ?21, ?22, ?9, ?23, '', 0, ?24, ?10, ?10, ?18, ?19, ?20)",
                 )
                 .map_err(|e| db_err("prepare minermazes", e))?;
             for (mid, m) in &mazes {
@@ -22654,6 +23501,8 @@ pub fn apply_state_snapshot(
                     pres.map(|p| p.1).unwrap_or(0), pres.map(|p| p.2).unwrap_or(0), pres.map(|p| p.3).unwrap_or(0),
                     pres.map(|p| p.4).unwrap_or(0), pres.map(|p| p.5).unwrap_or(0), pres.map(|p| p.6).unwrap_or(0), pres.map(|p| p.7).unwrap_or(0),
                     pres.map(|p| p.8).unwrap_or(0), pres.map(|p| p.9).unwrap_or(0), pres.map(|p| p.10).unwrap_or(0),
+                    pres.map(|p| p.11).unwrap_or(0), pres.map(|p| p.12).unwrap_or(0),
+                    pres.map(|p| p.13.clone()).unwrap_or_default(), pres.map(|p| p.14).unwrap_or(0),
                 ])
                 .map_err(|e| db_err("insert minermazes", e))?;
             }
@@ -22663,14 +23512,37 @@ pub fn apply_state_snapshot(
                 .prepare(
                     "INSERT OR REPLACE INTO svf_profiles \
                      (token_address, chain_id, runtime_code_hash, template_id, profile_schema_version, canonical_profile_bytes, profile_hash, registrant, registration_tx_hash, registration_block_height, effective_epoch, status) \
-                     VALUES (?1, ?2, '', '', 1, '', ?3, '', '', 0, 0, 'ACTIVE')",
+                     VALUES (?1, ?2, '', '', 1, ?4, ?3, '', '', 0, 0, 'ACTIVE')",
                 )
                 .map_err(|e| db_err("prepare svf_profiles", e))?;
             for (tok, reg) in &svfregs {
+                // Re-encode canonical bytes from snapshot params (manual,
+                // preserving zero/legacy values Python also preserves).
+                let mut raw = [0u8; 42];
+                raw[0..4].copy_from_slice(b"MCXS");
+                raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+                raw[6] = 1;
+                raw[7] = reg.get("sample_blocks").map(value_as_i64).unwrap_or(0).clamp(0, 255) as u8;
+                raw[8] = reg.get("min_distinct_winners").map(value_as_i64).unwrap_or(0).clamp(0, 255) as u8;
+                raw[9] = reg.get("min_growth_blocks").map(value_as_i64).unwrap_or(0).clamp(0, 255) as u8;
+                let wtxt = match reg.get("min_total_attestation_weight") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                    None => "0".to_string(),
+                };
+                let mut w = ruint::aliases::U256::ZERO;
+                for ch in wtxt.trim().bytes() {
+                    if ch.is_ascii_digit() {
+                        w = w.saturating_mul(ruint::aliases::U256::from(10u64))
+                            .saturating_add(ruint::aliases::U256::from((ch - b'0') as u64));
+                    }
+                }
+                raw[10..42].copy_from_slice(&w.to_be_bytes::<32>());
                 stmt.execute(rusqlite::params![
                     tok,
                     reg.get("chain_id").map(value_as_i64).unwrap_or(CHAIN_ID as i64),
                     reg.get("profile_hash").and_then(Value::as_str).unwrap_or(""),
+                    hex::encode(raw),
                 ])
                 .map_err(|e| db_err("insert svf_profiles", e))?;
             }
@@ -26503,7 +27375,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::{CtmSigMode, NodeConfig};
@@ -26520,7 +27392,7 @@ use crate::mempool::{
     gas_intrinsic, gas_price_of, token_burn_fee, token_transfer_fee, tx_envelope_hash_matches,
     verify_tx_signature, Mempool, SVF_FEE_BASE, SVF_FEE_CREATE,
 };
-use crate::p2p::{HealthTracker, MinerHub, P2pManager};
+use crate::p2p::{miner_outbound_channel, HealthTracker, MinerHub, MinerOutbound, MinerOutboundReceiver, P2pManager};
 use crate::seed::SeedManager;
 use crate::types::{
     MazeRow, MinerRow, CHAIN_ID, GAS_LIMIT_DEFAULT, GAS_PRICE, MAX_BLOCK_GAS, SUBS, VERSION,
@@ -27156,6 +28028,68 @@ fn memory_challenge_commitment(seed: &[u8; 32], mem_size: usize) -> [u8; 32] {
     h.finalize().into()
 }
 
+
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last: Instant,
+}
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self { tokens: capacity, capacity, refill_per_sec, last: Instant::now() }
+    }
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+async fn flush_outbound(
+    ws_sink: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    out_rx: &mut MinerOutboundReceiver,
+) -> bool {
+    let mut had_pending = false;
+    while let Some(text) = out_rx.try_recv() {
+        had_pending = true;
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            ws_sink.feed(WsMessage::Text(text.to_string().into())),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => return false,
+        }
+    }
+    if had_pending {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(15), ws_sink.flush()).await,
+            Ok(Ok(()))
+        )
+    } else {
+        true
+    }
+}
+
+async fn send_ws_timeout(
+    ws_sink: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    msg: WsMessage,
+) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(15), ws_sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_miner_ws(
     state: WsAppState,
     socket: WebSocket,
@@ -27163,10 +28097,14 @@ async fn handle_miner_ws(
     is_ctm_slot: bool,
 ) {
     let conn_id = state.miner_hub.alloc_conn_id();
-    state.miner_hub.inc_ws_connections();
+    if !state.miner_hub.try_acquire_ws_connection(&client_ip) {
+        return;
+    }
 
     let (mut ws_sink, mut ws_stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = miner_outbound_channel();
+    let mut move_bucket = TokenBucket::new(60.0, 30.0);
+    let mut msg_bucket = TokenBucket::new(120.0, 60.0);
 
     let mut bound_miner_id: Option<String> = None;
     let mut bound_maze_id: Option<String> = None;
@@ -27177,27 +28115,14 @@ async fn handle_miner_ws(
     let mut _ctm_binary = false;
     let mut pending_reg: Option<PendingReg> = None;
 
-    let send_val = |tx: &mpsc::UnboundedSender<String>, v: &Value| {
+    let send_val = |tx: &MinerOutbound, v: &Value| {
         if let Ok(s) = serde_json::to_string(v) {
             let _ = tx.send(s);
         }
     };
 
     loop {
-        // Flush any queued JSON messages directly on ws_sink (zero extra writer task hop).
-        let mut had_pending = false;
-        let mut send_err = false;
-        while let Ok(text) = out_rx.try_recv() {
-            had_pending = true;
-            if ws_sink.feed(WsMessage::Text(text.into())).await.is_err() {
-                send_err = true;
-                break;
-            }
-        }
-        if send_err {
-            break;
-        }
-        if had_pending && ws_sink.flush().await.is_err() {
+        if !flush_outbound(&mut ws_sink, &mut out_rx).await {
             break;
         }
 
@@ -27206,16 +28131,16 @@ async fn handle_miner_ws(
             hub_msg = out_rx.recv() => {
                 match hub_msg {
                     Some(text) => {
-                        if ws_sink.feed(WsMessage::Text(text.into())).await.is_err() {
-                            break;
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            ws_sink.feed(WsMessage::Text(text.to_string().into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
-                        while let Ok(more) = out_rx.try_recv() {
-                            if ws_sink.feed(WsMessage::Text(more.into())).await.is_err() {
-                                send_err = true;
-                                break;
-                            }
-                        }
-                        if send_err || ws_sink.flush().await.is_err() {
+                        if !flush_outbound(&mut ws_sink, &mut out_rx).await {
                             break;
                         }
                         continue;
@@ -27390,10 +28315,7 @@ async fn handle_miner_ws(
                         Ok(Ok(outcome)) => {
                             state
                                 .miner_hub
-                                .record_ctm_batch(outcome.accepted as u64, outcome.caught);
-                            if let Some(gossip) = outcome.gossip_payload.as_ref() {
-                                state.p2p.broadcast_move_gossip(gossip);
-                            }
+                                .record_ctm_batch(outcome.accepted as u64, outcome.caught || outcome.shrink);
                             if outcome.wall_hit.is_some() {
                                 let r = &outcome.row;
                                 let ghost_json = r.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
@@ -27407,13 +28329,17 @@ async fn handle_miner_ws(
                                     "position": [r.posx, r.posy, r.posz],
                                     "goal": [r.goalx, r.goaly, r.goalz],
                                     "ghost": ghost_json,
-                                    "caught": outcome.caught,
+                                    "caught": outcome.caught || outcome.shrink,
                                     "shrink": outcome.shrink,
+                                    "ghost_caught": outcome.ghost_caught,
+                                    "goal_moved": outcome.goal_moved,
                                     "wall_hit": outcome.wall_hit,
                                     "error": outcome.error,
                                     "state": {
-                                        "caught": outcome.caught,
+                                        "caught": outcome.caught || outcome.shrink,
                                         "shrink": outcome.shrink,
+                                        "ghost_caught": outcome.ghost_caught,
+                                        "goal_moved": outcome.goal_moved,
                                         "size": r.size,
                                         "newsize": r.size,
                                         "position": [r.posx, r.posy, r.posz],
@@ -27437,21 +28363,26 @@ async fn handle_miner_ws(
                                     }
                                 }
                                 if let Ok(s) = serde_json::to_string(&ack) {
-                                    if ws_sink.send(WsMessage::Text(s.into())).await.is_err() {
+                                    if !send_ws_timeout(&mut ws_sink, WsMessage::Text(s.into())).await {
                                         break;
                                     }
                                 }
                             } else {
                                 let bin_ack = encode_ctm_batch_ack_bin(&state, &outcome);
-                                if ws_sink.send(WsMessage::Binary(bin_ack.into())).await.is_err() {
+                                if !send_ws_timeout(&mut ws_sink, WsMessage::Binary(bin_ack.into())).await {
                                     break;
                                 }
                             }
+                            if let Some(gossip) = outcome.gossip_payload.as_ref() {
+                                state.p2p.broadcast_move_gossip(gossip);
+                            }
                         }
                         Ok(Err(e)) => {
-                            let _ = ws_sink
-                                .send(WsMessage::Binary(encode_ctm_error_bin(&e).into()))
-                                .await;
+                            let _ = send_ws_timeout(
+                                &mut ws_sink,
+                                WsMessage::Binary(encode_ctm_error_bin(&e).into()),
+                            )
+                            .await;
                         }
                         Err(e) => {
                             let _ = ws_sink
@@ -27489,6 +28420,19 @@ async fn handle_miner_ws(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+
+        let rate_ok = if matches!(msg_type, "maze_move" | "move" | "ctm_move_batch") {
+            move_bucket.allow()
+        } else {
+            msg_bucket.allow()
+        };
+        if !rate_ok {
+            send_val(
+                &out_tx,
+                &json!({"type": "error", "message": "Rate limited", "code": "rate_limited", "retry_after_ms": 100}),
+            );
+            continue;
+        }
 
         match msg_type {
             "ping" => {
@@ -28116,9 +29060,22 @@ async fn handle_miner_ws(
                     continue;
                 }
 
+                let _move_permit = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    state.miner_hub.move_semaphore().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        send_val(&out_tx, &json!({"type": "error", "message": "Node busy", "code": "busy", "retry_after_ms": 100}));
+                        continue;
+                    }
+                };
                 let consensus = Arc::clone(&state.consensus);
+                let build_gossip = state.p2p.peer_count() > 0;
                 let res = tokio::task::spawn_blocking(move || {
-                    consensus.process_move(&mid, &mzid, &direction, &sig, move_nonce)
+                    consensus.process_move_with_gossip(&mid, &mzid, &direction, &sig, move_nonce, build_gossip)
                 })
                 .await;
 
@@ -28184,8 +29141,9 @@ async fn handle_miner_ws(
                             let mut state_obj = serde_json::Map::new();
                             state_obj.insert("position".to_string(), position.clone());
                             state_obj.insert("movenonce".to_string(), json!(req_movenonce));
-                            state_obj.insert("caught".to_string(), json!(caught));
+                            state_obj.insert("caught".to_string(), json!(caught || ghost_caught));
                             state_obj.insert("shrink".to_string(), json!(ghost_caught));
+                            state_obj.insert("ghost_caught".to_string(), json!(ghost_caught));
                             state_obj.insert("size".to_string(), json!(size));
                             state_obj.insert("growthcount".to_string(), json!(growthcount));
                             if !new_goal.is_null() {
@@ -28214,10 +29172,10 @@ async fn handle_miner_ws(
                                 "type": "maze_move_ack",
                                 "success": true,
                                 "message": "ok",
-                                "movenonce": if caught { new_movenonce } else { req_movenonce },
+                                "movenonce": if caught || ghost_caught { new_movenonce } else { req_movenonce },
                                 "growthcount": growthcount,
                                 "ghost": ghost,
-                                "caught": caught,
+                                "caught": caught || ghost_caught,
                                 "shrink": ghost_caught,
                                 "ghost_caught": ghost_caught,
                                 "sealed_walls": [],
@@ -28281,6 +29239,16 @@ async fn handle_miner_ws(
                                 "ghost": outcome.response.get("ghost").cloned().unwrap_or(Value::Null),
                                 "size": outcome.response.get("size").cloned().unwrap_or(Value::Null),
                                 "growthcount": outcome.response.get("growthcount").cloned().unwrap_or(Value::Null),
+                                "caught": outcome.response.get("caught").cloned().unwrap_or(json!(false)),
+                                "shrink": outcome.response.get("shrink").cloned().unwrap_or(json!(false)),
+                                "ghost_caught": outcome.response.get("ghost_caught").cloned().unwrap_or(json!(false)),
+                                "newsize": outcome.response.get("newsize").cloned().unwrap_or(Value::Null),
+                                "newspawn": outcome.response.get("newspawn").cloned().unwrap_or(Value::Null),
+                                "newgoal": outcome.response.get("newgoal").cloned().unwrap_or(Value::Null),
+                                "new_growthcount": outcome.response.get("new_growthcount").cloned().unwrap_or(Value::Null),
+                                "new_movenonce": outcome.response.get("new_movenonce").cloned().unwrap_or(Value::Null),
+                                "seed_hex": outcome.response.get("seed_hex").cloned().unwrap_or(Value::Null),
+                                "state": outcome.response.get("state").cloned().unwrap_or(Value::Null),
                             });
                             // TRAPPED-MAZE-1 resync: repaired row ships
                             // with the full maze so the miner redraws
@@ -28316,9 +29284,18 @@ async fn handle_miner_ws(
                                             "movenonce".to_string(),
                                             json!(cur_row.movenonce),
                                         );
+                                        obj.insert("caught".to_string(), json!(true));
                                         obj.insert("shrink".to_string(), json!(true));
+                                        obj.insert("ghost_caught".to_string(), json!(false));
+                                        obj.insert("newsize".to_string(), json!(cur_row.size));
+                                        obj.insert("newspawn".to_string(), json!([cur_row.posx, cur_row.posy, cur_row.posz]));
+                                        obj.insert("newgoal".to_string(), json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]));
+                                        obj.insert("new_growthcount".to_string(), json!(cur_row.growthcount));
+                                        obj.insert("new_movenonce".to_string(), json!(cur_row.movenonce));
                                         obj.insert("state".to_string(), json!({
+                                            "caught": true,
                                             "shrink": true,
+                                            "ghost_caught": false,
                                             "size": cur_row.size,
                                             "newsize": cur_row.size,
                                             "position": [cur_row.posx, cur_row.posy, cur_row.posz],
@@ -28336,6 +29313,9 @@ async fn handle_miner_ws(
                             send_val(&out_tx, &ack);
                         } else {
                             send_val(&out_tx, &outcome.response);
+                        }
+                        if !flush_outbound(&mut ws_sink, &mut out_rx).await {
+                            break;
                         }
                         if let Some(gossip) = outcome.gossip_payload {
                             state.p2p.broadcast_move_gossip(&gossip);
@@ -28426,6 +29406,18 @@ async fn handle_miner_ws(
                     });
                 }
 
+                let _move_permit = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    state.miner_hub.move_semaphore().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        send_val(&out_tx, &json!({"type": "ctm_batch_ack", "accepted": 0, "total": 0, "error": "Node busy", "code": "busy"}));
+                        continue;
+                    }
+                };
                 let server_sig_mode = state.config.node.ctm_sig_mode;
                 let build_gossip = state.p2p.peer_count() > 0;
                 let consensus = Arc::clone(&state.consensus);
@@ -28451,10 +29443,8 @@ async fn handle_miner_ws(
                     Ok(Ok(outcome)) => {
                         state
                             .miner_hub
-                            .record_ctm_batch(outcome.accepted as u64, outcome.caught);
-                        if let Some(gossip) = outcome.gossip_payload {
-                            state.p2p.broadcast_move_gossip(&gossip);
-                        }
+                            .record_ctm_batch(outcome.accepted as u64, outcome.caught || outcome.shrink);
+                        let gossip_payload = outcome.gossip_payload.clone();
                         let r = &outcome.row;
                         let ghost_json = r.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
                         let mut ack = json!({
@@ -28467,13 +29457,17 @@ async fn handle_miner_ws(
                             "position": [r.posx, r.posy, r.posz],
                             "goal": [r.goalx, r.goaly, r.goalz],
                             "ghost": ghost_json,
-                            "caught": outcome.caught,
+                            "caught": outcome.caught || outcome.shrink,
                             "shrink": outcome.shrink,
+                            "ghost_caught": outcome.ghost_caught,
+                            "goal_moved": outcome.goal_moved,
                             "wall_hit": outcome.wall_hit,
                             "error": outcome.error,
                             "state": {
-                                "caught": outcome.caught,
+                                "caught": outcome.caught || outcome.shrink,
                                 "shrink": outcome.shrink,
+                                "ghost_caught": outcome.ghost_caught,
+                                "goal_moved": outcome.goal_moved,
                                 "size": r.size,
                                 "newsize": r.size,
                                 "position": [r.posx, r.posy, r.posz],
@@ -28497,6 +29491,12 @@ async fn handle_miner_ws(
                             }
                         }
                         send_val(&out_tx, &ack);
+                        if !flush_outbound(&mut ws_sink, &mut out_rx).await {
+                            break;
+                        }
+                        if let Some(gossip) = gossip_payload {
+                            state.p2p.broadcast_move_gossip(&gossip);
+                        }
                     }
                     Ok(Err(e)) => {
                         send_val(
@@ -28566,6 +29566,29 @@ async fn handle_miner_ws(
                                     "start".to_string(),
                                     json!([cur_row.posx, cur_row.posy, cur_row.posz]),
                                 );
+                                obj.insert("shrink".to_string(), json!(false));
+                                obj.insert("ghost_caught".to_string(), json!(false));
+                                obj.insert("newsize".to_string(), json!(cur_row.size));
+                                obj.insert("newspawn".to_string(), json!([cur_row.posx, cur_row.posy, cur_row.posz]));
+                                obj.insert("newgoal".to_string(), json!([cur_row.goalx, cur_row.goaly, cur_row.goalz]));
+                                obj.insert("new_growthcount".to_string(), json!(cur_row.growthcount));
+                                obj.insert("new_movenonce".to_string(), json!(cur_row.movenonce));
+                                obj.insert("state".to_string(), json!({
+                                    "caught": false,
+                                    "shrink": false,
+                                    "ghost_caught": false,
+                                    "size": cur_row.size,
+                                    "newsize": cur_row.size,
+                                    "position": [cur_row.posx, cur_row.posy, cur_row.posz],
+                                    "newspawn": [cur_row.posx, cur_row.posy, cur_row.posz],
+                                    "goal": [cur_row.goalx, cur_row.goaly, cur_row.goalz],
+                                    "newgoal": [cur_row.goalx, cur_row.goaly, cur_row.goalz],
+                                    "growthcount": cur_row.growthcount,
+                                    "new_growthcount": cur_row.growthcount,
+                                    "movenonce": cur_row.movenonce,
+                                    "new_movenonce": cur_row.movenonce,
+                                    "ghost": cur_row.ghost_tuple().map(|(x, y, z)| json!([x, y, z])),
+                                }));
                             }
                         }
                         send_val(&out_tx, &reply);
@@ -29250,11 +30273,19 @@ async fn handle_miner_ws(
     if let Some(mid) = bound_miner_id {
         state.miner_hub.unregister_connection(&mid, conn_id);
     }
-    state.miner_hub.dec_ws_connections();
-    if is_ctm_slot {
-        info!("[CTM SLOT] disconnected {client_ip}");
-    } else {
-        warn!("[WS] disconnected {client_ip}");
+    out_tx.close();
+    state.miner_hub.release_ws_connection(&client_ip);
+    static WS_DISCONNECT_LOG_COUNT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let disconnect_n = WS_DISCONNECT_LOG_COUNT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if disconnect_n == 1 || disconnect_n % 100 == 0 {
+        if is_ctm_slot {
+            info!("[CTM SLOT] disconnected {client_ip} count={disconnect_n}");
+        } else {
+            warn!("[WS] disconnected {client_ip} count={disconnect_n}");
+        }
     }
 }
 
@@ -29656,7 +30687,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     None
                 };
-                let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel::<String>(256);
                 dht_srv.spawn_discovery_loop(
                     wallet.keypair.address.clone(),
                     advertise,
@@ -29785,6 +30816,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "height": block_id,
                             "block_id": block_id,
                         });
+                        if let Some(obj) = msg.as_object_mut() {
+                            obj.insert("caught".to_string(), json!(true));
+                            obj.insert("shrink".to_string(), json!(true));
+                            obj.insert("ghost_caught".to_string(), json!(o.caught));
+                            obj.insert("repaired".to_string(), json!(o.repaired));
+                            obj.insert("newsize".to_string(), json!(o.new_size));
+                            obj.insert("newspawn".to_string(), json!([o.position.0, o.position.1, o.position.2]));
+                            obj.insert("newgoal".to_string(), json!([o.goal.0, o.goal.1, o.goal.2]));
+                            obj.insert("new_growthcount".to_string(), json!(o.growthcount));
+                            obj.insert("new_movenonce".to_string(), json!(o.movenonce));
+                            obj.insert("state".to_string(), json!({
+                                "caught": true,
+                                "shrink": true,
+                                "ghost_caught": o.caught,
+                                "size": o.new_size,
+                                "newsize": o.new_size,
+                                "position": [o.position.0, o.position.1, o.position.2],
+                                "newspawn": [o.position.0, o.position.1, o.position.2],
+                                "goal": [o.goal.0, o.goal.1, o.goal.2],
+                                "newgoal": [o.goal.0, o.goal.1, o.goal.2],
+                                "growthcount": o.growthcount,
+                                "new_growthcount": o.growthcount,
+                                "movenonce": o.movenonce,
+                                "new_movenonce": o.movenonce,
+                                "ghost": ghost_json,
+                            }));
+                        }
                         if let Ok(md) = ghost_cache.get_or_generate(&o.seed, sz, dens, turb) {
                             if let Some(obj) = msg.as_object_mut() {
                                 if compact {
