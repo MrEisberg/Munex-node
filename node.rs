@@ -3372,8 +3372,33 @@ impl ConsensusEngine {
                 // its last_update_by_miner loop), not maze_id. Looking
                 // up by maze_id found the post-catch/snapshot row and
                 // rejected valid blocks on parent_pos_attested.
+                // MEMLEAK-1/sealing-collapse (issue #2: 402x
+                // parent_pos_attested mismatch): Python ties against
+                // _maze_base (agreed parent-height geometry), Rust tied
+                // against the LIVE row -- on the seed miners keep
+                // moving, so pos/nonce advance past the attested
+                // parent and every import false-rejects, seed falls
+                // into snapshot loop and stops sealing. Enforce the
+                // tie only when the local row IS the exact parent
+                // state (same seed/size/movenonce); a live-advanced or
+                // stale row skips, exactly like Python's no-agreed-
+                // geometry skip. Root/step/size checks above still
+                // enforce provenance.
                 let miner_key = entry.get("miner_id").and_then(Value::as_str).unwrap_or(mid);
-                if let Ok(Some(db_row)) = self.db.get_maze_by_id(miner_key) {
+                let parent_row = self
+                    .db
+                    .get_maze_by_id(miner_key)
+                    .ok()
+                    .flatten()
+                    .filter(|r| {
+                        r.seed == pseed
+                            && r.size == psize as i64
+                            && entry
+                                .get("parent_movenonce")
+                                .map(|v| value_as_i64(v) == r.movenonce)
+                                .unwrap_or(false)
+                    });
+                if let Some(db_row) = parent_row {
                     if let Some(ppa) = entry.get("parent_pos_attested").and_then(Value::as_array) {
                         let claimed: Vec<i64> = ppa.iter().map(value_as_i64).collect();
                         if claimed != vec![db_row.posx as i64, db_row.posy as i64, db_row.posz as i64] {
@@ -4582,17 +4607,25 @@ impl ConsensusEngine {
         }
         let fetched = self.db.get_maze_for_miner(miner_id, maze_id)?;
         if let Some(ref r) = fetched {
-            self.hot_mazes
-                .write()
-                .insert(r.maze_id.clone(), (r.clone(), false));
+            self.hot_insert_bounded(r.clone(), false);
         }
         Ok(fetched)
     }
 
+    /// MEMLEAK-1: bound hot_mazes. At cap, flush dirty rows to DB then
+    /// clear; DB remains source of truth, next access re-fetches.
+    fn hot_insert_bounded(&self, row: MazeRow, dirty: bool) {
+        if self.hot_mazes.read().len() >= 4096
+            && !self.hot_mazes.read().contains_key(&row.maze_id)
+        {
+            let _ = self.flush_hot_mazes();
+            self.clear_hot_mazes();
+        }
+        self.hot_mazes.write().insert(row.maze_id.clone(), (row, dirty));
+    }
+
     pub fn insert_hot_maze_for_test(&self, row: &MazeRow) {
-        self.hot_mazes
-            .write()
-            .insert(row.maze_id.clone(), (row.clone(), false));
+        self.hot_insert_bounded(row.clone(), false);
     }
 
     pub fn flush_hot_maze(&self, maze_id: &str) -> Result<(), String> {
@@ -4670,9 +4703,7 @@ impl ConsensusEngine {
         if repair.changed {
             row.updatedat = unix_now_f64();
             self.db.upsert_maze(row)?;
-            self.hot_mazes
-                .write()
-                .insert(row.maze_id.clone(), (row.clone(), false));
+            self.hot_insert_bounded(row.clone(), false);
             if repair.relocated {
                 static SELF_HEAL_LOG_COUNT: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
@@ -4786,9 +4817,7 @@ impl ConsensusEngine {
                 self.db.upsert_maze(&existing)?;
             }
             self.repair_row_persist(&mut existing)?;
-            self.hot_mazes
-                .write()
-                .insert(existing.maze_id.clone(), (existing.clone(), false));
+            self.hot_insert_bounded(existing.clone(), false);
             return Ok(existing);
         }
         let maze_id = effective_id.as_str();
@@ -4838,9 +4867,7 @@ impl ConsensusEngine {
             ghostz: None,
         };
         self.db.upsert_maze(&row)?;
-        self.hot_mazes
-            .write()
-            .insert(row.maze_id.clone(), (row.clone(), false));
+        self.hot_insert_bounded(row.clone(), false);
         Ok(row)
     }
 
@@ -4925,13 +4952,18 @@ impl ConsensusEngine {
         self.oscillating_mazes.lock().remove(&row.maze_id);
         self.ghost_cycle.lock().remove(&row.maze_id);
         self.r64_ghost_acc2.lock().remove(&row.maze_id);
-        info!(
+        // MEMLEAK-1: ~4000/hr log lines; sample 1/20.
+        static GHOST_LOG_CTR: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if GHOST_LOG_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 20 == 0 {
+            info!(
             "[GHOST SHRINK] {} caught -> size {}->{}, relocated to {:?}",
             &row.minerid[..row.minerid.len().min(16)],
             current_size,
             new_size,
             spawn
-        );
+            );
+        }
         Ok(Some(updated))
     }
 
@@ -5336,9 +5368,7 @@ impl ConsensusEngine {
                 },
             );
             self.db.upsert_maze(&row)?;
-            self.hot_mazes
-                .write()
-                .insert(row.maze_id.clone(), (row.clone(), false));
+            self.hot_insert_bounded(row.clone(), false);
             let ghost_json = row.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
             return Ok(MoveOutcome {
                 accepted: false,
@@ -5692,9 +5722,7 @@ impl ConsensusEngine {
 
         // Persist row BEFORE appending pending update (R30)
         self.db.upsert_maze(&row)?;
-        self.hot_mazes
-            .write()
-            .insert(row.maze_id.clone(), (row.clone(), false));
+        self.hot_insert_bounded(row.clone(), false);
         if let Some(ref upd) = catch_update {
             let upd_json = serde_json::to_string(upd).unwrap_or_else(|_| "{}".to_string());
             let _ = self
@@ -6258,9 +6286,7 @@ impl ConsensusEngine {
                     },
                 );
                 self.db.upsert_maze(&row)?;
-                self.hot_mazes
-                    .write()
-                    .insert(row.maze_id.clone(), (row.clone(), false));
+                self.hot_insert_bounded(row.clone(), false);
                 let ghost_json = row.ghost_tuple().map(|(x, y, z)| json!([x, y, z]));
                 wall_hit = Some(json!({
                     "type": "wall_hit",
@@ -6539,9 +6565,7 @@ impl ConsensusEngine {
             } else {
                 self.db.upsert_maze(&row)?;
             }
-            self.hot_mazes
-                .write()
-                .insert(row.maze_id.clone(), (row.clone(), false));
+            self.hot_insert_bounded(row.clone(), false);
         } else if accepted > 0 {
             self.pos_history
                 .lock()
@@ -6562,13 +6586,9 @@ impl ConsensusEngine {
             let flush_now = (row.movenonce.max(0) as u64) / 64 > prev_nonce / 64;
             if flush_now {
                 self.db.upsert_maze(&row)?;
-                self.hot_mazes
-                    .write()
-                    .insert(row.maze_id.clone(), (row.clone(), false));
+                self.hot_insert_bounded(row.clone(), false);
             } else {
-                self.hot_mazes
-                    .write()
-                    .insert(row.maze_id.clone(), (row.clone(), true));
+                self.hot_insert_bounded(row.clone(), true);
             }
         } else if wall_hit.is_none() {
             self.pos_history
@@ -6673,6 +6693,34 @@ impl ConsensusEngine {
         block_id: u64,
         active_miner_ids: &HashSet<String>,
     ) -> Vec<GhostTickOutcome> {
+        // MEMLEAK-1: per-maze advisory maps were never pruned; distinct
+        // maze_ids (rotations/reconnects) accumulated forever.
+        const ADVISORY_CAP: usize = 8192;
+        macro_rules! cap_map {
+            ($m:expr) => {{
+                let mut g = $m.lock();
+                if g.len() > ADVISORY_CAP { g.clear(); g.shrink_to_fit(); }
+            }};
+        }
+        cap_map!(self.pos_history);
+        cap_map!(self.oscillating_mazes);
+        cap_map!(self.ghost_cycle);
+        cap_map!(self.ghost_step_nonce);
+        cap_map!(self.r64_ghost_acc2);
+        cap_map!(self.ghost_wall_credit_nonce);
+        cap_map!(self.goal_flee_cooldown);
+        cap_map!(self.goal_prev_pos);
+        cap_map!(self.goal_recent);
+        cap_map!(self.sealed_walls);
+        cap_map!(self.maze_visited);
+        cap_map!(self.pending_pow);
+        {
+            let mut g = self.maze_locks.lock();
+            if g.len() > ADVISORY_CAP {
+                g.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+                g.shrink_to_fit();
+            }
+        }
         let _ = self.flush_hot_mazes();
         let mut eligible: Vec<MazeRow> = self
             .db
@@ -6822,9 +6870,7 @@ impl ConsensusEngine {
                 mz.updatedat = unix_now_f64();
             }
             let _ = self.db.upsert_maze(&mz);
-            self.hot_mazes
-                .write()
-                .insert(mz.maze_id.clone(), (mz.clone(), false));
+            self.hot_insert_bounded(mz.clone(), false);
             self.ghost_step_nonce.lock().insert(mz.maze_id.clone(), cur_nonce);
             let ghost_tuple = mz.ghost_tuple();
             outcomes.push(GhostTickOutcome {
@@ -6895,7 +6941,7 @@ impl ConsensusEngine {
         // Gather eligible connected miners with mazes > MIN_MAZE_SIZE (Flood46: defer cold giants)
         let _ = self.flush_hot_mazes();
         let eligible_mazes = self.db.get_eligible_mazes(block_id as i64)?;
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<LotteryCandidate> = Vec::new();
         let mut rows_by_maze: HashMap<String, MazeRow> = HashMap::new();
         for m in eligible_mazes {
             if !active_miner_ids.contains(&m.minerid) || m.size <= MIN_MAZE_SIZE as i64 {
@@ -6921,6 +6967,55 @@ impl ConsensusEngine {
         }
         if candidates.is_empty() {
             return Ok(None);
+        }
+
+        // MEMLEAK-1/sealing-collapse (issue #2: 88x lottery candidate
+        // size mismatch, rounds aborting): a candidate whose live size
+        // does not resolve from sealed history + this block's pending
+        // updates makes followers reject the block, and the R71 check
+        // aborted the whole round -- one stale candidate stalled
+        // sealing. Exclude such candidates BEFORE the draw (they
+        // rejoin once their pending update seals); winner is then
+        // always resolvable. A DB catch proof for the size also
+        // resolves it (attestation_proof is built from it below).
+        {
+            let probe = {
+                let q = self.pending_maze_updates.lock();
+                let all: Vec<PendingMazeUpdate> = q.iter().cloned().collect();
+                json!({
+                    "id": block_id,
+                    "maze_updates": serde_json::to_value(&all).unwrap_or_default(),
+                    "attestation_proof": [],
+                })
+            };
+            let mut kept: Vec<LotteryCandidate> = Vec::with_capacity(candidates.len());
+            for c in candidates.into_iter() {
+                let actual = self.resolve_actual_maze_size_expected(
+                    &c.maze_id, &probe, None, false, Some(c.size));
+                let resolvable = match actual {
+                    None => true,
+                    Some(a) if a == c.size => true,
+                    Some(_) => self
+                        .db
+                        .get_maze_proof_for_size(&c.maze_id, c.size)
+                        .ok()
+                        .flatten()
+                        .is_some(),
+                };
+                if resolvable {
+                    kept.push(c);
+                } else {
+                    warn!(
+                        "[SEAL] block {block_id}: excluding candidate {} size {} (verify actual {actual:?}) this round",
+                        c.maze_id, c.size
+                    );
+                    rows_by_maze.remove(&c.maze_id);
+                }
+            }
+            candidates = kept;
+            if candidates.is_empty() {
+                return Ok(None);
+            }
         }
 
         let order = compute_lottery_order(&prev_hash, block_id, stamped_ts as i64, &candidates)?;
@@ -8909,9 +9004,9 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -65536;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;
+             PRAGMA cache_size = -16384;
+             PRAGMA temp_store = FILE;
+             PRAGMA mmap_size = 67108864;
              PRAGMA busy_timeout = 30000;
              PRAGMA wal_autocheckpoint = 1000;
              PRAGMA journal_size_limit = 67108864;",
@@ -9374,7 +9469,7 @@ impl Database {
             let conn = self.conn.lock();
             let mut stmt = conn
                 .prepare(
-                    "SELECT proof FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
+                    "SELECT json_extract(proof, '$.maze_updates') FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
                      ORDER BY id DESC LIMIT 500",
                 )
                 .ok()?;
@@ -9387,10 +9482,8 @@ impl Database {
         };
         let mut map: HashMap<String, i64> = HashMap::new();
         for proof_raw in &raws {
-            let Ok(proof) = serde_json::from_str::<Value>(proof_raw) else {
-                continue;
-            };
-            let Some(updates) = proof.get("maze_updates").and_then(Value::as_array) else {
+            // MEMLEAK-1: proof_raw is only maze_updates (json_extract).
+            let Ok(updates) = serde_json::from_str::<Vec<Value>>(proof_raw) else {
                 continue;
             };
             for u in updates.iter().rev() {
@@ -9457,6 +9550,35 @@ impl Database {
             .as_ref()
             .map(|(id, _, _)| id + 1)
             .unwrap_or(0)
+    }
+
+    /// MEMLEAK-1: approx serialized size per block from stored text
+    /// lengths, without parsing proof JSON. Used to choose a
+    /// MSG_BLOCKS batch that fits the frame budget BEFORE serializing
+    /// (was: serialize 25 blocks ~12MB, trim, serialize again, trim;
+    /// 7.25GB serialized in the last hour of issue #2's log).
+    pub fn block_wire_lengths(
+        &self,
+        start_id: u64,
+        end_id: u64,
+        limit: usize,
+    ) -> Vec<usize> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT LENGTH(COALESCE(proof,'')) + LENGTH(COALESCE(miners,'')) \
+             + LENGTH(COALESCE(tx_hashes,'')) + LENGTH(COALESCE(hash,'')) \
+             + LENGTH(COALESCE(phash,'')) + 1024 \
+             FROM blocks WHERE id >= ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            params![start_id as i64, end_id as i64, limit as i64],
+            |row| row.get::<_, i64>(0),
+        ) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).map(|v| v.max(0) as usize).collect()
     }
 
     pub fn get_blocks_range(
@@ -11028,6 +11150,11 @@ impl Database {
             params![block_id, state_root, receipt_root, snapshot_data, created_at],
         )
         .map_err(|e| format!("put_state_snapshot failed: {e}"))?;
+        // MEMLEAK-1: snapshots were never pruned (one full-state row/block).
+        let _ = conn.execute(
+            "DELETE FROM state_snapshots WHERE block_id <= ?1 - 128",
+            params![block_id],
+        );
         Ok(())
     }
 
@@ -14391,7 +14518,7 @@ impl MazeCache {
             max_entries: max_entries.max(16),
             // Component labels make a size-40 maze ~320KB resident; an
             // entry-count cap alone (4096) could pin >1GB. 256MiB budget.
-            max_bytes: 256 * 1024 * 1024,
+            max_bytes: 64 * 1024 * 1024, // MEMLEAK-1: 256MiB pinned too much on 4GB seed
             inner: RwLock::new(CacheInner {
                 map: HashMap::with_capacity(max_entries.min(1024)),
                 bytes: 0,
@@ -14438,9 +14565,13 @@ impl MazeCache {
                 .map(|(k, (_, ts))| (*ts, k.clone()))
                 .collect();
             entries.sort_unstable_by_key(|(ts, _)| *ts);
+            // MEMLEAK-1: evict to 75% of budget so the collect+sort above
+            // amortises over many inserts, not once per insert at cap.
+            let byte_target = self.max_bytes.saturating_mul(3) / 4;
+            let entry_target = self.max_entries.saturating_mul(3) / 4;
             for (_, old_k) in entries {
-                if guard.map.len() < self.max_entries
-                    && guard.bytes.saturating_add(new_bytes) <= self.max_bytes { break; }
+                if guard.map.len() <= entry_target
+                    && guard.bytes.saturating_add(new_bytes) <= byte_target { break; }
                 if let Some((old, _)) = guard.map.remove(&old_k) {
                     guard.bytes = guard.bytes.saturating_sub(old.estimated_bytes());
                 }
@@ -14551,7 +14682,39 @@ impl MazeCache {
     pub fn clear(&self) {
         let mut guard = self.inner.write();
         guard.map.clear();
+        guard.map.shrink_to_fit();
+        guard.bytes = 0; // MEMLEAK-1: stale byte count broke eviction accounting
         guard.gc_samples.clear();
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.inner.read().bytes
+    }
+}
+
+#[cfg(test)]
+mod memleak_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_bytes_bounded_and_clear_resets() {
+        let cache = MazeCache::new(64);
+        for i in 0..400u32 {
+            let seed = format!("{i:064x}");
+            let _ = cache.get_or_generate(&seed, 20, 350_000, 100_000);
+        }
+        assert!(cache.len() <= 64, "entries {}", cache.len());
+        assert!(
+            cache.resident_bytes() <= 64 * 1024 * 1024,
+            "bytes {}",
+            cache.resident_bytes()
+        );
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.resident_bytes(), 0);
+        let _ = cache.get_or_generate(&format!("{:064x}", 999u32), 20, 350_000, 100_000);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.resident_bytes() > 0);
     }
 }
 
@@ -15387,6 +15550,10 @@ impl Mempool {
         balance: i64,
         miner_pubs: &[String],
     ) -> Result<String, String> {
+        // MEMLEAK-1: count cap alone allowed 10k x huge-data txs.
+        if serde_json::to_string(&tx).map(|t| t.len()).unwrap_or(usize::MAX) > 262_144 {
+            return Err("tx too large (>256KB)".to_string());
+        }
         let from_wallet = val_str(tx.get("from_wallet")).to_string();
         let to_wallet = val_str(tx.get("to_wallet")).to_string();
         let tx_type = {
@@ -15501,6 +15668,9 @@ impl Mempool {
         mut tx: Value,
         miner_pubs: &[String],
     ) -> Result<String, String> {
+        if serde_json::to_string(&tx).map(|t| t.len()).unwrap_or(usize::MAX) > 262_144 {
+            return Err("tx too large (>256KB)".to_string());
+        }
         let from_wallet = val_str(tx.get("from_wallet")).to_string();
         if !valid_wallet(&from_wallet) {
             return Err("invalid from_wallet".to_string());
@@ -15531,9 +15701,15 @@ impl Mempool {
         if guard.by_hash.len() >= self.max_size {
             return Err("Mempool full".to_string());
         }
-        guard
+        // MEMLEAK-1: remove orphaned by_hash entry on gossip replace.
+        if let Some(old_hash) = guard
             .by_sender_nonce
-            .insert((from_lower.clone(), nonce_u), tx_hash.clone());
+            .insert((from_lower.clone(), nonce_u), tx_hash.clone())
+        {
+            if old_hash != tx_hash {
+                guard.by_hash.remove(&old_hash);
+            }
+        }
         guard.by_hash.insert(
             tx_hash.clone(),
             MempoolEntry {
@@ -18261,6 +18437,10 @@ pub struct P2pManager {
     pending_history_reqs: Mutex<HashMap<String, PendingHistoryReq>>,
     pending_checkpoint_reqs: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     foreign_miners: RwLock<HashMap<String, ForeignMinerRecord>>,
+    // MEMLEAK-1: per-peer history/snapshot serve rate (issue #2:
+    // overlapping GET_BLOCKS + snapshot-every-block loops).
+    serve_rate: Mutex<HashMap<String, (f64, u32, u32)>>,
+    process_sem: Arc<Semaphore>, // MEMLEAK-1: bound in-flight handlers
     seen_regs: Mutex<HashSet<String>>,
     dht: RwLock<Option<Arc<crate::dht::DhtServer>>>,
 
@@ -18347,6 +18527,8 @@ impl P2pManager {
             pending_history_reqs: Mutex::new(HashMap::new()),
             pending_checkpoint_reqs: Mutex::new(HashMap::new()),
             foreign_miners: RwLock::new(HashMap::new()),
+            serve_rate: Mutex::new(HashMap::new()),
+            process_sem: Arc::new(Semaphore::new(128)),
             seen_regs: Mutex::new(HashSet::new()),
             dht: RwLock::new(None),
             future_blocks: Mutex::new(BTreeMap::new()),
@@ -19211,7 +19393,8 @@ impl P2pManager {
                 continue;
             }
             let msg_type = plaintext[0];
-            let data = plaintext[1..].to_vec();
+            let mut plaintext = plaintext;
+            let data = plaintext.split_off(1); // MEMLEAK-1: no copy
             self.metrics
                 .messages_received
                 .fetch_add(1, Ordering::Relaxed);
@@ -19220,10 +19403,21 @@ impl P2pManager {
                 .fetch_add(plaintext.len() as u64, Ordering::Relaxed);
             peer.touch();
 
-            // Dispatch concurrently so heavy block/snapshot verify never head-of-line blocks the reader
+            // Dispatch concurrently so heavy block/snapshot verify
+            // never head-of-line blocks the reader, but bounded:
+            // MEMLEAK-1 unbounded spawn per frame piled tasks each
+            // holding up to 64MB payloads behind slow handlers.
+            // Acquiring here backpressures the TCP reader instead.
+            let permit = match Arc::clone(&self.process_sem).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
             let this = Arc::clone(self);
             let peer_c = Arc::clone(&peer);
-            tokio::spawn(this.process_message(peer_c, msg_type, data));
+            tokio::spawn(async move {
+                let _permit = permit;
+                this.process_message(peer_c, msg_type, data).await;
+            });
         }
     }
 
@@ -19261,6 +19455,32 @@ impl P2pManager {
             return false;
         }
         peer.send_queue.enqueue(msg_type, payload)
+    }
+
+    /// MEMLEAK-1: serve-rate gate. kind 0 = GET_BLOCKS (30/10s/peer,
+    /// sync pipeline is 4 windows), kind 1 = GET_SNAPSHOT (3/60s/peer).
+    /// Excess requests are dropped; honest peers retry on their sync
+    /// timer. Map is capped and window-expired entries pruned.
+    fn serve_allowed(&self, peer_addr: &str, kind: u8) -> bool {
+        let now = unix_now_f64();
+        let (window, cap) = if kind == 0 { (10.0, 30u32) } else { (60.0, 3u32) };
+        let mut map = self.serve_rate.lock();
+        if map.len() > 4096 {
+            map.retain(|_, (start, _, _)| now - *start < 60.0);
+            if map.len() > 4096 {
+                map.clear();
+            }
+        }
+        let entry = map.entry(peer_addr.to_string()).or_insert((now, 0, 0));
+        if now - entry.0 >= window {
+            *entry = (now, 0, 0);
+        }
+        let count = if kind == 0 { &mut entry.1 } else { &mut entry.2 };
+        if *count >= cap {
+            return false;
+        }
+        *count += 1;
+        true
     }
 
     pub fn broadcast_message(&self, msg_type: u8, payload: Vec<u8>, exclude: Option<&str>) {
@@ -19502,6 +19722,10 @@ impl P2pManager {
                 }
             }
             MSG_GET_BLOCKS => {
+                if !self.serve_allowed(&peer.address, 0) {
+                    debug!("[P2P] GET_BLOCKS rate-limited for {}", peer.address);
+                    return;
+                }
                 if let Ok(req) = serde_json::from_slice::<Value>(&data) {
                     let start = req.get("start").and_then(Value::as_u64).unwrap_or(0);
                     let end = req
@@ -19722,6 +19946,10 @@ impl P2pManager {
                 }
             }
             MSG_GET_SNAPSHOT => {
+                if !self.serve_allowed(&peer.address, 1) {
+                    debug!("[Sync] GET_SNAPSHOT rate-limited for {}", peer.address);
+                    return;
+                }
                 let seed = Arc::clone(&self.seed);
                 let db = Arc::clone(&self.db);
                 let gh = self.consensus.genesis_hash();
@@ -19740,7 +19968,11 @@ impl P2pManager {
                 .await;
                 match res {
                     Ok(Ok(Some((tip_id, payload)))) => {
-                        let _ = self.send_message(&peer, MSG_SNAPSHOT, (*payload).clone());
+                        // MEMLEAK-1: enqueue the cached Arc directly,
+                        // no per-serve payload clone.
+                        let _ = peer
+                            .send_queue
+                            .enqueue_arc(MSG_SNAPSHOT, Arc::clone(&payload), false);
                         info!(
                             "[Sync] Served MSG_SNAPSHOT height={} ({} bytes) to {}",
                             tip_id,
@@ -21221,6 +21453,12 @@ impl P2pManager {
                 }
             }
         }
+        {
+            let mut fm = self.foreign_miners.write();
+            if fm.len() > 8192 && !fm.contains_key(miner_id) {
+                fm.clear();
+            }
+        }
         self.foreign_miners.write().insert(
             miner_id.to_string(),
             ForeignMinerRecord {
@@ -22536,7 +22774,7 @@ pub struct CachedSnapshot {
     pub height: u64,
     pub tip_hash: String,
     pub state_root: String,
-    pub payload_bytes: Arc<Vec<u8>>,
+    pub payload_bytes: Arc<[u8]>,
     pub built_at: f64,
 }
 
@@ -22979,12 +23217,9 @@ impl SeedManager {
         tip_block: Option<&Value>,
         genesis_hash: &str,
     ) {
-        *self.sealed_memo.write() = Some(SealedSnapshotMemo {
-            height,
-            tip_hash: tip_hash.clone(),
-            state_root: state_root.clone(),
-            snapshot: snapshot.clone(),
-        });
+        // MEMLEAK-1: memo held a second full snapshot Value beside the
+        // pre-serialized payload; only keep it when no payload is built.
+        let mut memo_needed = true;
         if let Some(tip) = tip_block {
             if !genesis_hash.is_empty() && genesis_hash.len() == 64 {
                 let resp = json!({
@@ -22998,14 +23233,25 @@ impl SeedManager {
                     if bytes.len() < P2P_MAX_MESSAGE_BYTES - SAFE_FRAME_HEADROOM {
                         *self.snapshot_cache.write() = Some(CachedSnapshot {
                             height,
-                            tip_hash,
-                            state_root,
-                            payload_bytes: Arc::new(bytes),
+                            tip_hash: tip_hash.clone(),
+                            state_root: state_root.clone(),
+                            payload_bytes: Arc::from(bytes.into_boxed_slice()),
                             built_at: unix_now_f64(),
                         });
+                        memo_needed = false;
                     }
                 }
             }
+        }
+        if memo_needed {
+            *self.sealed_memo.write() = Some(SealedSnapshotMemo {
+                height,
+                tip_hash,
+                state_root,
+                snapshot,
+            });
+        } else {
+            *self.sealed_memo.write() = None;
         }
     }
 
@@ -23029,7 +23275,7 @@ impl SeedManager {
         db: &Database,
         genesis_hash_fallback: &str,
         compute_root: F,
-    ) -> Result<Option<(u64, Arc<Vec<u8>>)>, String>
+    ) -> Result<Option<(u64, Arc<[u8]>)>, String>
     where
         F: Fn(&Value) -> Result<String, String>,
     {
@@ -23127,7 +23373,7 @@ impl SeedManager {
             return Ok(None);
         }
 
-        let arc_bytes = Arc::new(bytes);
+        let arc_bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
         *self.snapshot_cache.write() = Some(CachedSnapshot {
             height: tip_id,
             tip_hash,
@@ -23161,34 +23407,55 @@ impl SeedManager {
         }
 
         let clamped_end = max_end.min(start.saturating_add(SYNC_BATCH_BLOCKS as u64 - 1));
-        let mut blocks = db.get_blocks_range(start, clamped_end, SYNC_BATCH_BLOCKS)?;
+        let max_payload = 3_800_000usize.min(P2P_MAX_MESSAGE_BYTES - SAFE_FRAME_HEADROOM);
+        // MEMLEAK-1: choose batch size from stored-length estimates
+        // first (5% headroom), fetch only those blocks, serialize once.
+        // The old serialize-then-halve loop serialized up to 25MB per
+        // history request, 2-3x, for overlapping ranges (issue #2:
+        // 7.25GB serialized in one hour).
+        let lengths = db.block_wire_lengths(start, clamped_end, SYNC_BATCH_BLOCKS);
+        let mut take = 0usize;
+        let mut est = 64usize;
+        for len in &lengths {
+            let next = est.saturating_add(len.saturating_mul(105) / 100 + 64);
+            if take > 0 && next > max_payload {
+                break;
+            }
+            est = next;
+            take += 1;
+        }
+        let take = take.max(1);
+        let fetch_end = start.saturating_add(take as u64 - 1).min(clamped_end);
+        let mut blocks = db.get_blocks_range(start, fetch_end, take)?;
         if blocks.is_empty() {
             let empty = serde_json::to_vec(&json!({ "blocks": [] }))
                 .map_err(|e| format!("serialize empty blocks failed: {e}"))?;
             return Ok((empty, 0));
         }
-
-        let max_payload = 3_800_000usize.min(P2P_MAX_MESSAGE_BYTES - SAFE_FRAME_HEADROOM);
-        loop {
-            let payload = serde_json::to_vec(&json!({ "blocks": &blocks }))
-                .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
-            if payload.len() <= max_payload || blocks.len() <= 1 {
-                let count = blocks.len();
-                return Ok((payload, count));
-            }
-            // Dynamically trim batch to stay strictly inside frame cap.
-            let next_len = (blocks.len() / 2).max(1);
-            warn!(
-                "[Seed] MSG_BLOCKS [{}, {}] ({} blocks) = {} bytes > budget {}; trimming to {} blocks",
-                start,
-                clamped_end,
-                blocks.len(),
-                payload.len(),
-                max_payload,
-                next_len
-            );
-            blocks.truncate(next_len);
+        let payload = serde_json::to_vec(&json!({ "blocks": &blocks }))
+            .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
+        if payload.len() <= max_payload || blocks.len() <= 1 {
+            let count = blocks.len();
+            return Ok((payload, count));
         }
+        // Estimate undershot (rare): trim by ratio, serialize once more.
+        let keep = ((blocks.len() as u128 * max_payload as u128)
+            / payload.len() as u128)
+            .max(1) as usize;
+        warn!(
+            "[Seed] MSG_BLOCKS [{}, {}] ({} blocks) = {} bytes > budget {}; trimming to {} blocks",
+            start,
+            clamped_end,
+            blocks.len(),
+            payload.len(),
+            max_payload,
+            keep
+        );
+        blocks.truncate(keep);
+        let payload = serde_json::to_vec(&json!({ "blocks": &blocks }))
+            .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
+        let count = blocks.len();
+        Ok((payload, count))
     }
 
     // --- Registry Announce & Discovery -------------------------------------
@@ -32333,8 +32600,63 @@ use crate::state::StateEngine;
 use crate::types::{CHAIN_ID, VERSION};
 use crate::ws_server::{run_ws_server, WsAppState};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// MEMLEAK-1: glibc arena retention. Tokio+rayon threads each grew an
+// arena holding freed snapshot/proof/maze churn; RSS+swap hit 8GB in
+// <1h on the seed while retained structures were capped. Bound arenas,
+// lower trim/mmap thresholds so freed blocks return to the OS, and
+// trim periodically. No new dependency: direct glibc FFI, Linux only.
+#[cfg(target_os = "linux")]
+fn memleak_allocator_tune() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_TRIM_THRESHOLD: i32 = -5;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    unsafe {
+        mallopt(M_ARENA_MAX, 2);
+        mallopt(M_TRIM_THRESHOLD, 65_536);
+        mallopt(M_MMAP_THRESHOLD, 65_536);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn memleak_allocator_tune() {}
+
+#[cfg(target_os = "linux")]
+fn memleak_trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe { malloc_trim(0); }
+}
+#[cfg(not(target_os = "linux"))]
+fn memleak_trim() {}
+
+fn memleak_rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|kb| kb / 1024)
+        .unwrap_or(0)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    memleak_allocator_tune();
+    let workers = num_cpus::get().clamp(2, 8);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(64) // MEMLEAK-1: was default 512
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let args = CliArgs::parse();
 
     // Always print the exact 27-line ANSI splash banner first.
@@ -32397,7 +32719,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state_engine = Arc::new(StateEngine::new(Arc::clone(&db)));
-    let maze_cache = Arc::new(MazeCache::new(4096));
+    let maze_cache = Arc::new(MazeCache::new(1024)); // MEMLEAK-1
     let mempool = Arc::new(Mempool::new(
         config.mempool.max_size,
         config.mempool.expiry,
@@ -32550,6 +32872,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             error!("[API] server stopped with error: {e}");
         }
     });
+
+    // MEMLEAK-1: return freed churn to OS + RSS visibility every 60s.
+    {
+        let mem_cache = Arc::clone(&maze_cache);
+        let mem_mempool = Arc::clone(&mempool);
+        let mut mem_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        let pruned = mem_mempool.prune_expired(now);
+                        memleak_trim();
+                        info!(
+                            "[MEM] rss_mb={} maze_cache_entries={} maze_cache_mb={} mempool_pruned={}",
+                            memleak_rss_mb(),
+                            mem_cache.len(),
+                            mem_cache.resident_bytes() / (1024 * 1024),
+                            pruned
+                        );
+                    }
+                    _ = mem_shutdown.changed() => break,
+                }
+            }
+        });
+    }
 
     // Ghost-chase tick loop (bounded Flood46 round-robin).
     let ghost_consensus = Arc::clone(&consensus);
