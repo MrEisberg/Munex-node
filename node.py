@@ -475,6 +475,28 @@ def load_config():
                     cfg[k].update(v)
                 else:
                     cfg[k] = v
+            # FEE-QUOTE-1 config conflict: fee/gas protocol values are
+            # hardcoded (GAS_PRICE=1, intrinsic 21000, SVF schedule).
+            # Stale config.yaml keys from older builds are ignored by
+            # every fee path and by the genesis record; say so loudly
+            # instead of silently running different-looking config.
+            if isinstance(loaded, dict):
+                for _section, _keys in (
+                        ('vm', ('gas_price', 'gas_limit_default',
+                                'max_block_gas', 'max_block_txs',
+                                'max_bytecode')),
+                        ('fees', ('min_fee', 'token_creation_multiplier',
+                                  'max_fee', 'fee_per_byte'))):
+                    _sec = loaded.get(_section)
+                    if isinstance(_sec, dict):
+                        for _key in _keys:
+                            if _key in _sec:
+                                logger.warning(
+                                    f"[CONFIG] {_section}.{_key}={_sec[_key]!r} "
+                                    f"in {CONFIG_PATH} is ignored: fee/gas "
+                                    f"values are hardcoded protocol constants "
+                                    f"(gas_price=1, plain send/burn fee=21000); "
+                                    f"remove the key to silence this.")
             _node_loaded = loaded.get('node') if isinstance(loaded, dict) else None
             if isinstance(_node_loaded, dict):
                 _migrated = []
@@ -47194,6 +47216,11 @@ class MicroCoreNode:
                     return
 
         elif msg_type == "get_fee":
+            # FEE-QUOTE-1: min_fee = plain send/burn intrinsic gas
+            # (21000 x GAS_PRICE). Token-transfer typical fee (1265)
+            # is a separate SVF schedule, quoted separately so no
+            # client can confuse the two (Rust quoted 1265 as min_fee
+            # and web send/burn was rejected fee-too-low).
             min_fee = quote_transfer_fee(self.mempool.size())
             token_fee = quote_token_creation_fee(self.mempool.size())
             await ws.send_json({
@@ -47201,7 +47228,9 @@ class MicroCoreNode:
                 "min_fee": min_fee,
                 "base_fee": SVF_FEE_BASE,
                 "mempool_size": self.mempool.size(),
-                "token_creation_fee": token_fee
+                "token_creation_fee": token_fee,
+                "token_transfer_fee": quote_token_transfer_fee(),
+                "gas_price": int(GAS_PRICE)
             })
 
         elif msg_type == "send_tx":

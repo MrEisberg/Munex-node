@@ -27988,7 +27988,8 @@ use crate::mempool::{
 use crate::p2p::{miner_outbound_channel, HealthTracker, MinerHub, MinerOutbound, MinerOutboundReceiver, P2pManager};
 use crate::seed::SeedManager;
 use crate::types::{
-    MazeRow, MinerRow, CHAIN_ID, GAS_LIMIT_DEFAULT, GAS_PRICE, MAX_BLOCK_GAS, SUBS, VERSION,
+    MazeRow, MinerRow, CHAIN_ID, GAS_BASE_COST, GAS_LIMIT_DEFAULT, GAS_PRICE, MAX_BLOCK_GAS, SUBS,
+    VERSION,
 };
 use crate::vm::compute_contract_address;
 
@@ -30601,15 +30602,23 @@ async fn handle_miner_ws(
             }
 
             "get_fee" => {
-                let typical_transfer_fee = SVF_FEE_BASE + 265;
+                // FEE-QUOTE-1: min_fee is the plain MCX send/burn quote
+                // (intrinsic gas x default gas price), exact Python
+                // quote_transfer_fee. The SVF token-transfer typical fee
+                // (1000 + 200 + 65 = 1265) is a different schedule and
+                // must never be quoted as min_fee: web send/burn used it
+                // and admission rejected fee 1265 < 21000.
+                let min_fee = GAS_BASE_COST.saturating_mul(GAS_PRICE);
+                let token_transfer_fee = SVF_FEE_BASE + 265;
                 send_val(
                     &out_tx,
                     &json!({
                         "type": "fee_info",
-                        "min_fee": typical_transfer_fee,
+                        "min_fee": min_fee,
                         "base_fee": SVF_FEE_BASE,
                         "mempool_size": state.mempool.len(),
                         "token_creation_fee": SVF_FEE_CREATE,
+                        "token_transfer_fee": token_transfer_fee,
                         "gas_price": GAS_PRICE,
                     }),
                 );
