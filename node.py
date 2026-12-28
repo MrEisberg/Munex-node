@@ -541,6 +541,26 @@ EXTERNAL_PORT = CONFIG['node'].get('external_port', P2P_PORT)
 BIND_IP = CONFIG['node'].get('bind_ip', '0.0.0.0')
 RPC_BIND_IP = CONFIG['node'].get('rpc_bind_ip', DEFAULT_CONFIG['node']['rpc_bind_ip'])
 BLOCK_TIME = 50
+# RACE-ALONE-1 (Xaver 2026-12-29): consensus activation. From this height
+# verify enforces (a) min spacing vs parent and (b) winner/wallet rotation:
+# the same winner maze or reward wallet may not win consecutive blocks
+# unless 150s passed since parent ts (liveness if truly alone). Spacing
+# alone cannot stop front-running; rotation caps a 1-miner node at every
+# other height. Historical blocks below activation are untouched.
+RACE1_ACTIVATION_HEIGHT = 13500
+RACE1_MIN_SPACING = 45
+RACE1_ROTATION_GAP = 150
+def _race1_ok(height, ts, parent_ts, winner, parent_winner, wallet, parent_wallet):
+    if height < RACE1_ACTIVATION_HEIGHT or parent_ts is None:
+        return True
+    if ts < parent_ts + RACE1_MIN_SPACING:
+        return False
+    if ts - parent_ts <= RACE1_ROTATION_GAP:
+        if winner and parent_winner and str(winner)==str(parent_winner):
+            return False
+        if wallet and parent_wallet and str(wallet).lower()==str(parent_wallet).lower():
+            return False
+    return True
 # : consensus timestamp skew allowance.
 # written into the genesis consensus record and must not change for an
 # health stays an operator/relay concern, never a validity predicate.
@@ -1486,7 +1506,7 @@ SNAPSHOT_ATTEMPT_TIMEOUT = 90  # FAST-SYNC-1: was 180; bounded, then pipelined b
 FAST_SYNC_WINDOWS = 4  # FAST-SYNC-1: chunk windows in flight (4x50=200 blocks)
 FAST_SYNC_BUFFER_BLOCKS = 250
 FAST_SYNC_LOOKAHEAD_BLOCKS = 4
-FAST_SYNC_WINDOW_TTL_S = 180.0  # SYNC-SLOW-2: was 20s; slow-node verify >20s/block re-requested same window, duplicate imports queued 2634s (debug.log 2026-12-28)
+FAST_SYNC_WINDOW_TTL_S = 20.0
 SEAL_LIVENESS_NO_PROGRESS_S = 600.0  # FAST-SYNC-1: was 180 inline
 SNAPSHOT_PREWARM_TIMEOUT = 20
 SNAPSHOT_TIP_VERIFY_TIMEOUT = 60
@@ -30282,6 +30302,12 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
+            # RACE-ALONE-1 producer filter: parent winner sits out.
+            if block_id >= RACE1_ACTIVATION_HEIGHT and len(candidate_rows) > 1:
+                _par = await self.block_repo.get_by_id(block_id - 1)
+                _pmaze = str(((_par or {}).get("maze_attestation") or {}).get("maze_id") or "")
+                if _pmaze:
+                    candidate_rows = [r for r in candidate_rows if str(r.get("maze_id","")).lower() != _pmaze.lower()]
             self._produce_stage = "candidates"
             self._produce_stage_at = time.monotonic()
             logger.info(f"[SEAL-TIMING] block {block_id} candidates={len(candidate_rows)} scan_ms={(time.monotonic() - _seal_t0) * 1000:.1f}")
@@ -31943,20 +31969,9 @@ class PoSWConsensus:
                 # a second.
                 _r34_pl0 = time.monotonic()
                 try:
-                    # SYNC-SLOW-2: cap ghost work while behind the
-                    # peer tip too (705 ticks, median 1.7 s, on a
-                    # 0-miner node that could not seal anyway).
-                    _behind = False
-                    try:
-                        _hw = int(getattr(self.node, "_peer_high_water", 0) or 0)
-                        _hw_ts = float(getattr(self.node, "_peer_high_water_ts", 0.0) or 0.0)
-                        _behind = bool(_hw and time.time() - _hw_ts < 300.0
-                                       and _hw - int(self.node.height) > 2)
-                    except Exception:
-                        _behind = False
                     await self._shrink_and_ghost_chase(
                         self.node.height,
-                        max_mazes=(4 if (_behind or self._seal_priority_active() or (getattr(self, "_heal_announced", False) and getattr(self, "_heal_height", None) == int(self.node.height))) else None))
+                        max_mazes=(4 if (self._seal_priority_active() or (getattr(self, "_heal_announced", False) and getattr(self, "_heal_height", None) == int(self.node.height))) else None))
                 except Exception as e:
                     logger.error(f"[PoSW] Shrink/ghost error: {e}")
                 _r34_pl1 = time.monotonic() - _r34_pl0
@@ -33588,17 +33603,6 @@ class P2PNode:
             pass
         return claimed
 
-    def _sync_behind_gap(self) -> int:
-        """SYNC-SLOW-2: fresh peer-high-water minus local height."""
-        try:
-            _hw = int(getattr(self.node, "_peer_high_water", 0) or 0)
-            _ts = float(getattr(self.node, "_peer_high_water_ts", 0.0) or 0.0)
-            if _hw and time.time() - _ts < 300.0:
-                return max(0, _hw - int(self.node.height))
-        except Exception:
-            pass
-        return 0
-
     async def _process_message_safe(self, peer: EncryptedPeer, msg_type: int, data: bytes):
         """R31 (F10): guard for a dispatched _process_message
         task. An exception must be logged, never silently dropped
@@ -33751,14 +33755,6 @@ class P2PNode:
                     # (the R34 epoch stall showed replies arriving
                     # while the import lock was held, with no line).
                     _r35_ids = [int(b.get("id", -1)) for b in blocks if isinstance(b, dict)]
-                    # SYNC-SLOW-2: this window answered; stop
-                    # re-requesting it while it imports.
-                    try:
-                        _fs = getattr(self, "_fast_sync_inflight", None)
-                        if _fs and _r35_ids:
-                            _fs.pop(min(_r35_ids), None)
-                    except Exception:
-                        pass
                     logger.info(f"[R35] MSG_BLOCKS from {peer.address}: {len(blocks)} blocks ids={_r35_ids} received; importing")
                     _r66_h_before = int(getattr(self.node, "height", 0) or 0)
                     if hist_fut is not None:
@@ -34042,14 +34038,6 @@ class P2PNode:
                     logger.info(f"[P2P] Unverified unban request for miner {str(req.get('miner_id'))[:16]} from peer {peer.address} - ignored (ban/unban is local-only)")
                 except Exception as e:
                     logger.debug(f"[P2P] MSG_UNBAN parse error from {peer.address}: {e}")
-            elif msg_type in (MSG_NEW_MOVE, MSG_MAZE_REG) and self._sync_behind_gap() > 2:
-                # SYNC-SLOW-2: while behind the peer tip, foreign
-                # move/reg gossip is pure CPU theft from verify
-                # (debug.log: 11,234 move-gossip skips, 3,039 foreign
-                # reg rows, 6,187 rate-limit drops on a node with
-                # 0 local miners). Sealed maze_updates/maze_state
-                # remain authoritative; gossip resumes at the tip.
-                return
             elif msg_type == MSG_NEW_MOVE:
                 # MOVE-GOSSIP-UX-ONLY: under this gossip never feeds
                 # never sent, and stale followers catch up in one message.
@@ -34346,12 +34334,7 @@ class P2PNode:
             # offence (a burst during catch-up is normal).
             # Drop quietly; charging it banned good peers
             # after 3 excesses.
-            # SYNC-SLOW-2: sample the log (6,187 lines in debug.log);
-            # the drop itself is unchanged.
-            _rl_n = getattr(self, "_rl_log_count", 0) + 1
-            self._rl_log_count = _rl_n
-            if _rl_n % 100 == 1:
-                logger.debug(f"[P2P] Rate limit exceeded: {addr} msg_type={msg_type} (sampled 1/100)")
+            logger.debug(f"[P2P] Rate limit exceeded: {addr} msg_type={msg_type}")
             return False
 
         self.peer_message_counts[addr][msg_type].append(now)
@@ -38045,65 +38028,36 @@ class MicroCoreNode:
             _upto = int(upto_id)
         except (TypeError, ValueError):
             return None
-        # SYNC-SLOW-2 (debug.log 2026-12-28, Termux node): this walk
-        # used to SELECT the full proof of up to 500 blocks (~360 KB
-        # each) and json-parse them on EVERY call, and verify calls
-        # it per maze update (~60/block) -- median verify 93.0 s/block
-        # vs a 50 s block interval, so the node fell behind forever
-        # (12465 -> 12506 in 96 min, peer +90). Now: one incremental
-        # cache keyed by upto_id. First call at a height scans the
-        # newest 500 blocks' maze_updates only (json_extract, never
-        # the whole proof); later heights scan only the blocks added
-        # since. Entries expire once their block is >500 behind
-        # upto_id, exactly the old walk bound. Same returned size:
-        # newest sealed update for the maze below upto_id.
         try:
-            _cache = getattr(self, "_proven_size_cache", None)
-            if _cache is None or _cache[0] > _upto or _upto - _cache[0] > 500:
-                _lo, _map = max(0, _upto - 500), {}
+            if self.db.db_type == "sqlite":
+                _rows = await self.db.fetch(
+                    "SELECT id, proof FROM blocks WHERE id < ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 500",
+                    _upto)
             else:
-                _lo, _map = _cache[0], dict(_cache[1])
-            if _lo < _upto:
-                if self.db.db_type == "sqlite":
-                    _rows = await self.db.fetch(
-                        "SELECT id, json_extract(proof, '$.maze_updates') AS mu "
-                        "FROM blocks WHERE id >= ? AND id < ? AND proof IS NOT NULL "
-                        "ORDER BY id DESC", _lo, _upto)
-                else:
-                    _rows = await self.db.fetch(
-                        "SELECT id, (proof::jsonb -> 'maze_updates')::text AS mu "
-                        "FROM blocks WHERE id >= $1 AND id < $2 AND proof IS NOT NULL "
-                        "ORDER BY id DESC", _lo, _upto)
-                def _merge(rows=_rows, mp=_map):
-                    _seen = set()
-                    for _r in (rows or []):
-                        try:
-                            _bid = int(_r.get("id"))
-                            _mu = _r.get("mu")
-                            if isinstance(_mu, str):
-                                _mu = json.loads(_mu or "[]")
-                        except Exception:
-                            continue
-                        for _u in reversed(list(_mu or [])):
-                            if not isinstance(_u, dict):
-                                continue
-                            _sz = _valid_maze_size(_u.get("new_size"))
-                            if _sz is None:
-                                continue
-                            for _k in (_u.get("maze_id"), _u.get("miner_id")):
-                                # newest in this scan wins, overwriting
-                                # the incremental cache's older entry
-                                if _k and str(_k) not in _seen:
-                                    _seen.add(str(_k))
-                                    mp[str(_k)] = (_sz, _bid)
-                    return mp
-                _map = await _cpu(_merge)
-            _map = {k: v for k, v in _map.items() if _upto - v[1] <= 500}
-            self._proven_size_cache = (_upto, _map)
-            _hit = _map.get(_mid)
-            return _hit[0] if _hit else None
+                _rows = await self.db.fetch(
+                    "SELECT id, proof FROM blocks WHERE id < $1 AND proof IS NOT NULL ORDER BY id DESC LIMIT 500",
+                    _upto)
         except Exception:
             return None
+        for _r in (_rows or []):
+            try:
+                _rp = _r.get("proof")
+                if isinstance(_rp, str):
+                    _rp = json.loads(_rp or "{}")
+                if not isinstance(_rp, dict):
+                    continue
+            except Exception:
+                continue
+            for _u in reversed(list(_rp.get("maze_updates") or [])):
+                if not isinstance(_u, dict):
+                    continue
+                _um = str(_u.get("maze_id") or _u.get("miner_id") or "")
+                if _um != _mid:
+                    continue
+                _sz = _valid_maze_size(_u.get("new_size"))
+                if _sz is not None:
+                    return _sz
+        return None
 
     @staticmethod
     def _proven_parent_entry(entry, maze_id, miner_id, parent_mazeroot, parent_size):
@@ -39849,6 +39803,14 @@ class MicroCoreNode:
                 if not _block_timestamp_ok(block_ts, _anc):
                     logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)})")
                     return False
+                # RACE-ALONE-1
+                _par = await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None
+                if _par and not _race1_ok(_bid_v, float(block_ts), float(_par.get('ts') or 0) or None,
+                        block.get('winner') or (block.get('miners') or [None])[0],
+                        _par.get('winner') or (_par.get('miners') or [None])[0],
+                        block.get('reward_wallet'), _par.get('reward_wallet')):
+                    logger.warning(f"[Verify] Block {block['id']} RACE-ALONE-1 spacing/rotation violation")
+                    return False
 
         winner = block.get('winner') or (block.get('miners') or [None])[0]
         att = block.get("maze_attestation") or {}
@@ -40124,21 +40086,16 @@ class MicroCoreNode:
             # one was rejected forever. Sealed provenance (proven
             # walk / snapshot attestation) is the prior size that
             # counts, exactly as R28 resolver treats it.
+            try:
+                _proven_prior = await self._proven_update_size(_maze_key, int(block.get("id", 0)), _proven_base if _reorg_mode else None)
+            except Exception:
+                _proven_prior = None
+            if _valid_maze_size(_proven_prior) is not None:
+                _prior_size = max(_prior_size, int(_proven_prior))
             if isinstance(_snap_att, dict):
                 _sv = _snap_att.get(_maze_key, _snap_att.get(str(_maze_key).lower()))
                 if _valid_maze_size(_sv) is not None:
                     _prior_size = max(_prior_size, int(_sv))
-            # SYNC-SLOW-2: _prior_size is only read by the nonce-less
-            # growth check below; a catch-proven update never needs
-            # the proven walk. It ran unconditionally per update
-            # (~60x/block) before.
-            if update.get("caught_at_nonce") is None and new_size > _prior_size:
-                try:
-                    _proven_prior = await self._proven_update_size(_maze_key, int(block.get("id", 0)), _proven_base if _reorg_mode else None)
-                except Exception:
-                    _proven_prior = None
-                if _valid_maze_size(_proven_prior) is not None:
-                    _prior_size = max(_prior_size, int(_proven_prior))
             if new_size > _prior_size and update.get("caught_at_nonce") is None:
                 # PARENT-ROOT-1b: same-block catch-proven growth
                 # (live 11192 shrink-last 16->15, sealed prior 14).
@@ -41267,43 +41224,19 @@ class MicroCoreNode:
             logger.warning(f"[R35] import pre-warm failed ({_e}) — verify will generate in-process")
         _ids = [int(_b.get("id", -1)) for _b in (blocks_data or []) if isinstance(_b, dict)]
         _what = f"import_blocks ids={_ids}"
-        # SYNC-SLOW-2: drop stale/duplicate batches BEFORE the lock.
-        # debug.log: the same window re-delivered every sync cycle
-        # queued FIFO behind verify; one batch acquired the lock
-        # after 2634 s, already below the tip. A batch whose newest
-        # block is below the tip can only re-check present blocks;
-        # an identical batch already queued/in flight is a duplicate
-        # delivery. Fork batches at/above the tip are untouched.
-        if _ids and max(_ids) < int(self.height):
-            return None
-        _sig = tuple(sorted((int(_b.get("id", -1)), str(_b.get("hash", "")))
-                             for _b in (blocks_data or []) if isinstance(_b, dict)))
-        _inflight = getattr(self, "_import_inflight_sigs", None)
-        if _inflight is None:
-            _inflight = self._import_inflight_sigs = set()
-        if _sig in _inflight:
-            return None
-        _inflight.add(_sig)
+        # R31 (F10): single-flight import lock. Concurrent
+        # deliveries of the same block collapse into one
+        # verify+append; the inner implementation is unchanged.
+        await self._acquire_import_lock(_what)
         try:
-            # R31 (F10): single-flight import lock. Concurrent
-            # deliveries of the same block collapse into one
-            # verify+append; the inner implementation is unchanged.
-            # SYNC-SLOW-2: stale_below like receive_block -- if the
-            # tip passes this whole batch while it waits, abandon it
-            # instead of holding the lock for present blocks.
-            if not await self._acquire_import_lock(_what, stale_below=(max(_ids) if _ids else None)):
-                return None
-            try:
-                return await asyncio.wait_for(self._import_blocks_inner(blocks_data), timeout=180)
-            except asyncio.TimeoutError:
-                self._last_import_reject = (int(self.height), "import timeout 180s", time.time())
-                logger.error(f"[IMPORT] {_what} timed out after 180s - lock released, snapshot rescue next sync")
-                return None
-            finally:
-                self._import_lock_holder = None
-                self._import_lock.release()
+            return await asyncio.wait_for(self._import_blocks_inner(blocks_data), timeout=180)
+        except asyncio.TimeoutError:
+            self._last_import_reject = (int(self.height), "import timeout 180s", time.time())
+            logger.error(f"[IMPORT] {_what} timed out after 180s - lock released, snapshot rescue next sync")
+            return None
         finally:
-            _inflight.discard(_sig)
+            self._import_lock_holder = None
+            self._import_lock.release()
 
     def _log_import_skip(self, bid, reason, msg):
         """R50 (noise-1): log an IMPORT skip line once per (block,
@@ -44017,6 +43950,17 @@ class MicroCoreNode:
             if not await self.consensus._r50_validate_row_snapshot(_row, _mid, _maze):
                 logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row snapshot invalid (regen/root/bounds)")
                 return
+            # FOREIGN-CAP-1: gossip row size is a claim by the host node.
+            # Cap candidate size at catch-proven size (floor MIN) so
+            # unproven growth never counts in the draw.
+            try:
+                _proven = await self.consensus._proven_update_size(_maze, int(getattr(self.consensus, 'height', 0) or 0) + 1)
+                _cap = max(MIN_MAZE_SIZE, int(_proven)) if _proven else MIN_MAZE_SIZE
+                if int(_row.get('size') or 0) > _cap:
+                    logger.info(f"[FOREIGN-CAP-1] {_mid[:16]} claimed size {_row.get('size')} capped to proven {_cap}")
+                    _row = dict(_row); _row['size'] = _cap
+            except Exception:
+                _row = dict(_row); _row['size'] = MIN_MAZE_SIZE
             if _mid in self.miner_websockets:
                 logger.debug(f"[R50-REG-1] reject {_mid[:16]}: miner connected here")
                 return

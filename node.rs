@@ -2144,7 +2144,8 @@ use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, 
 use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
-    CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
+    race1_ok, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
+    RACE1_ACTIVATION_HEIGHT,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -3502,6 +3503,19 @@ impl ConsensusEngine {
                 "block {block_id}: ts {block_ts} outside median window (M={})",
                 median_ancestor_timestamp(&anc_ts)
             ));
+        }
+        // RACE-ALONE-1
+        if block_id >= RACE1_ACTIVATION_HEIGHT {
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
+                let pts = parent.get("ts").and_then(Value::as_f64);
+                let pw = parent.get("winner").and_then(Value::as_str).unwrap_or("");
+                let bw = block.get("winner").and_then(Value::as_str).unwrap_or("");
+                let bwal = block.get("reward_wallet").and_then(Value::as_str).unwrap_or("");
+                let pwal = parent.get("reward_wallet").and_then(Value::as_str).unwrap_or("");
+                if !race1_ok(block_id, block_ts, pts, bw, pw, bwal, pwal) {
+                    return Err(format!("block {block_id}: RACE-ALONE-1 spacing/rotation violation"));
+                }
+            }
         }
 
         // Attestation & key binding
@@ -7093,6 +7107,17 @@ impl ConsensusEngine {
             }
         }
 
+        // RACE-ALONE-1 producer filter: parent winner sits out this
+        // round after activation (unless alone past rotation gap).
+        if block_id >= RACE1_ACTIVATION_HEIGHT && candidates.len() > 1 {
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
+                let pmaze = parent.get("maze_attestation").and_then(|a| a.get("maze_id")).and_then(Value::as_str).unwrap_or("").to_string();
+                if !pmaze.is_empty() {
+                    candidates.retain(|c| !c.maze_id.eq_ignore_ascii_case(&pmaze));
+                }
+            }
+            if candidates.is_empty() { return Ok(None); }
+        }
         let order = compute_lottery_order(&prev_hash, block_id, stamped_ts as i64, &candidates)?;
         let winner_cand = &order[0];
         let winner_row = rows_by_maze
@@ -21528,7 +21553,7 @@ impl P2pManager {
         let Some(row_val) = obj.get("row") else {
             return;
         };
-        let Ok(row) = serde_json::from_value::<crate::types::MazeRow>(row_val.clone()) else {
+        let Ok(mut row) = serde_json::from_value::<crate::types::MazeRow>(row_val.clone()) else {
             return;
         };
         let dedup_key = format!(
@@ -21588,6 +21613,15 @@ impl P2pManager {
         mrow.node_id = host_id.to_string();
         mrow.block_signing_pub = Some(bsp.to_string());
         let _ = self.db.upsert_miner(&mrow);
+        // FOREIGN-CAP-1: cap gossip-claimed size at catch-proven size.
+        {
+            let proven = self.db.get_maze_proof(maze_id).ok().flatten().map(|p| p.new_size).unwrap_or(0);
+            let cap = proven.max(MIN_MAZE_SIZE as i64);
+            if row.size > cap {
+                info!("[FOREIGN-CAP-1] {} claimed size {} capped to proven {}", &miner_id[..miner_id.len().min(16)], row.size, cap);
+                row.size = cap;
+            }
+        }
         let _ = self.db.upsert_maze(&row);
         if let Some(catch_obj) = obj.get("catch").filter(|v| v.is_object()) {
             if catch_obj.get("caught_at_nonce").is_some() {
@@ -27014,6 +27048,21 @@ pub const BLOCK_PROOF_KEYS: [&str; 15] = [
 ];
 
 pub const BLOCK_TIME: u64 = 50;
+// RACE-ALONE-1 (Xaver 2026-12-29): see node.py. Activation-height
+// consensus: min spacing vs parent + winner/wallet rotation.
+pub const RACE1_ACTIVATION_HEIGHT: u64 = 13500;
+pub const RACE1_MIN_SPACING: f64 = 45.0;
+pub const RACE1_ROTATION_GAP: f64 = 150.0;
+pub fn race1_ok(height: u64, ts: f64, parent_ts: Option<f64>, winner: &str, parent_winner: &str, wallet: &str, parent_wallet: &str) -> bool {
+    if height < RACE1_ACTIVATION_HEIGHT { return true; }
+    let Some(pts) = parent_ts else { return true; };
+    if ts < pts + RACE1_MIN_SPACING { return false; }
+    if ts - pts <= RACE1_ROTATION_GAP {
+        if !winner.is_empty() && winner == parent_winner { return false; }
+        if !wallet.is_empty() && wallet.eq_ignore_ascii_case(parent_wallet) { return false; }
+    }
+    true
+}
 pub const BLOCK_FUTURE_SKEW: u64 = 600;
 pub const BLOCK_MAX_FORWARD_GAP: u64 = 30 * 24 * 3600;
 pub const BLOCK_TIME_WINDOW_MAX: f64 = 7200.0;
