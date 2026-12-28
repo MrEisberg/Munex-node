@@ -549,8 +549,8 @@ BLOCK_TIME = 50
 # Draw ticket binds prev_hash+height+canonical slot ts (parent+50), so
 # choosing block ts cannot redraw. Rank escapes only by sealed time:
 # rank0 until parent+300s, then +1 per 300s (dead winner liveness).
-GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT = 14000
-SPACING_ACTIVATION_HEIGHT = 13500
+GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT = 13320
+SPACING_ACTIVATION_HEIGHT = 13320
 SPACING_MIN = 45
 GLOBAL_RANK_SLOT_SEC = 300
 def _spacing_ok(height, ts, parent_ts):

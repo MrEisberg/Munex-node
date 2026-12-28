@@ -27070,8 +27070,8 @@ pub const BLOCK_TIME: u64 = 50;
 // Every producer draws from ALL eligible miners; verify recomputes the
 // set from parent state (size>5, lastactiveheight in ACTIVE window).
 // Draw ticket binds prev_hash+height+canonical slot ts (parent+50).
-pub const GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT: u64 = 14000;
-pub const SPACING_ACTIVATION_HEIGHT: u64 = 13500;
+pub const GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT: u64 = 13320;
+pub const SPACING_ACTIVATION_HEIGHT: u64 = 13320;
 pub const SPACING_MIN: f64 = 45.0;
 pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
