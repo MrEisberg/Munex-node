@@ -7096,7 +7096,7 @@ impl ConsensusEngine {
                 })
             };
             let mut kept: Vec<LotteryCandidate> = Vec::with_capacity(candidates.len());
-            for c in candidates.into_iter() {
+            for c in candidates.iter().cloned() {
                 let actual = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size));
                 let resolvable = match actual {
