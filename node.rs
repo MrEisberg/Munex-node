@@ -2144,7 +2144,7 @@ use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, 
 use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
-    spacing_ok, eligible_commitment, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
+    spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, SPACING_ACTIVATION_HEIGHT,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
@@ -3621,9 +3621,7 @@ impl ConsensusEngine {
             let parent = self.db.get_block_by_id(block_id - 1)?.ok_or_else(|| format!("block {block_id}: GLOBAL-ELIGIBLE-1 parent missing"))?;
             let pts = parent.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             draw_ts = pts as i64 + BLOCK_TIME as i64;
-            let derived_rows = self.db.get_eligible_mazes(block_id as i64)?;
-            let mut derived: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-            for r in &derived_rows { if r.size > MIN_MAZE_SIZE as i64 { derived.insert(r.maze_id.to_ascii_lowercase(), r.size); } }
+            let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent).into_iter().map(|(k, v)| (k, v.1)).collect();
             let sealed: std::collections::HashMap<String, i64> = parsed_cands.iter().map(|c| (c.maze_id.to_ascii_lowercase(), c.size)).collect();
             if sealed != derived {
                 return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={} derived={}", sealed.len(), derived.len()));
@@ -7070,6 +7068,25 @@ impl ConsensusEngine {
                     weight: w,
                 });
                 rows_by_maze.insert(m.maze_id.clone(), m);
+            }
+        }
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
+                let derived = derived_eligible(&parent);
+                if !derived.is_empty() {
+                    let mut dcands: Vec<LotteryCandidate> = Vec::new();
+                    for (_k, (mid, sz)) in &derived {
+                        let w = maze_att_weight(*sz);
+                        if w == 0 { continue; }
+                        if !rows_by_maze.contains_key(mid) {
+                            if let Ok(Some(row)) = self.db.get_maze_by_id(mid) {
+                                rows_by_maze.insert(mid.clone(), row);
+                            }
+                        }
+                        dcands.push(LotteryCandidate { maze_id: mid.clone(), size: *sz, weight: w });
+                    }
+                    if !dcands.is_empty() { candidates = dcands; }
+                }
             }
         }
         if candidates.is_empty() {
@@ -27082,6 +27099,32 @@ pub fn eligible_commitment(cands: &[(String, i64, u128)]) -> String {
     let mut lines: Vec<String> = cands.iter().map(|(m, sz, w)| format!("{}:{}:{}", m.to_ascii_lowercase(), sz, w)).collect();
     lines.sort();
     crate::crypto::sha256_hex(lines.join("\n").as_bytes())
+}
+pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (String, i64)> {
+    // GLOBAL-ELIGIBLE-2: chain-carried set, never local DB rows.
+    let mut out: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
+    if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+        for c in cands {
+            let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
+            let sz = c.get("size").map(value_as_i64).unwrap_or(0);
+            if !mid.is_empty() && sz > MIN_MAZE_SIZE as i64 {
+                out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
+            }
+        }
+    }
+    if let Some(upds) = parent.get("maze_updates").and_then(Value::as_array) {
+        for u in upds {
+            let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
+            if mid.is_empty() { continue; }
+            let sz = u.get("new_size").map(value_as_i64).unwrap_or(0);
+            if sz > MIN_MAZE_SIZE as i64 {
+                out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
+            } else {
+                out.remove(&mid.to_ascii_lowercase());
+            }
+        }
+    }
+    out
 }
 pub fn global_rank(ts: f64, parent_ts: f64, n: usize) -> usize {
     if n <= 1 || ts <= parent_ts + GLOBAL_RANK_SLOT_SEC { return 0; }

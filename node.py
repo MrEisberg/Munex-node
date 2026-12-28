@@ -564,6 +564,38 @@ def _global_rank(ts, parent_ts, n):
     return min(n - 1, 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC))
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
+def _derived_eligible(parent):
+    # GLOBAL-ELIGIBLE-2: eligible set is chain-carried, never local DB
+    # rows (nodes hold different gossip/snapshot rows: sealed=53 vs
+    # derived=77 live 2026-12-29). Base = parent sealed candidates,
+    # adjusted by parent maze_updates (growth enters, shrink to <=5
+    # leaves). Every node derives byte-identical set from parent alone.
+    out = {}
+    if not isinstance(parent, dict):
+        return out
+    _ld = parent.get("lottery_draw") or {}
+    for _c in (_ld.get("candidates") or []):
+        try:
+            _mid = str(_c.get("maze_id", "") or ""); _sz = int(_c.get("size", 0))
+        except Exception:
+            continue
+        if _mid and _sz > MIN_MAZE_SIZE:
+            out[_mid.lower()] = (_mid, _sz)
+    for _u in (parent.get("maze_updates") or []):
+        if not isinstance(_u, dict):
+            continue
+        _mid = str(_u.get("maze_id", "") or "")
+        if not _mid:
+            continue
+        try:
+            _sz = int(_u.get("new_size", 0))
+        except Exception:
+            continue
+        if _sz > MIN_MAZE_SIZE:
+            out[_mid.lower()] = (_mid, _sz)
+        else:
+            out.pop(_mid.lower(), None)
+    return out
 # : consensus timestamp skew allowance.
 # written into the genesis consensus record and must not change for an
 # health stays an operator/relay concern, never a validity predicate.
@@ -30305,6 +30337,20 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
+            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest:
+                _derived = _derived_eligible(latest)
+                if _derived:
+                    _local = {str(r.get("maze_id", "")).lower(): r for r in candidate_rows}
+                    _rows = []
+                    for _k, (_mid, _sz) in _derived.items():
+                        _row = dict(_local.get(_k) or {})
+                        if not _row:
+                            _dbrow = await self.maze_repo.get_by_maze_id(_mid)
+                            _row = dict(_dbrow or {})
+                        _row["maze_id"] = _mid
+                        _row["size"] = _sz
+                        _rows.append(_row)
+                    candidate_rows = _rows
             self._produce_stage = "candidates"
             self._produce_stage_at = time.monotonic()
             logger.info(f"[SEAL-TIMING] block {block_id} candidates={len(candidate_rows)} scan_ms={(time.monotonic() - _seal_t0) * 1000:.1f}")
@@ -39941,15 +39987,7 @@ class MicroCoreNode:
                     return False
                 _gpts = float(_gpar.get('ts') or 0)
                 _ld_draw_ts = _global_draw_ts(_gpts)
-                _cut = max(0, int(block.get("id", 0)) - ACTIVE_MINER_WINDOW_BLOCKS)
-                _rows = await self.maze_repo.get_candidate_light(_cut) if hasattr(self.maze_repo, 'get_candidate_light') else []
-                _derived = {}
-                for _r in (_rows or []):
-                    _rm = str(_r.get("maze_id", "") or "")
-                    try: _rs = int(_r.get("size", 0))
-                    except Exception: continue
-                    if _rm and _rs > MIN_MAZE_SIZE:
-                        _derived[_rm.lower()] = _rs
+                _derived = {k: v[1] for k, v in _derived_eligible(_gpar).items()}
                 _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
                 if _sealed != _derived:
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} - rejecting")
