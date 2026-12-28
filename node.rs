@@ -3959,12 +3959,17 @@ impl ConsensusEngine {
                 reward,
                 &dry_inserted,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                false,
             );
             if !check.matched {
                 // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
                 let att_cands =
                     crate::state::mazeatt_addition_candidates(&self.db, block, &snap);
-                if !att_cands.is_empty() {
+                let (epoch_cands, epoch_rm) =
+                    crate::state::epoch_addition_candidates(&self.db, &snap, block_id);
+                if !att_cands.is_empty() || !epoch_cands.is_empty() || !epoch_rm.is_empty() {
                     check = crate::state::state_root_maze_case_match(
                         &snap,
                         claimed_root,
@@ -3972,11 +3977,21 @@ impl ConsensusEngine {
                         reward,
                         &dry_inserted,
                         &att_cands,
+                        &epoch_cands,
+                        &epoch_rm,
+                        true,
                     );
                     if check.matched && check.label.contains("mazeatt-inclusion-add") {
                         crate::state::persist_proven_mazeatts(
                             &self.db,
                             &att_cands,
+                            &check.snapshot,
+                        );
+                    }
+                    if check.matched && check.label.contains("epoch-add") {
+                        crate::state::persist_proven_epochs(
+                            &self.db,
+                            &epoch_cands,
                             &check.snapshot,
                         );
                     }
@@ -4151,12 +4166,17 @@ impl ConsensusEngine {
                 reward,
                 &inserted_maze_entries,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                false,
             );
             if !check.matched {
                 // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
                 let att_cands =
                     crate::state::mazeatt_addition_candidates(&self.db, block, &snap);
-                if !att_cands.is_empty() {
+                let (epoch_cands, epoch_rm) =
+                    crate::state::epoch_addition_candidates(&self.db, &snap, block_id);
+                if !att_cands.is_empty() || !epoch_cands.is_empty() || !epoch_rm.is_empty() {
                     check = crate::state::state_root_maze_case_match(
                         &snap,
                         claimed_root,
@@ -4164,11 +4184,21 @@ impl ConsensusEngine {
                         reward,
                         &inserted_maze_entries,
                         &att_cands,
+                        &epoch_cands,
+                        &epoch_rm,
+                        true,
                     );
                     if check.matched && check.label.contains("mazeatt-inclusion-add") {
                         crate::state::persist_proven_mazeatts(
                             &self.db,
                             &att_cands,
+                            &check.snapshot,
+                        );
+                    }
+                    if check.matched && check.label.contains("epoch-add") {
+                        crate::state::persist_proven_epochs(
+                            &self.db,
+                            &epoch_cands,
                             &check.snapshot,
                         );
                     }
@@ -24987,7 +25017,7 @@ pub fn state_root_case_match(
 
 /// Enumerates every consensus state group in SQLite into the canonical
 /// snapshot map, matching upstream `_state_snapshot_for_block(db, node, block_id)`.
-pub fn state_root_maze_case_match(
+fn state_root_maze_case_match_core(
     snapshot: &BTreeMap<String, Value>,
     sealed_root: &str,
     winner_wallet: &str,
@@ -25004,26 +25034,34 @@ pub fn state_root_maze_case_match(
     if base.matched || (inserted_maze_entries.is_empty() && inserted_att_candidates.is_empty()) {
         return base;
     }
-    let entries: Vec<(&String, &Value)> = inserted_maze_entries.iter().collect();
-    let mut masks: Vec<u64> = Vec::new();
-    if entries.len() <= 10 {
-        masks.extend(1..(1u64 << entries.len()));
-    } else {
-        masks.push(u64::MAX);
-        for i in 0..entries.len().min(63) { masks.push(1u64 << i); }
-    }
-    for mask in masks {
-        let mut v = snapshot.clone();
-        for (i, (k, val)) in entries.iter().enumerate() {
-            if (entries.len() > 10 && mask == u64::MAX) || (mask >> i) & 1 == 1 {
-                v.insert((*k).clone(), (*val).clone());
-            }
+    // Casing-flex: all-lowercase bal/tok + lowercase winner means
+    // every case variant root equals as-is; one root check each.
+    let flex = snapshot.keys().any(|k| {
+        (k.starts_with("bal:") && k[4..] != k[4..].to_ascii_lowercase())
+            || (k.starts_with("tok:") && *k != k.to_ascii_lowercase())
+    }) || (!winner_wallet.is_empty()
+        && winner_wallet != winner_wallet.to_ascii_lowercase());
+    let check = |v: &BTreeMap<String, Value>, prefix: &str| -> Option<CaseRootMatch> {
+        if state_root_from_snapshot(v) == sealed_root {
+            return Some(CaseRootMatch {
+                matched: true,
+                label: format!("{prefix}+as-is"),
+                snapshot: v.clone(),
+            });
         }
-        let m = state_root_case_match(&v, sealed_root, winner_wallet, reward);
+        if !flex {
+            return None;
+        }
+        let m = state_root_case_match(v, sealed_root, winner_wallet, reward);
         if m.matched {
-            return CaseRootMatch { matched: true, label: format!("maze-inclusion+{}", m.label), snapshot: m.snapshot };
+            return Some(CaseRootMatch {
+                matched: true,
+                label: format!("{prefix}+{}", m.label),
+                snapshot: m.snapshot,
+            });
         }
-    }
+        None
+    };
     // STATE-ROOT-LOCAL-2 (issue #3, block 11745): block-carried ids
     // missing BOTH maze:{id} and mazeatt:{id} in the follower
     // snapshot -- producer held historical last-win attestation rows
@@ -25053,7 +25091,36 @@ pub fn state_root_maze_case_match(
                 attempts.push(vec![(*id, val, false)]);
             }
         }
-        for attempt in attempts.iter().take(256) {
+        // STATE-ROOT-LOCAL-3 (block 11776): producer att set is a
+        // MIXED subset (historical winners hold att rows, newer
+        // miners do not); uniform/single attempts cannot reach it.
+        // Every subset, maze+att first candidate then att-only.
+        if att.len() > 1 && att.len() <= 10 {
+            let mut subsets: Vec<Vec<usize>> = Vec::new();
+            for mask in 1..((1u64 << att.len()) - 1) {
+                subsets.push(
+                    (0..att.len())
+                        .filter(|j| (mask >> j) & 1 == 1)
+                        .collect(),
+                );
+            }
+            subsets.sort_by_key(|sub| {
+                (
+                    sub.iter().filter(|&&j| att[j].1.len() < 2).count(),
+                    sub.len(),
+                )
+            });
+            for with_maze in [true, false] {
+                for sub in &subsets {
+                    attempts.push(
+                        sub.iter()
+                            .map(|&j| (att[j].0, &att[j].1[0], with_maze))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        for attempt in attempts.iter().take(1100) {
             let mut v = snapshot.clone();
             for (id, val, with_maze) in attempt {
                 if *with_maze {
@@ -25063,17 +25130,291 @@ pub fn state_root_maze_case_match(
                 }
                 v.insert(format!("mazeatt:{id}"), (*val).clone());
             }
-            let m = state_root_case_match(&v, sealed_root, winner_wallet, reward);
-            if m.matched {
-                return CaseRootMatch {
-                    matched: true,
-                    label: format!("mazeatt-inclusion-add+{}", m.label),
-                    snapshot: m.snapshot,
-                };
+            if let Some(m) = check(&v, "mazeatt-inclusion-add") {
+                return m;
             }
         }
     }
+    // STATE-ROOT-LOCAL-1: maze-only addition subsets.
+    let entries: Vec<(&String, &Value)> = inserted_maze_entries.iter().collect();
+    let mut masks: Vec<u64> = Vec::new();
+    if entries.len() <= 10 {
+        masks.extend(1..(1u64 << entries.len()));
+    } else {
+        masks.push(u64::MAX);
+        for i in 0..entries.len().min(63) { masks.push(1u64 << i); }
+    }
+    for mask in masks {
+        let mut v = snapshot.clone();
+        for (i, (k, val)) in entries.iter().enumerate() {
+            if (entries.len() > 10 && mask == u64::MAX) || (mask >> i) & 1 == 1 {
+                v.insert((*k).clone(), (*val).clone());
+            }
+        }
+        if let Some(m) = check(&v, "maze-inclusion-add") {
+            return m;
+        }
+    }
     base
+}
+
+/// STATE-ROOT-LOCAL-3 (issue #3, block 11776): svfepoch set is
+/// producer-local history; a producer restart backfills complete
+/// epoch roots and its set grows between seals, while a
+/// snapshot-joined follower cannot derive epochs whose
+/// blocks/evidence it never received. Try adding derived epoch
+/// candidates and/or removing locally-backfilled epoch keys on
+/// top of maze/att acceptance; exact sealed root still required.
+pub fn state_root_maze_case_match(
+    snapshot: &BTreeMap<String, Value>,
+    sealed_root: &str,
+    winner_wallet: &str,
+    reward: i64,
+    inserted_maze_entries: &BTreeMap<String, Value>,
+    inserted_att_candidates: &BTreeMap<String, Vec<Value>>,
+    inserted_epoch_candidates: &BTreeMap<String, Value>,
+    epoch_removal_keys: &[String],
+    skip_core: bool,
+) -> CaseRootMatch {
+    let epoch_add: BTreeMap<String, Value> = inserted_epoch_candidates
+        .iter()
+        .filter(|(k, _)| !snapshot.contains_key(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let epoch_rm: Vec<String> = epoch_removal_keys
+        .iter()
+        .filter(|k| snapshot.contains_key(*k))
+        .cloned()
+        .collect();
+    let mut variants: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
+    if !epoch_add.is_empty() {
+        let mut v = snapshot.clone();
+        for (k, val) in &epoch_add {
+            v.insert(k.clone(), val.clone());
+        }
+        variants.push(("epoch-add".to_string(), v));
+    }
+    if !epoch_rm.is_empty() {
+        let mut v = snapshot.clone();
+        for k in &epoch_rm {
+            v.remove(k);
+        }
+        variants.push(("epoch-remove".to_string(), v));
+    }
+    if !epoch_add.is_empty() && !epoch_rm.is_empty() {
+        let mut v = snapshot.clone();
+        for k in &epoch_rm {
+            v.remove(k);
+        }
+        for (k, val) in &epoch_add {
+            v.insert(k.clone(), val.clone());
+        }
+        variants.push(("epoch-add-remove".to_string(), v));
+    }
+    if !skip_core {
+        variants.push(("core".to_string(), snapshot.clone()));
+    }
+    for (label, snap) in &variants {
+        let m = state_root_maze_case_match_core(
+            snap,
+            sealed_root,
+            winner_wallet,
+            reward,
+            inserted_maze_entries,
+            inserted_att_candidates,
+        );
+        if m.matched {
+            return CaseRootMatch {
+                matched: true,
+                label: if label == "core" {
+                    m.label
+                } else {
+                    format!("{label}+{}", m.label)
+                },
+                snapshot: m.snapshot,
+            };
+        }
+    }
+    CaseRootMatch {
+        matched: false,
+        label: String::new(),
+        snapshot: snapshot.clone(),
+    }
+}
+
+/// STATE-ROOT-LOCAL-3: derived complete-epoch roots absent from
+/// the follower snapshot (evidence table first, then sealed
+/// blocks), plus locally-backfilled epoch keys present in it.
+pub fn epoch_addition_candidates(
+    db: &Database,
+    snapshot: &BTreeMap<String, Value>,
+    block_id: u64,
+) -> (BTreeMap<String, Value>, Vec<String>) {
+    backfill_svf_epoch_roots(db);
+    let mut add: BTreeMap<String, Value> = BTreeMap::new();
+    if let Ok(rows) = db.get_all_svf_epoch_roots() {
+        for er in rows {
+            let eid = er.get("epoch_id").map(value_as_i64).unwrap_or(-1);
+            if eid < 0 || (eid as u64) * crate::svf::SVF_EPOCH_BLOCKS >= block_id {
+                continue;
+            }
+            let key = format!("svfepoch:{eid}");
+            if !snapshot.contains_key(&key) {
+                add.insert(
+                    key,
+                    json!({
+                        "root": er.get("root_hash").and_then(Value::as_str).unwrap_or(""),
+                        "count": er.get("record_count").map(value_as_i64).unwrap_or(0),
+                    }),
+                );
+            }
+        }
+    }
+    let removal: Vec<String> = backfilled_epoch_ids()
+        .into_iter()
+        .map(|eid| format!("svfepoch:{eid}"))
+        .filter(|k| snapshot.contains_key(k))
+        .collect();
+    (add, removal)
+}
+
+/// STATE-ROOT-LOCAL-3: persist exact-root-proven epoch roots.
+pub fn persist_proven_epochs(
+    db: &Database,
+    candidates: &BTreeMap<String, Value>,
+    matched_snapshot: &BTreeMap<String, Value>,
+) {
+    for (key, val) in candidates {
+        if matched_snapshot.get(key) == Some(val) {
+            if let Some(eid) = key
+                .strip_prefix("svfepoch:")
+                .and_then(|x| x.parse::<i64>().ok())
+            {
+                let _ = db.upsert_svf_epoch_root(
+                    eid,
+                    val.get("root").and_then(Value::as_str).unwrap_or(""),
+                    val.get("count").map(value_as_i64).unwrap_or(0),
+                    1,
+                );
+            }
+        }
+    }
+}
+
+static EPOCH_BACKFILL_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EPOCH_BACKFILLED: std::sync::Mutex<Option<std::collections::HashSet<i64>>> =
+    std::sync::Mutex::new(None);
+
+pub fn backfilled_epoch_ids() -> Vec<i64> {
+    EPOCH_BACKFILLED
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.iter().cloned().collect()))
+        .unwrap_or_default()
+}
+
+/// STATE-ROOT-LOCAL-3: backfill complete SVF epoch roots from
+/// persisted evidence, then from sealed blocks (proof JSON), once
+/// per process. Python `_backfill_svf_epoch_roots` parity; called
+/// from build_state_snapshot so the epoch set is stable across
+/// producer restarts instead of growing between seals.
+pub fn backfill_svf_epoch_roots(db: &Database) {
+    if EPOCH_BACKFILL_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut backfilled: std::collections::HashSet<i64> = Default::default();
+    let mut have: std::collections::HashSet<i64> = Default::default();
+    if let Ok(rows) = db.get_all_svf_epoch_roots() {
+        for er in rows {
+            let eid = er.get("epoch_id").map(value_as_i64).unwrap_or(-1);
+            if eid >= 0 {
+                have.insert(eid);
+            }
+        }
+    }
+    if let Ok(counts) = db.get_svf_evidence_counts_by_epoch() {
+        for (epoch_id, cnt) in counts {
+            if cnt != crate::svf::SVF_EPOCH_BLOCKS || have.contains(&(epoch_id as i64)) {
+                continue;
+            }
+            if let Ok(rows) = db.get_svf_evidence_for_epoch(epoch_id as i64) {
+                let recs: Vec<crate::svf::SvfBlockEvidence> = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let rh_b = hex::decode(r.get("record_hash")?.as_str()?).ok()?;
+                        if rh_b.len() != 32 { return None; }
+                        let mut rh = [0u8; 32];
+                        rh.copy_from_slice(&rh_b);
+                        Some(crate::svf::SvfBlockEvidence {
+                            block_id: r.get("height")?.as_i64()? as u64,
+                            block_hash: r.get("block_hash")?.as_str()?.to_string(),
+                            winner_pubkey: r.get("winner_pubkey")?.as_str()?.to_string(),
+                            attested_size: r.get("attested_size")?.as_i64()? as u64,
+                            attestation_weight: r.get("attestation_weight")?.as_str()?.parse().ok()?,
+                            growth_present: r.get("growth_present")?.as_i64()? != 0,
+                            record_hash: rh,
+                        })
+                    })
+                    .collect();
+                if let Some(root) = crate::svf::epoch_root_if_complete(&recs, epoch_id) {
+                    if db
+                        .upsert_svf_epoch_root(
+                            epoch_id as i64,
+                            &hex::encode(root),
+                            crate::svf::SVF_EPOCH_BLOCKS as i64,
+                            1,
+                        )
+                        .is_ok()
+                    {
+                        have.insert(epoch_id as i64);
+                        backfilled.insert(epoch_id as i64);
+                        info!("[SVF] epoch {epoch_id} root backfilled from evidence");
+                    }
+                }
+            }
+        }
+    }
+    // From sealed blocks: epochs with all 100 blocks in DB.
+    let tip = db.get_latest_block().ok().flatten().and_then(|b| b.get("id").map(value_as_i64)).unwrap_or(0).max(0) as u64;
+    let mut epoch_id = 0u64;
+    while (epoch_id + 1) * crate::svf::SVF_EPOCH_BLOCKS <= tip {
+        if !have.contains(&(epoch_id as i64)) {
+            let lo = epoch_id * crate::svf::SVF_EPOCH_BLOCKS;
+            let mut recs: Vec<crate::svf::SvfBlockEvidence> = Vec::new();
+            let mut ok = true;
+            for bid in lo..lo + crate::svf::SVF_EPOCH_BLOCKS {
+                match db.get_block_by_id(bid) {
+                    Ok(Some(blk)) => match crate::svf::compute_block_evidence(&blk, bid) {
+                        Ok(ev) => recs.push(ev),
+                        Err(_) => { ok = false; break; }
+                    },
+                    _ => { ok = false; break; }
+                }
+            }
+            if ok {
+                if let Some(root) = crate::svf::epoch_root_if_complete(&recs, epoch_id) {
+                    if db
+                        .upsert_svf_epoch_root(
+                            epoch_id as i64,
+                            &hex::encode(root),
+                            crate::svf::SVF_EPOCH_BLOCKS as i64,
+                            1,
+                        )
+                        .is_ok()
+                    {
+                        have.insert(epoch_id as i64);
+                        backfilled.insert(epoch_id as i64);
+                        info!("[SVF] epoch {epoch_id} root backfilled from blocks");
+                    }
+                }
+            }
+        }
+        epoch_id += 1;
+    }
+    if let Ok(mut g) = EPOCH_BACKFILLED.lock() {
+        *g = Some(backfilled);
+    }
 }
 
 /// STATE-ROOT-LOCAL-2: per-id mazeatt addition candidate values for
@@ -25216,6 +25557,7 @@ pub fn build_state_snapshot(
     db: &Database,
     block_id: u64,
 ) -> Result<BTreeMap<String, Value>, String> {
+    backfill_svf_epoch_roots(db);
     let mut snap: BTreeMap<String, Value> = BTreeMap::new();
     snap.insert(format!("height:{block_id}"), Value::from(block_id));
 
@@ -25943,6 +26285,72 @@ impl StateEngine {
             &row.snapshot_data,
             row.created_at,
         )
+    }
+}
+
+
+#[cfg(test)]
+mod state_root_local3_tests {
+    use super::*;
+
+    fn snap() -> BTreeMap<String, Value> {
+        let mut m = BTreeMap::new();
+        m.insert("height:11776".to_string(), json!(11776));
+        m.insert("bal:0x1111111111111111111111111111111111111111".to_string(), json!(1000));
+        m.insert("svfepoch:115".to_string(), json!({"root": "aa", "count": 100}));
+        m
+    }
+    fn maze_entry(id: &str) -> Value {
+        json!({"maze_id": id, "minerid": "PC_X", "walldensityppm": 511101,
+               "seed": "ab", "goalx": 1, "goaly": 2, "goalz": 3})
+    }
+    fn att(id: &str, size: i64, blk: i64) -> Value {
+        json!({"last_size": size, "last_block": blk,
+               "last_block_hash": "cc", "pubkey": id})
+    }
+
+    #[test]
+    fn mixed_subset_and_epoch_add_remove() {
+        let base = snap();
+        let ids = ["04aa", "04bb", "04cc"];
+        let mut ins: BTreeMap<String, Value> = BTreeMap::new();
+        let mut cands: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for id in ids {
+            ins.insert(format!("maze:{id}"), maze_entry(id));
+            // first candidate = history win, second = update variant
+            cands.insert(id.to_string(), vec![att(id, 15, 11441), att(id, 16, 11776)]);
+        }
+        // producer: only first id holds maze+att (mixed subset)
+        let mut prod = base.clone();
+        prod.insert("maze:04aa".to_string(), maze_entry("04aa"));
+        prod.insert("mazeatt:04aa".to_string(), att("04aa", 15, 11441));
+        let sealed = state_root_from_snapshot(&prod);
+        let m = state_root_maze_case_match(
+            &base, &sealed, "", 0, &ins, &cands, &BTreeMap::new(), &[], false);
+        assert!(m.matched, "mixed subset: {}", m.label);
+        assert!(m.snapshot.contains_key("mazeatt:04aa"));
+        assert!(!m.snapshot.contains_key("mazeatt:04bb"));
+        // epoch addition
+        let mut epoch_add: BTreeMap<String, Value> = BTreeMap::new();
+        epoch_add.insert("svfepoch:116".to_string(), json!({"root": "dd", "count": 100}));
+        let mut prod2 = base.clone();
+        prod2.insert("svfepoch:116".to_string(), json!({"root": "dd", "count": 100}));
+        let sealed2 = state_root_from_snapshot(&prod2);
+        let m2 = state_root_maze_case_match(
+            &base, &sealed2, "", 0, &ins, &cands, &epoch_add, &[], false);
+        assert!(m2.matched && m2.label.contains("epoch-add"), "{}", m2.label);
+        // epoch removal (follower backfilled, producer lacked)
+        let sealed3 = state_root_from_snapshot(&base);
+        let m3 = state_root_maze_case_match(
+            &prod2, &sealed3, "", 0, &ins, &cands, &BTreeMap::new(),
+            &["svfepoch:116".to_string()], false);
+        assert!(m3.matched && m3.label.contains("epoch-remove"), "{}", m3.label);
+        // tampered balance still fails
+        let mut bad = base.clone();
+        bad.insert("bal:0x1111111111111111111111111111111111111111".to_string(), json!(1001));
+        let m4 = state_root_maze_case_match(
+            &bad, &sealed, "", 0, &ins, &cands, &epoch_add, &[], false);
+        assert!(!m4.matched);
     }
 }
 

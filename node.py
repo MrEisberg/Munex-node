@@ -5966,7 +5966,7 @@ def _state_root_case_match(snapshot: dict, sealed_root: str,
     return False, "", snapshot
 
 
-async def _backfill_svf_epoch_roots(db, node) -> None:
+async def _backfill_svf_epoch_roots(db, node, force: bool = False) -> None:
     """STATE-ROOT-LOCAL-1 (issue #3): derive missing complete SVF
     epoch roots from the persisted svf_evidence table (exact 100
     contiguous heights, root recomputed from record hashes — no new
@@ -5976,9 +5976,13 @@ async def _backfill_svf_epoch_roots(db, node) -> None:
     root the producer can never match. Once per process; evidence
     for epochs never imported cannot be derived and stays missing
     (FAIL stays FAIL)."""
-    if getattr(node, "_svf_epoch_backfill_done", False):
+    if getattr(node, "_svf_epoch_backfill_done", False) and not force:
         return
     node._svf_epoch_backfill_done = True
+    _backfilled = getattr(node, "_svf_epoch_backfilled", None)
+    if _backfilled is None:
+        _backfilled = set()
+        node._svf_epoch_backfilled = _backfilled
     try:
         rows = await db.fetch(
             "SELECT epoch_id, height, record_hash FROM svf_evidence "
@@ -6011,6 +6015,7 @@ async def _backfill_svf_epoch_roots(db, node) -> None:
         except Exception:
             continue
         roots[epoch_id] = (root, SVF_EPOCH_BLOCKS)
+        _backfilled.add(epoch_id)
         try:
             if db.db_type == "sqlite":
                 await db.execute_dml(
@@ -6028,6 +6033,85 @@ async def _backfill_svf_epoch_roots(db, node) -> None:
         except Exception:
             pass
         logger.info(f"[SVF] epoch {epoch_id} root backfilled from evidence")
+    # STATE-ROOT-LOCAL-3 (issue #3, block 11776): evidence rows are
+    # also producer-local history. A node that imported/snapshot-
+    # windowed the sealed blocks but never persisted evidence rows
+    # can still derive complete epoch roots from the blocks table
+    # itself (proof JSON carries maze_attestation/maze_updates).
+    # Producer restart backfill (memleak restarts) otherwise grows
+    # its svfepoch set between seals and followers wedge.
+    try:
+        _have = set(roots.keys())
+        try:
+            for _r in await db.fetch(
+                    "SELECT epoch_id FROM svf_epoch_roots") or []:
+                _have.add(int(_r["epoch_id"]))
+        except Exception:
+            pass
+        _max_row = await db.fetchrow("SELECT MAX(id) AS m FROM blocks")
+        _max_id = int((_max_row or {}).get("m") or 0)
+        for epoch_id in range(0, _max_id // SVF_EPOCH_BLOCKS):
+            if epoch_id in _have:
+                continue
+            _lo = epoch_id * SVF_EPOCH_BLOCKS
+            _hi = _lo + SVF_EPOCH_BLOCKS - 1
+            try:
+                _brows = await db.fetch(
+                    "SELECT id, hash, proof FROM blocks "
+                    "WHERE id >= ? AND id <= ? ORDER BY id"
+                    if db.db_type == "sqlite" else
+                    "SELECT id, hash, proof FROM blocks "
+                    "WHERE id >= $1 AND id <= $2 ORDER BY id",
+                    _lo, _hi)
+            except Exception:
+                continue
+            if not _brows or len(_brows) != SVF_EPOCH_BLOCKS:
+                continue
+            _recs = []
+            _ok = True
+            for _br in _brows:
+                _proof = _br.get("proof")
+                if isinstance(_proof, str):
+                    try:
+                        _proof = json.loads(_proof or "{}")
+                    except Exception:
+                        _ok = False
+                        break
+                if not isinstance(_proof, dict):
+                    _ok = False
+                    break
+                _blk = dict(_proof)
+                _blk.setdefault("hash", _br.get("hash"))
+                try:
+                    _recs.append(compute_block_evidence(
+                        _blk, int(_br["id"])))
+                except Exception:
+                    _ok = False
+                    break
+            if not _ok or [r.block_id for r in _recs] != list(
+                    range(_lo, _hi + 1)):
+                continue
+            try:
+                _root = compute_epoch_root(_recs)
+            except Exception:
+                continue
+            roots[epoch_id] = (_root, SVF_EPOCH_BLOCKS)
+            _backfilled.add(epoch_id)
+            try:
+                if db.db_type == "sqlite":
+                    await db.execute_dml(
+                        "INSERT OR REPLACE INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES (?,?,?,?)",
+                        epoch_id, _root.hex(), SVF_EPOCH_BLOCKS, 1)
+                else:
+                    await db.execute_dml(
+                        "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
+                        epoch_id, _root.hex(), SVF_EPOCH_BLOCKS, 1)
+            except Exception:
+                pass
+            logger.info(
+                f"[SVF] epoch {epoch_id} root backfilled from blocks")
+    except Exception as _be:
+        logger.warning(f"[SVF] epoch blocks backfill failed: {_be}")
 
 
 async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
@@ -6224,7 +6308,7 @@ async def _state_root_with_credit(db, node, block_id: int, credit_wallet: str,
         snap[f"bal:{_cw}"] = int(snap.get(f"bal:{_cw}", 0) or 0) + int(credit_amount)
     return _state_root_from_snapshot(snap)
 
-def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
+def _state_root_maze_case_match_core(snapshot: dict, sealed_root: str,
                                 winner_wallet: str = "", reward: int = 0,
                                 candidate_maze_keys=(),
                                 inserted_maze_entries=None,
@@ -6238,40 +6322,70 @@ def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
     ok, label, snap = _state_root_case_match(snapshot, sealed_root, winner_wallet, reward)
     if ok:
         return ok, label, snap
-    # STATE-ROOT-LOCAL-1 (issue #3, block 11715): producer included
-    # maze:{id} for a block-carried maze_state entry its DB had
-    # attested; this follower has no mazeatt row for it, so its
-    # snapshot excludes the entry entirely and removal variants can
-    # never reach the sealed root. Try ADDING block-carried entries
-    # (values fixed by the block, exact sealed-root equality still
-    # required; balances/other keys exact).
+    # Casing-flex detection: with all-lowercase bal/tok rows and a
+    # lowercase winner wallet, every case variant root equals the
+    # as-is root, so subset attempts need one root check each
+    # instead of the full case-match variant set.
+    _flex = any(
+        (k.startswith("bal:") and k[4:] != k[4:].lower())
+        or (k.startswith("tok:") and k != k.lower())
+        for k in snapshot) or (
+        bool(winner_wallet) and str(winner_wallet) != str(winner_wallet).lower())
+
+    def _leaf(_k, _val):
+        _cv = _canonical_value(_val)
+        _ck = (_k, _cv)
+        _lh = _STATE_LEAF_CACHE.get(_ck)
+        if _lh is None:
+            _lh = _keccak(_rlp_encode_list([
+                _rlp_encode_bytes(_k.encode()),
+                _rlp_encode_bytes(_cv.encode())]))
+            if len(_STATE_LEAF_CACHE) > 32768:
+                _STATE_LEAF_CACHE.clear()
+            _STATE_LEAF_CACHE[_ck] = _lh
+        return _lh
+
+    _base_leaves = {k: _leaf(k, v) for k, v in snapshot.items()}
+
+    def _check(_add, _remove, _prefix):
+        _leaves = [_lh for _k, _lh in _base_leaves.items()
+                   if _k not in _remove]
+        for _k, _val in _add.items():
+            _leaves.append(_leaf(_k, _val))
+        _level = sorted(_leaves)
+        while len(_level) > 1:
+            _carry = _level.pop() if len(_level) % 2 else None
+            _level = [_keccak(_level[_i] + _level[_i + 1])
+                      for _i in range(0, len(_level), 2)]
+            if _carry is not None:
+                _level.append(_carry)
+        if _level and "0x" + _level[0].hex() == sealed_root:
+            _v = dict(snapshot)
+            for _k in _remove:
+                _v.pop(_k, None)
+            _v.update(_add)
+            return True, f"{_prefix}+as-is", _v
+        if not _flex:
+            return False, "", snapshot
+        _v = dict(snapshot)
+        for _k in _remove:
+            _v.pop(_k, None)
+        _v.update(_add)
+        _ok, _label, _snap = _state_root_case_match(
+            _v, sealed_root, winner_wallet, reward)
+        if _ok:
+            return True, f"{_prefix}+{_label}", _snap
+        return False, "", snapshot
+
     _ins = {k: v for k, v in dict(inserted_maze_entries or {}).items()
             if k not in snapshot}
-    if _ins:
-        _items = list(_ins.items())
-        if len(_items) <= 10:
-            _masks = list(range(1, 1 << len(_items)))
-        else:
-            _masks = [(1 << len(_items)) - 1] + [1 << i for i in range(len(_items))]
-        for _mask in _masks:
-            _v = dict(snapshot)
-            for _i, (_k, _val) in enumerate(_items):
-                if (_mask >> _i) & 1:
-                    _v[_k] = _val
-            _ok, _label, _snap = _state_root_case_match(
-                _v, sealed_root, winner_wallet, reward)
-            if _ok:
-                return True, f"maze-inclusion-add+{_label}", _snap
-    # STATE-ROOT-LOCAL-2 (issue #3, block 11745): 21 block-carried
-    # maze_state ids were missing BOTH maze:{id} and mazeatt:{id} in
-    # the follower snapshot -- the producer DB held attestation rows
-    # (historical last-win rows) this follower never received, so
-    # maze-only addition could never reach the sealed root. Try
-    # ADDING mazeatt:{id} candidates too (per-id ordered value
-    # variants fixed by sealed history / block-carried proof data;
-    # exact sealed-root equality still required, balances/other
-    # keys exact). Uniform-rule attempts first (same variant index
-    # for every id), then single-id attempts; bounded.
+    # STATE-ROOT-LOCAL-2/3 (blocks 11745/11776): block-carried ids
+    # missing BOTH maze:{id} and mazeatt:{id}; producer att set is
+    # a MIXED subset (historical winners hold att rows, newer
+    # miners do not), so uniform-rule and single-id attempts can
+    # never reach the sealed root. Try uniform, single-id, then
+    # every subset (maze+att first candidate, then att-only),
+    # bounded; exact sealed root still required.
     _att = {str(k): list(v) for k, v in dict(inserted_att_candidates or {}).items()
             if v and f"mazeatt:{k}" not in snapshot}
     if _att:
@@ -6287,34 +6401,110 @@ def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
             for _val in _att[_i]:
                 _attempts.append([(_i, _val, True)])
                 _attempts.append([(_i, _val, False)])
-        for _att_list in _attempts[:256]:
-            _v = dict(snapshot)
+        if 1 < len(_ids) <= 10:
+            _subsets = []
+            for _mask in range(1, (1 << len(_ids)) - 1):
+                _subsets.append([_ids[_j] for _j in range(len(_ids))
+                                 if (_mask >> _j) & 1])
+            # ids with a history candidate (multi-variant) are the
+            # plausible att holders; try those subsets first.
+            _subsets.sort(key=lambda _x: (
+                sum(1 for _i in _x if len(_att[_i]) < 2), len(_x), _x))
+            for _with_maze in (True, False):
+                for _sub in _subsets:
+                    _attempts.append(
+                        [(_i, _att[_i][0], _with_maze) for _i in _sub])
+        for _att_list in _attempts[:1100]:
+            _add = {}
             for _i, _val, _with_maze in _att_list:
                 if _with_maze and f"maze:{_i}" in _ins:
-                    _v[f"maze:{_i}"] = _ins[f"maze:{_i}"]
-                _v[f"mazeatt:{_i}"] = _val
-            _ok, _label, _snap = _state_root_case_match(
-                _v, sealed_root, winner_wallet, reward)
+                    _add[f"maze:{_i}"] = _ins[f"maze:{_i}"]
+                _add[f"mazeatt:{_i}"] = _val
+            _ok, _label, _snap = _check(_add, (), "mazeatt-inclusion-add")
             if _ok:
-                return True, f"mazeatt-inclusion-add+{_label}", _snap
+                return True, _label, _snap
+    # STATE-ROOT-LOCAL-1 (block 11715): maze-only addition subsets.
+    if _ins:
+        _items = list(_ins.items())
+        if len(_items) <= 10:
+            _masks = list(range(1, 1 << len(_items)))
+        else:
+            _masks = [(1 << len(_items)) - 1] + [1 << i for i in range(len(_items))]
+        for _mask in _masks:
+            _add = {_k: _val for _i, (_k, _val) in enumerate(_items)
+                    if (_mask >> _i) & 1}
+            _ok, _label, _snap = _check(_add, (), "maze-inclusion-add")
+            if _ok:
+                return True, _label, _snap
     keys = [k for k in dict.fromkeys(candidate_maze_keys) if k in snapshot]
     if not keys:
-        return ok, label, snap
+        return False, "", snapshot
     masks = []
     if len(keys) <= 10:
         masks = list(range(1, 1 << len(keys)))
     else:
         masks = [(1 << len(keys)) - 1] + [1 << i for i in range(len(keys))]
     for mask in masks:
-        v = dict(snapshot)
-        for i, k in enumerate(keys):
-            if (mask >> i) & 1:
-                v.pop(k, None)
-        ok, label, snap = _state_root_case_match(v, sealed_root, winner_wallet, reward)
-        if ok:
-            return True, f"maze-inclusion+{label}", snap
+        _remove = tuple(k for i, k in enumerate(keys)
+                        if (mask >> i) & 1)
+        _ok, _label, _snap = _check({}, _remove, "maze-inclusion")
+        if _ok:
+            return True, _label, _snap
     return False, "", snapshot
 
+
+
+def _state_root_maze_case_match(snapshot: dict, sealed_root: str,
+                                winner_wallet: str = "", reward: int = 0,
+                                candidate_maze_keys=(),
+                                inserted_maze_entries=None,
+                                inserted_att_candidates=None,
+                                inserted_epoch_candidates=None,
+                                epoch_removal_keys=(), _skip_core=False):
+    """STATE-ROOT-LOCAL-3 (issue #3, block 11776): svfepoch set is
+    producer-local history too. Previous root matched sealed 11775
+    exactly, then 11776 mismatched with 10 maze_state ids missing
+    maze+mazeatt (only 4 historical winners) and svfepoch
+    103/109-114 missing -- a producer restart backfills complete
+    epoch roots from evidence/blocks and its epoch set grows
+    between seals, while a snapshot-joined follower cannot derive
+    epochs whose blocks/evidence it never received (epoch 114
+    blocks are missing on the seed itself). Try adding derived
+    epoch candidates and/or removing locally-backfilled epoch keys
+    on top of the maze/att acceptance; exact sealed-root equality
+    still required, balances/other keys exact."""
+    _epoch_add = {str(k): v for k, v in
+                  dict(inserted_epoch_candidates or {}).items()
+                  if k not in snapshot}
+    _epoch_rm = [str(k) for k in dict.fromkeys(epoch_removal_keys or ())
+                 if k in snapshot]
+    _variants = []
+    if _epoch_add:
+        _v = dict(snapshot)
+        _v.update(_epoch_add)
+        _variants.append(("epoch-add", _v))
+    if _epoch_rm:
+        _v = dict(snapshot)
+        for _k in _epoch_rm:
+            _v.pop(_k, None)
+        _variants.append(("epoch-remove", _v))
+    if _epoch_add and _epoch_rm:
+        _v = dict(snapshot)
+        for _k in _epoch_rm:
+            _v.pop(_k, None)
+        _v.update(_epoch_add)
+        _variants.append(("epoch-add-remove", _v))
+    if not _skip_core:
+        _variants.append(("core", snapshot))
+    for _label, _snap in _variants:
+        _ok, _lab, _out = _state_root_maze_case_match_core(
+            _snap, sealed_root, winner_wallet, reward,
+            candidate_maze_keys, inserted_maze_entries,
+            inserted_att_candidates)
+        if _ok:
+            return True, (f"{_label}+{_lab}" if _label != "core"
+                          else _lab), _out
+    return False, "", snapshot
 
 
 def _pg_convert_placeholders(query):
@@ -43118,7 +43308,7 @@ class MicroCoreNode:
                         _att_ids.append(str(_watt["maze_id"]))
                     _att_missing = [i for i in dict.fromkeys(_att_ids)
                                     if f"mazeatt:{i}" not in _post_snap]
-                    if _att_missing:
+                    if True:  # epoch retry runs even with no att missing
                         _hist = {}
                         try:
                             _want = set(_att_missing)
@@ -43193,13 +43383,59 @@ class MicroCoreNode:
                                     _ded.append(_v)
                             if _ded:
                                 _ins_att[_mid] = _ded
-                        if _ins_att:
+                        # STATE-ROOT-LOCAL-3: epoch add/remove
+                        # candidates (derived roots not in snapshot;
+                        # locally backfilled keys producer may lack).
+                        _epoch_add = {}
+                        _epoch_rm = []
+                        try:
+                            await _backfill_svf_epoch_roots(
+                                self.db, self, force=True)
+                            for _eid, _entry in (
+                                    getattr(self, 'svf_epoch_roots', {})
+                                    or {}).items():
+                                _ek = f"svfepoch:{int(_eid)}"
+                                if _ek not in _post_snap and isinstance(
+                                        _entry, (tuple, list)) and len(_entry) >= 2:
+                                    _epoch_add[_ek] = {
+                                        "root": _entry[0].hex()
+                                        if isinstance(_entry[0], bytes)
+                                        else str(_entry[0]),
+                                        "count": int(_entry[1]),
+                                    }
+                            _epoch_rm = [
+                                f"svfepoch:{int(_eid)}"
+                                for _eid in getattr(
+                                    self, '_svf_epoch_backfilled', set())
+                                if f"svfepoch:{int(_eid)}" in _post_snap]
+                        except Exception as _ee:
+                            logger.warning(
+                                f"[Block] epoch candidate build failed: {_ee}")
+                        if _ins_att or _epoch_add or _epoch_rm:
                             _case_ok, _case_label, _case_snap = await _cpu(
                                 _state_root_maze_case_match,
                                 _post_snap, str(block.get('state_root', '')),
                                 str(block.get('reward_wallet') or ''),
                                 int(block.get('reward', 0) or 0), _cand_maze_keys,
-                                _ins_maze, _ins_att)
+                                _ins_maze, _ins_att, _epoch_add, _epoch_rm, True)
+                            if _case_ok and "epoch-add" in _case_label:
+                                for _ek, _ev in _epoch_add.items():
+                                    if _case_snap.get(_ek) == _ev:
+                                        try:
+                                            _eid = int(_ek.split(":")[1])
+                                            if self.db.db_type == "sqlite":
+                                                await self.db.execute_dml(
+                                                    "INSERT OR REPLACE INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES (?,?,?,?)",
+                                                    _eid, _ev["root"],
+                                                    int(_ev["count"]), 1)
+                                            else:
+                                                await self.db.execute_dml(
+                                                    "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
+                                                    _eid, _ev["root"],
+                                                    int(_ev["count"]), 1)
+                                        except Exception as _pe2:
+                                            logger.warning(
+                                                f"[Block] proven epoch persist failed {_ek}: {_pe2}")
                             if _case_ok and "mazeatt-inclusion-add" in _case_label:
                                 # Exact root proved these attestation
                                 # rows are producer state; persist them
