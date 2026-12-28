@@ -2144,8 +2144,8 @@ use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, 
 use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
-    race1_ok, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
-    RACE1_ACTIVATION_HEIGHT,
+    spacing_ok, eligible_commitment, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
+    GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, SPACING_ACTIVATION_HEIGHT,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -3504,16 +3504,11 @@ impl ConsensusEngine {
                 median_ancestor_timestamp(&anc_ts)
             ));
         }
-        // RACE-ALONE-1
-        if block_id >= RACE1_ACTIVATION_HEIGHT {
+        if block_id >= SPACING_ACTIVATION_HEIGHT {
             if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
                 let pts = parent.get("ts").and_then(Value::as_f64);
-                let pw = parent.get("winner").and_then(Value::as_str).unwrap_or("");
-                let bw = block.get("winner").and_then(Value::as_str).unwrap_or("");
-                let bwal = block.get("reward_wallet").and_then(Value::as_str).unwrap_or("");
-                let pwal = parent.get("reward_wallet").and_then(Value::as_str).unwrap_or("");
-                if !race1_ok(block_id, block_ts, pts, bw, pw, bwal, pwal) {
-                    return Err(format!("block {block_id}: RACE-ALONE-1 spacing/rotation violation"));
+                if !spacing_ok(block_id, block_ts, pts) {
+                    return Err(format!("block {block_id}: SPACING-1 violation"));
                 }
             }
         }
@@ -3621,7 +3616,30 @@ impl ConsensusEngine {
         let ld_rank = ld.get("rank").map(value_as_i64).unwrap_or(-1);
         let ld_widx = ld.get("winner_index").map(value_as_i64).unwrap_or(-1);
         let phash = block.get("phash").and_then(Value::as_str).unwrap_or("");
-        let order = compute_lottery_order(phash, block_id, block_ts as i64, &parsed_cands)?;
+        let mut draw_ts = block_ts as i64;
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
+            let parent = self.db.get_block_by_id(block_id - 1)?.ok_or_else(|| format!("block {block_id}: GLOBAL-ELIGIBLE-1 parent missing"))?;
+            let pts = parent.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+            draw_ts = pts as i64 + BLOCK_TIME as i64;
+            let derived_rows = self.db.get_eligible_mazes(block_id as i64)?;
+            let mut derived: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            for r in &derived_rows { if r.size > MIN_MAZE_SIZE as i64 { derived.insert(r.maze_id.to_ascii_lowercase(), r.size); } }
+            let sealed: std::collections::HashMap<String, i64> = parsed_cands.iter().map(|c| (c.maze_id.to_ascii_lowercase(), c.size)).collect();
+            if sealed != derived {
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={} derived={}", sealed.len(), derived.len()));
+            }
+            let tuples: Vec<(String, i64, u128)> = parsed_cands.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect();
+            let commit = ld.get("eligible_commitment").and_then(Value::as_str).unwrap_or("");
+            let count = ld.get("eligible_count").map(value_as_i64).unwrap_or(-1);
+            if commit != eligible_commitment(&tuples) || count != parsed_cands.len() as i64 {
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+            }
+            let takeover_pre = ld.get("takeover").and_then(Value::as_bool).unwrap_or(false);
+            if takeover_pre || ld_widx != ld_rank || ld_rank != global_rank(block_ts, pts, parsed_cands.len()) as i64 {
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 rank/takeover mismatch"));
+            }
+        }
+        let order = compute_lottery_order(phash, block_id, draw_ts, &parsed_cands)?;
         if ld_rank < 0
             || ld_widx < 0
             || (ld_rank as usize) >= order.len()
@@ -7033,10 +7051,10 @@ impl ConsensusEngine {
         let mut candidates: Vec<LotteryCandidate> = Vec::new();
         let mut rows_by_maze: HashMap<String, MazeRow> = HashMap::new();
         for m in eligible_mazes {
-            if !active_miner_ids.contains(&m.minerid) || m.size <= MIN_MAZE_SIZE as i64 {
+            if (block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&m.minerid)) || m.size <= MIN_MAZE_SIZE as i64 {
                 continue;
             }
-            if m.size >= 40
+            if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && m.size >= 40
                 && self
                     .maze_cache
                     .get(&m.seed, m.size as usize, m.walldensityppm.max(0) as u32, m.turbulenceppm.max(0) as u32)
@@ -7101,28 +7119,26 @@ impl ConsensusEngine {
                     rows_by_maze.remove(&c.maze_id);
                 }
             }
-            candidates = kept;
+            if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { candidates = kept; }
             if candidates.is_empty() {
                 return Ok(None);
             }
         }
 
-        // RACE-ALONE-1 producer filter: parent winner sits out this
-        // round after activation (unless alone past rotation gap).
-        if block_id >= RACE1_ACTIVATION_HEIGHT && candidates.len() > 1 {
-            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
-                let pmaze = parent.get("maze_attestation").and_then(|a| a.get("maze_id")).and_then(Value::as_str).unwrap_or("").to_string();
-                if !pmaze.is_empty() {
-                    candidates.retain(|c| !c.maze_id.eq_ignore_ascii_case(&pmaze));
-                }
-            }
-            if candidates.is_empty() { return Ok(None); }
-        }
-        let order = compute_lottery_order(&prev_hash, block_id, stamped_ts as i64, &candidates)?;
-        let winner_cand = &order[0];
+        let parent_ts = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+            .and_then(|b| b.get("ts").and_then(Value::as_f64)).unwrap_or(stamped_ts - BLOCK_TIME as f64);
+        let draw_ts = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { parent_ts as i64 + BLOCK_TIME as i64 } else { stamped_ts as i64 };
+        let order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
+        let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len()) } else { 0 };
+        let winner_cand = &order[rank];
         let winner_row = rows_by_maze
             .get(&winner_cand.maze_id)
             .ok_or_else(|| "missing winning maze row".to_string())?;
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) {
+            warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
+            *self.next_block_time.write() = now + 5.0;
+            return Ok(None);
+        }
         let Some(winner_miner) = self.db.get_miner(&winner_row.minerid)? else {
             return Ok(None);
         };
@@ -7520,9 +7536,11 @@ impl ConsensusEngine {
             "maze_state": maze_state,
             "lottery_draw": {
                 "candidates": ld_cands_json,
-                "rank": 0,
-                "winner_index": 0,
+                "rank": rank,
+                "winner_index": rank,
                 "takeover": false,
+                "eligible_commitment": eligible_commitment(&candidates.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect::<Vec<_>>()),
+                "eligible_count": candidates.len(),
             },
         });
         let block_hash = calculate_block_hash_value(&unsigned);
@@ -27048,20 +27066,26 @@ pub const BLOCK_PROOF_KEYS: [&str; 15] = [
 ];
 
 pub const BLOCK_TIME: u64 = 50;
-// RACE-ALONE-1 (Xaver 2026-12-29): see node.py. Activation-height
-// consensus: min spacing vs parent + winner/wallet rotation.
-pub const RACE1_ACTIVATION_HEIGHT: u64 = 13500;
-pub const RACE1_MIN_SPACING: f64 = 45.0;
-pub const RACE1_ROTATION_GAP: f64 = 150.0;
-pub fn race1_ok(height: u64, ts: f64, parent_ts: Option<f64>, winner: &str, parent_winner: &str, wallet: &str, parent_wallet: &str) -> bool {
-    if height < RACE1_ACTIVATION_HEIGHT { return true; }
-    let Some(pts) = parent_ts else { return true; };
-    if ts < pts + RACE1_MIN_SPACING { return false; }
-    if ts - pts <= RACE1_ROTATION_GAP {
-        if !winner.is_empty() && winner == parent_winner { return false; }
-        if !wallet.is_empty() && wallet.eq_ignore_ascii_case(parent_wallet) { return false; }
-    }
-    true
+// SPACING-1 + GLOBAL-ELIGIBLE-1 (Xaver 2026-12-29): rotation REMOVED.
+// Every producer draws from ALL eligible miners; verify recomputes the
+// set from parent state (size>5, lastactiveheight in ACTIVE window).
+// Draw ticket binds prev_hash+height+canonical slot ts (parent+50).
+pub const GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT: u64 = 14000;
+pub const SPACING_ACTIVATION_HEIGHT: u64 = 13500;
+pub const SPACING_MIN: f64 = 45.0;
+pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
+pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
+    if height < SPACING_ACTIVATION_HEIGHT { return true; }
+    match parent_ts { None => true, Some(pts) => ts >= pts + SPACING_MIN }
+}
+pub fn eligible_commitment(cands: &[(String, i64, u128)]) -> String {
+    let mut lines: Vec<String> = cands.iter().map(|(m, sz, w)| format!("{}:{}:{}", m.to_ascii_lowercase(), sz, w)).collect();
+    lines.sort();
+    crate::crypto::sha256_hex(lines.join("\n").as_bytes())
+}
+pub fn global_rank(ts: f64, parent_ts: f64, n: usize) -> usize {
+    if n <= 1 || ts <= parent_ts + GLOBAL_RANK_SLOT_SEC { return 0; }
+    (1 + ((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) / GLOBAL_RANK_SLOT_SEC) as usize).min(n - 1)
 }
 pub const BLOCK_FUTURE_SKEW: u64 = 600;
 pub const BLOCK_MAX_FORWARD_GAP: u64 = 30 * 24 * 3600;

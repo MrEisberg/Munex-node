@@ -541,26 +541,29 @@ EXTERNAL_PORT = CONFIG['node'].get('external_port', P2P_PORT)
 BIND_IP = CONFIG['node'].get('bind_ip', '0.0.0.0')
 RPC_BIND_IP = CONFIG['node'].get('rpc_bind_ip', DEFAULT_CONFIG['node']['rpc_bind_ip'])
 BLOCK_TIME = 50
-# RACE-ALONE-1 (Xaver 2026-12-29): consensus activation. From this height
-# verify enforces (a) min spacing vs parent and (b) winner/wallet rotation:
-# the same winner maze or reward wallet may not win consecutive blocks
-# unless 150s passed since parent ts (liveness if truly alone). Spacing
-# alone cannot stop front-running; rotation caps a 1-miner node at every
-# other height. Historical blocks below activation are untouched.
-RACE1_ACTIVATION_HEIGHT = 13500
-RACE1_MIN_SPACING = 45
-RACE1_ROTATION_GAP = 150
-def _race1_ok(height, ts, parent_ts, winner, parent_winner, wallet, parent_wallet):
-    if height < RACE1_ACTIVATION_HEIGHT or parent_ts is None:
-        return True
-    if ts < parent_ts + RACE1_MIN_SPACING:
-        return False
-    if ts - parent_ts <= RACE1_ROTATION_GAP:
-        if winner and parent_winner and str(winner)==str(parent_winner):
-            return False
-        if wallet and parent_wallet and str(wallet).lower()==str(parent_wallet).lower():
-            return False
-    return True
+# SPACING-1 + GLOBAL-ELIGIBLE-1 (Xaver 2026-12-29): rotation REMOVED
+# (no open-mining chain has it). Instead every producer draws from ALL
+# eligible miners and verify recomputes that set from parent state:
+# maze rows size>5 with lastactiveheight within ACTIVE window (state
+# column carried by snapshot/maze_updates, never local online/ping).
+# Draw ticket binds prev_hash+height+canonical slot ts (parent+50), so
+# choosing block ts cannot redraw. Rank escapes only by sealed time:
+# rank0 until parent+300s, then +1 per 300s (dead winner liveness).
+GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT = 14000
+SPACING_ACTIVATION_HEIGHT = 13500
+SPACING_MIN = 45
+GLOBAL_RANK_SLOT_SEC = 300
+def _spacing_ok(height, ts, parent_ts):
+    return height < SPACING_ACTIVATION_HEIGHT or parent_ts is None or ts >= parent_ts + SPACING_MIN
+def _eligible_commitment(cands):
+    lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+def _global_rank(ts, parent_ts, n):
+    if n <= 1 or ts <= parent_ts + GLOBAL_RANK_SLOT_SEC:
+        return 0
+    return min(n - 1, 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC))
+def _global_draw_ts(parent_ts):
+    return int(parent_ts) + BLOCK_TIME
 # : consensus timestamp skew allowance.
 # written into the genesis consensus record and must not change for an
 # health stays an operator/relay concern, never a validity predicate.
@@ -30280,7 +30283,7 @@ class PoSWConsensus:
                 _sz = _row.get("size")
                 if _sz is None or int(_sz) <= MIN_MAZE_SIZE:
                     continue
-                if str(_row.get("minerid", "") or "") not in _r64_online:
+                if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and str(_row.get("minerid", "") or "") not in _r64_online:
                     _r64_excl_offline += 1
                     continue
                 # SEAL-STALL-2: a local miner still waiting for its
@@ -30291,7 +30294,7 @@ class PoSWConsensus:
                 # miners are ready on their host node. Producer
                 # policy only; verify eligibility unchanged.
                 _r64_mid = str(_row.get("minerid", "") or "")
-                if (_r64_maze_sent is not None and _r64_mid not in _r64_foreign
+                if (block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and _r64_maze_sent is not None and _r64_mid not in _r64_foreign
                         and _r64_mid not in _r64_maze_sent):
                     _r64_excl_notready += 1
                     continue
@@ -30302,19 +30305,13 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
-            # RACE-ALONE-1 producer filter: parent winner sits out.
-            if block_id >= RACE1_ACTIVATION_HEIGHT and len(candidate_rows) > 1:
-                _par = await self.block_repo.get_by_id(block_id - 1)
-                _pmaze = str(((_par or {}).get("maze_attestation") or {}).get("maze_id") or "")
-                if _pmaze:
-                    candidate_rows = [r for r in candidate_rows if str(r.get("maze_id","")).lower() != _pmaze.lower()]
             self._produce_stage = "candidates"
             self._produce_stage_at = time.monotonic()
             logger.info(f"[SEAL-TIMING] block {block_id} candidates={len(candidate_rows)} scan_ms={(time.monotonic() - _seal_t0) * 1000:.1f}")
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             # AUTO-HEAL: stuck height -> draw only from small,
             # non-failed candidates (see _heal_filter_candidates).
-            _heal_on = self._heal_active(block_id)
+            _heal_on = self._heal_active(block_id) and block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT
             if _heal_on and candidate_rows:
                 self._heal_attempts += 1
                 candidate_rows = self._heal_filter_candidates(block_id, candidate_rows)
@@ -30358,7 +30355,8 @@ class PoSWConsensus:
                 _rem_w = _total_w
                 _k = 0
                 while _remaining:
-                    _draw = _maze_ticket(prev_hash, block_id, f"__draw__{_k}", _stamped_ts) % _rem_w
+                    _draw_ts = _global_draw_ts(float(latest.get('ts', _stamped_ts - BLOCK_TIME))) if (block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest) else _stamped_ts
+                    _draw = _maze_ticket(prev_hash, block_id, f"__draw__{_k}", _draw_ts) % _rem_w
                     _acc = 0
                     _pick = len(_remaining) - 1
                     for _i, (_w, _row) in enumerate(_remaining):
@@ -30391,6 +30389,9 @@ class PoSWConsensus:
             # scheduling so it can never index past the passing list.
             raw_rank = int(max(0.0, elapsed - BLOCK_TIME) // SLOT_TIMEOUT)
             rank = min(raw_rank, len(passing) - 1)
+            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing))
+                raw_rank = rank
             winner_row = passing[rank][1]
             winner = winner_row["maze_id"]
             winner_miner_id = winner_row.get("minerid")
@@ -30412,6 +30413,10 @@ class PoSWConsensus:
             _r50_foreign_winner = bool(
                 _r50_host_peer is not None and winner_miner_id
                 and winner_miner_id not in self.node.miner_websockets)
+            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
+                logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover")
+                self.node._next_block_time = time.time() + 5.0
+                return False
             if (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # R48-FIX5-1: resolve every candidate's miner once, then
                 # read the recent-winner window (last 20 blocks) a single
@@ -31144,7 +31149,7 @@ class PoSWConsensus:
                     self._heal_note_failure(block_id, winner_miner_id, "winner not in passing")
                     self.node._next_block_time = time.time() + 5.0
                     return False
-                _lottery_draw = {"candidates": _ld_cands, "rank": int(rank), "winner_index": int(_ld_widx), "takeover": bool(int(_ld_widx) != int(rank))}
+                _lottery_draw = {"candidates": _ld_cands, "rank": int(rank), "winner_index": int(_ld_widx), "takeover": bool(int(_ld_widx) != int(rank)), "eligible_commitment": _eligible_commitment(_ld_cands), "eligible_count": len(_ld_cands)}
             # TX-LOCK-RELEASE-1 Stage 1: stage the candidate inside a transaction,
             # then roll it back. The staged data (unsigned block, state root, txs)
             # is kept in memory; the DB is left unchanged and the lock is released,
@@ -39803,13 +39808,9 @@ class MicroCoreNode:
                 if not _block_timestamp_ok(block_ts, _anc):
                     logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)})")
                     return False
-                # RACE-ALONE-1
                 _par = await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None
-                if _par and not _race1_ok(_bid_v, float(block_ts), float(_par.get('ts') or 0) or None,
-                        block.get('winner') or (block.get('miners') or [None])[0],
-                        _par.get('winner') or (_par.get('miners') or [None])[0],
-                        block.get('reward_wallet'), _par.get('reward_wallet')):
-                    logger.warning(f"[Verify] Block {block['id']} RACE-ALONE-1 spacing/rotation violation")
+                if _par and not _spacing_ok(_bid_v, float(block_ts), float(_par.get('ts') or 0) or None):
+                    logger.warning(f"[Verify] Block {block['id']} SPACING-1 violation")
                     return False
 
         winner = block.get('winner') or (block.get('miners') or [None])[0]
@@ -39932,13 +39933,40 @@ class MicroCoreNode:
             except (TypeError, ValueError, OverflowError):
                 logger.warning(f"[Verify] Block {block['id']} lottery_draw rank/winner_index unparseable - rejecting")
                 return False
+            _ld_draw_ts = int(block.get("ts", 0))
+            if int(block.get("id", 0)) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                _gpar = await self.block_repo.get_by_id(int(block.get("id", 0)) - 1)
+                if not _gpar:
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 parent missing - rejecting")
+                    return False
+                _gpts = float(_gpar.get('ts') or 0)
+                _ld_draw_ts = _global_draw_ts(_gpts)
+                _cut = max(0, int(block.get("id", 0)) - ACTIVE_MINER_WINDOW_BLOCKS)
+                _rows = await self.maze_repo.get_candidate_light(_cut) if hasattr(self.maze_repo, 'get_candidate_light') else []
+                _derived = {}
+                for _r in (_rows or []):
+                    _rm = str(_r.get("maze_id", "") or "")
+                    try: _rs = int(_r.get("size", 0))
+                    except Exception: continue
+                    if _rm and _rs > MIN_MAZE_SIZE:
+                        _derived[_rm.lower()] = _rs
+                _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
+                if _sealed != _derived:
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} - rejecting")
+                    return False
+                if _ld.get("eligible_commitment") != _eligible_commitment(_ld_cands) or int(_ld.get("eligible_count", -1)) != len(_ld_cands):
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 commitment mismatch - rejecting")
+                    return False
+                if _ld.get("takeover") or _ld_widx != _ld_rank or _ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands)):
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 rank/takeover mismatch - rejecting")
+                    return False
             _ld_rem = sorted(_ld_pos, key=lambda p: str(p[1].get("maze_id", "")))
             _ld_rem_w = sum(_w for _w, _ in _ld_rem)
             _ld_passing = []
             _ld_k = 0
             try:
                 while _ld_rem:
-                    _ld_draw = _maze_ticket(str(block.get("phash", "")), int(block.get("id", 0)), f"__draw__{_ld_k}", int(block.get("ts", 0))) % _ld_rem_w
+                    _ld_draw = _maze_ticket(str(block.get("phash", "")), int(block.get("id", 0)), f"__draw__{_ld_k}", _ld_draw_ts) % _ld_rem_w
                     _ld_acc = 0
                     _ld_pick = len(_ld_rem) - 1
                     for _li, (_lw, _lr) in enumerate(_ld_rem):
