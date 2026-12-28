@@ -27106,7 +27106,7 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
     if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
         for c in cands {
             let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
-            let sz = c.get("size").map(value_as_i64).unwrap_or(0);
+            let sz = c.get("size").map(crate::state::value_as_i64).unwrap_or(0);
             if !mid.is_empty() && sz > MIN_MAZE_SIZE as i64 {
                 out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
             }
@@ -27116,7 +27116,7 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
         for u in upds {
             let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
             if mid.is_empty() { continue; }
-            let sz = u.get("new_size").map(value_as_i64).unwrap_or(0);
+            let sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
             if sz > MIN_MAZE_SIZE as i64 {
                 out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
             } else {
