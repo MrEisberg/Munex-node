@@ -40240,7 +40240,8 @@ class MicroCoreNode:
                     _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
                     for _k in _sealed)
                 if not _set_ok:
-                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} - rejecting")
+                    _szdiff = [(_k[:16], _sealed[_k], _derived.get(_k)) for _k in _sealed if _k in _derived and _sealed[_k] != _derived[_k] and _sealed[_k] != _own_final.get(_k)][:5]
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} size_diff={_szdiff} - rejecting")
                     return False
                 _commit = _ld.get("eligible_commitment")
                 _count = _ld.get("eligible_count")

@@ -3696,7 +3696,17 @@ impl ConsensusEngine {
                 derived.get(k).is_some_and(|d| v == d || own_final.get(k) == Some(v))
             });
             if !set_ok {
-                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={} derived={}", sealed.len(), derived.len()));
+                let mut missing: Vec<String> = derived.keys().filter(|k| !sealed.contains_key(*k)).take(3).cloned().collect();
+                missing.sort();
+                let mut extra: Vec<String> = sealed.keys().filter(|k| !derived.contains_key(*k)).take(3).cloned().collect();
+                extra.sort();
+                let mut size_diff: Vec<String> = sealed.iter()
+                    .filter(|(k, v)| derived.get(*k).is_some_and(|d| *v != d) && own_final.get(*k) != Some(*v))
+                    .take(5)
+                    .map(|(k, v)| format!("({}: sealed={} derived={:?})", &k[..k.len().min(16)], v, derived.get(k)))
+                    .collect();
+                size_diff.sort();
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={} derived={} missing={missing:?} extra={extra:?} size_diff={size_diff:?}", sealed.len(), derived.len()));
             }
             let tuples: Vec<(String, i64, u128)> = parsed_cands.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect();
             let commit_v = ld.get("eligible_commitment").filter(|v| !v.is_null());
