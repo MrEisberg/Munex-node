@@ -942,7 +942,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "candidate-prepared-signing-13540"
+BUILD_MARKER = "loginput-takeover-relax-13540"
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
 # mtime so an old node.py restarted by auto-update looks old in
@@ -30982,7 +30982,11 @@ class PoSWConsensus:
                          and (now - prev_ts) > _stale_takeover_threshold(block_id)
                          and float(_stamped_ts) >= float(prev_ts) + _stale_takeover_threshold(block_id))
             _ac_winner_dead = False
-            if _ac_stale and not _r50_foreign_winner:
+            # LOGINPUT13540: foreign-relay winner must not bypass
+            # stale takeover (log my8ydz61 foreign timeouts).
+            # Hosted takeover first at parent+900; foreign relay
+            # only if no hosted candidate taken.
+            if _ac_stale:
                 if winner_miner_id and winner_miner_id in self.node.miner_websockets:
                     _ok_w, _why_w, _ = await _ac_validate(winner, winner_miner_id, winner_elect_size)
                     # ALL-CAUSES-2 hosted-dead trigger: winner is
@@ -30994,7 +30998,7 @@ class PoSWConsensus:
                         logger.warning(f"[ALL-CAUSES-2] block {block_id}: hosted winner {str(winner)[:16]} dead for selection ({_why_w}) parent age {now-prev_ts:.0f}s - takeover")
                 else:
                     _ac_winner_dead = True
-            if _ac_stale and _ac_winner_dead and not _r50_foreign_winner:
+            if _ac_stale and _ac_winner_dead:
                 _ac_taken = False
                 # LOG6-2 hosted connected first in draw order.
                 _offs = sorted(range(1, len(passing) + 1), key=lambda _o: 0 if str(passing[(rank + _o) % len(passing)][1].get("minerid", "") or "") in self.node.miner_websockets else 1)

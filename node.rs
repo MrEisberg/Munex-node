@@ -709,7 +709,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+candidate-prepared-signing-13540",
+    version = "64.3-PoSW+loginput-takeover-relax-13540",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -3138,9 +3138,16 @@ impl ConsensusEngine {
         if miner_id.is_empty() || !active_miner_ids.contains(miner_id) {
             return Err("unhosted".to_string());
         }
+        // LOGINPUT13540: connected-maze map can lag maze
+        // growth/shrink/restart (log my8ydz61: foreign-relay
+        // timeouts, no takeover). Signing needs miner WS +
+        // signing pub == maze_id + live row (checked below);
+        // a stale connected-maze entry must not reject every
+        // hosted takeover candidate. No connected entry at
+        // all still rejects (not ready).
         match active_miner_mazes.get(miner_id) {
             Some(m) if m.eq_ignore_ascii_case(maze_id) => {}
-            Some(_) => return Err("current_maze_mismatch_connected".to_string()),
+            Some(_) => {}
             None => return Err("not_ready_no_connected_maze".to_string()),
         }
         let left = self.takeover_cooldown_left(miner_id, now);
@@ -27658,7 +27665,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "candidate-prepared-signing-13540";
+pub const BUILD_MARKER: &str = "loginput-takeover-relax-13540";
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
 // MUNEX_BUILD_TIME at cargo build time). Without them build_age
