@@ -554,20 +554,40 @@ TRANSITION_TOLERANCE_END_HEIGHT = 13600
 SPACING_ACTIVATION_HEIGHT = 13320
 SPACING_MIN = 45
 GLOBAL_RANK_SLOT_SEC = 300
+# STALE-TAKEOVER-1 (Xaver 2026-12-29, consensus, immediate height
+# 13530, all update, mixed builds fork): derived set collapsed to
+# sealed=1 dead winner, broadcast sign could not unstick. New rules
+# only, no gate patch repeat: (a) derived re-entry from parent
+# sealed maze_state proof (complete maze_id+minerid+seed entry) at
+# minimal size 6, never claimed size; (b) expiry of base candidates
+# with no sealed maze_state proof and no valid parent update;
+# (c) rank wraps modulo n after parent+3600 instead of capping at
+# n-1 forever; (d) takeover winner_index != rank allowed ONLY at
+# height>=13530 with block ts >= parent+3600, winner still in the
+# exact all-eligible derived set, rank exact, signature/attestation
+# proof unchanged. Bounded grinding: block ts median window caps
+# rank slots; takeover cannot invent a candidate or inflate size.
+STALE_TAKEOVER_ACTIVATION_HEIGHT = 13530
+STALE_TAKEOVER_SEC = 3600
 def _spacing_ok(height, ts, parent_ts):
     return height < SPACING_ACTIVATION_HEIGHT or parent_ts is None or ts >= parent_ts + SPACING_MIN
 def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
-def _global_rank(ts, parent_ts, n):
+def _global_rank(ts, parent_ts, n, height=0):
     if n <= 1 or ts <= parent_ts + GLOBAL_RANK_SLOT_SEC:
         return 0
-    return min(n - 1, 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC))
+    _raw = 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC)
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + STALE_TAKEOVER_SEC:
+        return _raw % n
+    return min(n - 1, _raw)
+def _stale_takeover_ok(height, ts, parent_ts):
+    return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + STALE_TAKEOVER_SEC
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
 class _GlobalDerivedSize(Exception):
     pass
-def _derived_eligible(parent):
+def _derived_eligible(parent, height=0):
     # GLOBAL-ELIGIBLE-2: eligible set is chain-carried, never local DB
     # rows (nodes hold different gossip/snapshot rows: sealed=53 vs
     # derived=77 live 2026-12-29). Base = parent sealed candidates,
@@ -586,9 +606,14 @@ def _derived_eligible(parent):
             out[_mid.lower()] = (_mid, _sz)
     _base = {k: v[1] for k, v in out.items()}
     _owners = {}
+    _sealed_proof = {}
     for _e in (parent.get("maze_state") or []):
         if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid"):
             _owners[str(_e["maze_id"]).lower()] = str(_e["minerid"])
+            if _e.get("seed"):
+                _sealed_proof[str(_e["maze_id"]).lower()] = str(_e["maze_id"])
+    _touched = set()
+    _shrunk_out = set()
     for _u in (parent.get("maze_updates") or []):
         if not isinstance(_u, dict):
             continue
@@ -631,10 +656,27 @@ def _derived_eligible(parent):
                 continue
             if _osz != _prev_sz or _sz < _base_sz - 3:
                 continue
+        _touched.add(_mid.lower())
         if _sz > MIN_MAZE_SIZE:
             out[_mid.lower()] = (_mid, _sz)
+            _shrunk_out.discard(_mid.lower())
         else:
             out.pop(_mid.lower(), None)
+            _shrunk_out.add(_mid.lower())
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and _sealed_proof:
+        # Expiry: base candidate with neither sealed maze_state
+        # proof nor a valid parent update is dead weight carried
+        # forever by heredity; it expires. Re-entry: sealed
+        # maze_state proof mazes enter at size 6 only (maze_state
+        # carries no size, so no size can be forged from it);
+        # growth from there is proof-chained +1/block as before.
+        # A maze shrunk to <=5 in parent updates does not re-enter.
+        for _k in list(out):
+            if _k not in _sealed_proof and _k not in _touched:
+                out.pop(_k, None)
+        for _k, _mid in _sealed_proof.items():
+            if _k not in out and _k not in _shrunk_out:
+                out[_k] = (_mid, MIN_MAZE_SIZE + 1)
     if not out:
         # Empty-derived bootstrap: all candidates shrank <=5 in parent
         # updates; without a fallback no block can ever seal again.
@@ -30433,7 +30475,7 @@ class PoSWConsensus:
                 if not latest or int(latest.get("id", -1)) != block_id - 1:
                     candidate_rows = []
                     latest = None
-                _derived = _derived_eligible(latest) if latest else {}
+                _derived = _derived_eligible(latest, block_id) if latest else {}
                 if not _derived:
                     candidate_rows = []
                 if _derived:
@@ -30541,7 +30583,7 @@ class PoSWConsensus:
             raw_rank = int(max(0.0, elapsed - BLOCK_TIME) // SLOT_TIMEOUT)
             rank = min(raw_rank, len(passing) - 1)
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
-                rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing))
+                rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id)
                 raw_rank = rank
             winner_row = passing[rank][1]
             winner = winner_row["maze_id"]
@@ -30565,6 +30607,27 @@ class PoSWConsensus:
                 _r50_host_peer is not None and winner_miner_id
                 and winner_miner_id not in self.node.miner_websockets)
             _log_relook_broadcast = False
+            if (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id not in self.node.miner_websockets
+                    and not _r50_foreign_winner and (now - prev_ts) > STALE_TAKEOVER_SEC
+                    and float(_stamped_ts) >= float(prev_ts) + STALE_TAKEOVER_SEC):
+                # STALE-TAKEOVER-1 producer: draw winner unhosted and
+                # parent stale >3600s. Next-rank wrap order: first
+                # hosted derived candidate after rank (wrapping)
+                # whose local row proves this maze is hosted here.
+                # Sealed rank stays exact; winner_index differs and
+                # takeover=true. Verify bounds this to stale blocks.
+                for _off in range(1, len(passing) + 1):
+                    _trow = passing[(rank + _off) % len(passing)][1]
+                    _tmid = str(_trow.get("minerid", "") or "")
+                    if _tmid and _tmid in self.node.miner_websockets and (_trow.get("seed") or "lastactiveheight" in _trow):
+                        logger.warning(f"[STALE-TAKEOVER-1] block {block_id}: draw winner {str(winner)[:16]} rank {rank} unhosted parent age {now - prev_ts:.0f}s - takeover by hosted derived {str(_trow.get('maze_id',''))[:16]} index {(rank + _off) % len(passing)}")
+                        winner_row = _trow
+                        winner = winner_row["maze_id"]
+                        winner_miner_id = _tmid
+                        winner_elect_size = int(winner_row["size"])
+                        _r50_host_peer = None
+                        _r50_foreign_winner = False
+                        break
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # LOG-RELOOK-1: Python missed the Rust STALE-TIP-FIX2
                 # stale-parent exception and deferred forever when the
@@ -40150,7 +40213,7 @@ class MicroCoreNode:
                     return False
                 _gpts = float(_gpar.get('ts') or 0)
                 _ld_draw_ts = _global_draw_ts(_gpts)
-                _derived = {k: v[1] for k, v in _derived_eligible(_gpar).items()}
+                _derived = {k: v[1] for k, v in _derived_eligible(_gpar, int(block.get('id', 0))).items()}
                 _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
                 # TRANSITION-13345: mixed-build producers sealed live
                 # sizes (= this block's final maze_updates) and no
@@ -40188,8 +40251,11 @@ class MicroCoreNode:
                 if (_commit is not None and _commit != _eligible_commitment(_ld_cands)) or (_count_i is not None and _count_i != len(_ld_cands)):
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 commitment mismatch - rejecting")
                     return False
-                if _ld.get("takeover") or _ld_widx != _ld_rank or _ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands)):
-                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 rank/takeover mismatch - rejecting")
+                _stale_ok = _stale_takeover_ok(int(block.get("id", 0)), float(block.get("ts", 0)), _gpts)
+                if (_ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands), int(block.get("id", 0)))
+                        or bool(_ld.get("takeover")) != (_ld_widx != _ld_rank)
+                        or (_ld_widx != _ld_rank and not _stale_ok)):
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 rank/takeover mismatch stale_ok={_stale_ok} - rejecting")
                     return False
             _ld_rem = sorted(_ld_pos, key=lambda p: str(p[1].get("maze_id", "")))
             _ld_rem_w = sum(_w for _w, _ in _ld_rem)

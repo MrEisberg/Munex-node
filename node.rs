@@ -2159,6 +2159,7 @@ use crate::types::{
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
+    stale_takeover_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -3656,7 +3657,7 @@ impl ConsensusEngine {
             let parent = self.db.get_block_by_id(block_id - 1)?.ok_or_else(|| format!("block {block_id}: GLOBAL-ELIGIBLE-1 parent missing"))?;
             let pts = parent.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             draw_ts = pts as i64 + BLOCK_TIME as i64;
-            let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent).into_iter().map(|(k, v)| (k, v.1)).collect();
+            let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent, block_id).into_iter().map(|(k, v)| (k, v.1)).collect();
             let sealed: std::collections::HashMap<String, i64> = parsed_cands.iter().map(|c| (c.maze_id.to_ascii_lowercase(), c.size)).collect();
             // TRANSITION-13345: IDs exact vs derived; size = derived
             // OR this block's own final maze_update size. Missing
@@ -3715,8 +3716,11 @@ impl ConsensusEngine {
                 }
             }
             let takeover_pre = ld.get("takeover").and_then(Value::as_bool).unwrap_or(false);
-            if takeover_pre || ld_widx != ld_rank || ld_rank != global_rank(block_ts, pts, parsed_cands.len()) as i64 {
-                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 rank/takeover mismatch"));
+            let stale_ok = stale_takeover_ok(block_id, block_ts, pts);
+            if ld_rank != global_rank(block_ts, pts, parsed_cands.len(), block_id) as i64
+                || takeover_pre != (ld_widx != ld_rank)
+                || (ld_widx != ld_rank && !stale_ok) {
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 rank/takeover mismatch stale_ok={stale_ok}"));
             }
         }
         let order = compute_lottery_order(phash, block_id, draw_ts, &parsed_cands)?;
@@ -7182,7 +7186,7 @@ impl ConsensusEngine {
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
             match self.db.get_block_by_id(block_id - 1) {
                 Ok(Some(parent)) => {
-                let derived = derived_eligible(&parent);
+                let derived = derived_eligible(&parent, block_id);
                 if derived.is_empty() {
                     // GLOBAL-ELIGIBLE-2: never fall back to local rows.
                     candidates = Vec::new();
@@ -7267,8 +7271,32 @@ impl ConsensusEngine {
         }
         let draw_ts = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { parent_ts as i64 + BLOCK_TIME as i64 } else { stamped_ts as i64 };
         let order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
-        let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len()) } else { 0 };
-        let winner_cand = &order[rank];
+        let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len(), block_id) } else { 0 };
+        let mut winner_index = rank;
+        let mut winner_cand = order[rank].clone();
+        // STALE-TAKEOVER-1 producer (see node.py): draw winner not
+        // hosted here and parent stale >3600s: next-rank wrap order,
+        // first hosted derived candidate with a local maze row.
+        // Sealed rank exact, winner_index differs, takeover=true.
+        if block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+            && now - parent_ts0 > STALE_TAKEOVER_SEC
+            && stamped_ts >= parent_ts + STALE_TAKEOVER_SEC
+            && !rows_by_maze.get(&winner_cand.maze_id)
+                .map(|r| active_miner_ids.contains(&r.minerid)).unwrap_or(false)
+        {
+            for off in 1..=order.len() {
+                let idx = (rank + off) % order.len();
+                let cand = &order[idx];
+                if let Some(row) = rows_by_maze.get(&cand.maze_id) {
+                    if active_miner_ids.contains(&row.minerid) && !row.seed.is_empty() {
+                        warn!("[STALE-TAKEOVER-1] block {block_id}: draw winner {} rank {rank} unhosted parent age {:.0}s - takeover by hosted derived {} index {idx}", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, &cand.maze_id[..cand.maze_id.len().min(16)]);
+                        winner_cand = cand.clone();
+                        winner_index = idx;
+                        break;
+                    }
+                }
+            }
+        }
         // STALE-TIP-FIX2: no-local-row winner: resolve minerid from
         // parent maze_state, then local maze/miner rows by minerid.
         if !rows_by_maze.contains_key(&winner_cand.maze_id) {
@@ -7432,7 +7460,7 @@ impl ConsensusEngine {
                 }
                 idx
             };
-            for cand in std::iter::once(winner_cand).chain(candidates.iter()) {
+            for cand in std::iter::once(&winner_cand).chain(candidates.iter()) {
                 let key = cand.maze_id.to_ascii_lowercase();
                 if cand.size <= MIN_MAZE_SIZE as i64 || !seen_ap.insert(key) {
                     continue;
@@ -7750,8 +7778,8 @@ impl ConsensusEngine {
             "lottery_draw": {
                 "candidates": ld_cands_json,
                 "rank": rank,
-                "winner_index": rank,
-                "takeover": false,
+                "winner_index": winner_index,
+                "takeover": winner_index != rank,
                 "eligible_commitment": eligible_commitment(&candidates.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect::<Vec<_>>()),
                 "eligible_count": candidates.len(),
             },
@@ -27321,6 +27349,16 @@ pub const TRANSITION_TOLERANCE_END_HEIGHT: u64 = 13600;
 pub const SPACING_ACTIVATION_HEIGHT: u64 = 13320;
 pub const SPACING_MIN: f64 = 45.0;
 pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
+// STALE-TAKEOVER-1 (see node.py): consensus, immediate height 13530,
+// all update, mixed builds fork. Derived re-entry from sealed
+// maze_state proof at size 6, expiry of unproven base candidates,
+// rank wrap after parent+3600, takeover winner_index != rank only
+// then, winner in exact all-eligible derived set, proof unchanged.
+pub const STALE_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13530;
+pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
+pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
+    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + STALE_TAKEOVER_SEC
+}
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }
     match parent_ts { None => true, Some(pts) => ts >= pts + SPACING_MIN }
@@ -27330,7 +27368,7 @@ pub fn eligible_commitment(cands: &[(String, i64, u128)]) -> String {
     lines.sort();
     crate::crypto::sha256_hex(lines.join("\n").as_bytes())
 }
-pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (String, i64)> {
+pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMap<String, (String, i64)> {
     // GLOBAL-ELIGIBLE-2: chain-carried set, never local DB rows.
     let mut out: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
     if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
@@ -27344,15 +27382,21 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
     }
     let base: std::collections::HashMap<String, i64> = out.iter().map(|(k, v)| (k.clone(), v.1)).collect();
     let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut sealed_proof: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
         for e in ms {
             let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
             let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
             if !mid.is_empty() && !owner.is_empty() {
                 owners.insert(mid.to_ascii_lowercase(), owner.to_string());
+                if !e.get("seed").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    sealed_proof.insert(mid.to_ascii_lowercase(), mid.to_string());
+                }
             }
         }
     }
+    let mut touched: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut shrunk_out: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(upds) = parent.get("maze_updates").and_then(Value::as_array) {
         for u in upds {
             let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
@@ -27375,10 +27419,24 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
                 let osz = u.get("old_size").map(crate::state::value_as_i64).unwrap_or(0);
                 if osz != prev_sz || sz < base_sz - 3 { continue; }
             }
+            touched.insert(mid.to_ascii_lowercase());
             if sz > MIN_MAZE_SIZE as i64 {
                 out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
+                shrunk_out.remove(&mid.to_ascii_lowercase());
             } else {
                 out.remove(&mid.to_ascii_lowercase());
+                shrunk_out.insert(mid.to_ascii_lowercase());
+            }
+        }
+    }
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && !sealed_proof.is_empty() {
+        // Expiry + re-entry (see node.py): unproven base candidate
+        // expires; sealed maze_state proof maze enters at size 6
+        // only, never claimed size; shrunk-out does not re-enter.
+        out.retain(|k, _| sealed_proof.contains_key(k) || touched.contains(k));
+        for (k, mid) in &sealed_proof {
+            if !out.contains_key(k) && !shrunk_out.contains(k) {
+                out.insert(k.clone(), (mid.clone(), MIN_MAZE_SIZE as i64 + 1));
             }
         }
     }
@@ -27396,9 +27454,10 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
     }
     out
 }
-pub fn global_rank(ts: f64, parent_ts: f64, n: usize) -> usize {
+pub fn global_rank(ts: f64, parent_ts: f64, n: usize, height: u64) -> usize {
     if n <= 1 || ts <= parent_ts + GLOBAL_RANK_SLOT_SEC { return 0; }
-    (1 + ((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) / GLOBAL_RANK_SLOT_SEC) as usize).min(n - 1)
+    let raw = 1 + ((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) / GLOBAL_RANK_SLOT_SEC) as usize;
+    if stale_takeover_ok(height, ts, parent_ts) { raw % n } else { raw.min(n - 1) }
 }
 pub const BLOCK_FUTURE_SKEW: u64 = 600;
 pub const BLOCK_MAX_FORWARD_GAP: u64 = 30 * 24 * 3600;
