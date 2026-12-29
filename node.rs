@@ -7094,32 +7094,49 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let now = unix_now_f64();
+        let block_id = self.height();
+        // STALE-TIP-FIX2: parent age bounds every producer deferral.
+        // height() is next block id (tip+1); peer_max uses same
+        // convention: seed tip13529 height/block_id13530 peer_max13531
+        // is peer ahead by one and already satisfies >. Timeout allowance
+        // is >=, deferral remains > (peer == block_id is not ahead
+        // in next-id convention and must seal normally when young).
+        let parent_ts0 = self.db.get_recent_timestamps(block_id.saturating_sub(1), 1).ok()
+            .and_then(|v| v.into_iter().next()).unwrap_or(now);
+        let stale_timeout = block_id > 0 && now - parent_ts0 > 600.0;
         if now < self.next_block_time() {
-            return Ok(None);
+            if stale_timeout && self.next_block_time() > now + 60.0 {
+                warn!("[STALE-TIP-FIX2] block {block_id}: parent age {:.0}s, clamping next_block_time", now - parent_ts0);
+                *self.next_block_time.write() = now;
+            } else {
+                return Ok(None);
+            }
         }
-        if self.import_in_flight() {
+        if self.import_in_flight() && !stale_timeout {
             *self.next_block_time.write() = (now + 2.0).max(self.next_block_time());
             return Ok(None);
+        }
+        if self.import_in_flight() && stale_timeout {
+            warn!("[STALE-TIP-FIX2] block {block_id}: import in flight but parent age {:.0}s >600s - preparing competing seal", now - parent_ts0);
         }
         if peer_count == 0
             && !self.config.p2p.bootstrap_nodes.is_empty()
             && !self.config.allow_new_genesis
+            && !stale_timeout
         {
             *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
             return Ok(None);
         }
-        let block_id = self.height();
         // SEAL-STALE-TIP-1: never seal if a peer is already ahead,
         // unless STALE-TIP-TIMEOUT-1: parent >600s old and import of
         // the ahead block is not progressing (seed 13530 vs peer
         // 13531 deadlock 2026-12-29). Producer policy only, fork
         // choice resolves competing block, verify unchanged.
-        if peer_max_height > block_id {
-            let parent_ts = self.db.get_recent_timestamps(block_id.saturating_sub(1), 1).ok()
-                .and_then(|v| v.into_iter().next()).unwrap_or(now);
-            if now - parent_ts > 600.0 {
-                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} ahead but parent age {:.0}s >600s - sealing competing block", now - parent_ts);
-            } else {
+        if peer_max_height >= block_id {
+            let parent_ts = parent_ts0;
+            if stale_timeout {
+                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} >= block, parent age {:.0}s >600s - sealing competing block", now - parent_ts);
+            } else if peer_max_height > block_id {
                 warn!("[SEAL-STALE-TIP-1] block {block_id}: peer height {peer_max_height} ahead - deferring seal");
                 *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
                 return Ok(None);
@@ -7253,22 +7270,43 @@ impl ConsensusEngine {
         let order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
         let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len()) } else { 0 };
         let winner_cand = &order[rank];
+        // STALE-TIP-FIX2: no-local-row winner: resolve minerid from
+        // parent maze_state, then local maze/miner rows by minerid.
+        if !rows_by_maze.contains_key(&winner_cand.maze_id) {
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+                let mid = parent.get("maze_state").and_then(Value::as_array)
+                    .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
+                        .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
+                    .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string()));
+                if let Some(mid) = mid {
+                    let row = self.db.get_maze_by_id(&mid).ok().flatten()
+                        .or_else(|| self.db.get_mazes_by_miner(&mid).ok()
+                            .and_then(|v| v.into_iter().next()));
+                    if let Some(row) = row {
+                        rows_by_maze.insert(winner_cand.maze_id.clone(), row);
+                    }
+                }
+            }
+        }
         let winner_row = match rows_by_maze.get(&winner_cand.maze_id) {
-            Some(r) => r,
+            Some(r) => r.clone(),
             None => {
-                // GLOBAL-ELIGIBLE-2: derived winner may have no local
-                // row (foreign/snapshot). Defer, never error-loop.
-                warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row - deferring", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
+                warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
                 *self.next_block_time.write() = now + 5.0;
                 return Ok(None);
             }
         };
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) {
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) && !stale_timeout {
             warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         }
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) && stale_timeout {
+            warn!("[STALE-TIP-FIX2] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing for foreign sign relay", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+        }
         let Some(winner_miner) = self.db.get_miner(&winner_row.minerid)? else {
+            warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_row.minerid[..winner_row.minerid.len().min(16)]);
+            *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         };
 
@@ -7710,7 +7748,7 @@ impl ConsensusEngine {
             .and_then(|v| v.into_iter().next()).unwrap_or_else(unix_now_f64);
         let stale_timeout = unix_now_f64() - stale_parent_ts > 600.0;
         if (peer_max_height > candidate.block_id && !stale_timeout)
-            || self.import_in_flight()
+            || (self.import_in_flight() && !stale_timeout)
             || self.height() != candidate.block_id
         {
             warn!(
@@ -18902,6 +18940,17 @@ impl P2pManager {
             .values()
             .map(|p| p.to_peer_info())
             .collect()
+    }
+
+    pub fn send_foreign_sign_req(&self, miner_id: &str, payload: Vec<u8>) -> bool {
+        let Some(host) = self.foreign_miners.read().get(miner_id).map(|r| r.host_node_id.clone()) else {
+            return false;
+        };
+        let peers = self.peers.read();
+        let Some(peer) = peers.values().find(|p| p.node_id.eq_ignore_ascii_case(&host)) else {
+            return false;
+        };
+        self.send_message(peer, MSG_SIGN_REQ, payload)
     }
 
     /// Highest known peer height (real reported height across connected peers,
@@ -34149,7 +34198,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let rx = prod_hub.register_sign_waiter(&cand.winner_miner_id);
-                    let sent = prod_hub.send_json_to_miner(
+                    let mut sent = prod_hub.send_json_to_miner(
                         &cand.winner_miner_id,
                         &json!({
                             "type": "produce_block",
@@ -34159,6 +34208,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             "height": cand.block_id,
                         }),
                     );
+                    if !sent {
+                        // STALE-TIP-FIX2 foreign sign relay: winner
+                        // hosted on peer, MSG_SIGN_REQ to host node,
+                        // MSG_SIGN_RESP completes same waiter.
+                        let payload = serde_json::to_vec(&json!({
+                            "miner_id": cand.winner_miner_id,
+                            "block_id": cand.block_id,
+                            "block": cand.unsigned_block,
+                            "pending_txs": [],
+                            "prev_hash": cand.prev_hash,
+                            "height": cand.block_id,
+                        })).unwrap_or_default();
+                        sent = prod_p2p.send_foreign_sign_req(&cand.winner_miner_id, payload);
+                        if sent {
+                            warn!("[STALE-TIP-FIX2] relayed sign request block #{} winner={} to foreign host", cand.block_id, cand.winner_miner_id);
+                        }
+                    }
                     if !sent {
                         prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
                         continue;

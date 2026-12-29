@@ -29545,7 +29545,7 @@ class PoSWConsensus:
             _seal_parent_age = time.time() - float((_seal_latest or {}).get('ts', 0) or 0)
         except Exception:
             _seal_parent_age = 0.0
-        if _seal_ahead > block_id and _seal_parent_age > 600:
+        if _seal_ahead >= block_id and _seal_parent_age > 600:
             logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer {_seal_ahead} ahead parent age {_seal_parent_age:.0f}s - sealing competing signed block")
         elif _seal_ahead > block_id:
             logger.warning(f"[SEAL-STALE-TIP-2] block {block_id}: peer height {_seal_ahead} already ahead — not sealing signed block, syncing instead")
@@ -30231,6 +30231,15 @@ class PoSWConsensus:
             return False
 
         block_id = self.node.height
+        # STALE-TIP-FIX2: far-future next_block_time (future-ts import)
+        # must not freeze sealing when parent is >600s old.
+        try:
+            _pa = time.time() - float((latest or {}).get('ts', 0) or 0)
+        except Exception:
+            _pa = 0.0
+        if _pa > 600 and self.node._next_block_time > time.time() + 60:
+            logger.warning(f"[STALE-TIP-FIX2] block {block_id}: parent age {_pa:.0f}s, clamping next_block_time")
+            self.node._next_block_time = time.time()
         prev_hash = self.node.last_hash
         if not prev_hash and block_id > 0:
             # INTEGRITY-1: never seal phash='' (live 9387). Reload tip.
@@ -30254,7 +30263,7 @@ class PoSWConsensus:
                 _parent_age = time.time() - float((latest or {}).get('ts', 0) or 0)
             except Exception:
                 _parent_age = 0.0
-            if _ahead_h > block_id and _parent_age > 600:
+            if _ahead_h >= block_id and _parent_age > 600:
                 logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer {_ahead_h} ahead but parent age {_parent_age:.0f}s >600s, import not progressing - sealing competing block")
             elif _ahead_h > block_id:
                 logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead_h} already ahead — syncing instead of sealing")
@@ -30548,7 +30557,7 @@ class PoSWConsensus:
                 _r50_host_peer is not None and winner_miner_id
                 and winner_miner_id not in self.node.miner_websockets)
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
-                logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover")
+                logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                 self.node._next_block_time = time.time() + 5.0
                 return False
             if (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
