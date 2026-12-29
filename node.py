@@ -858,7 +858,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "issue5-median-spacing-recovery-13538"
+BUILD_MARKER = "log6-actual-size-signing-pending-13532"
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -30643,7 +30643,14 @@ class PoSWConsensus:
                             _dbrow = await self.maze_repo.get_by_maze_id(_mid)
                             _row = dict(_dbrow or {})
                         _row["maze_id"] = _mid
-                        _row["size"] = _sz
+                        # LOG6-1 actual authoritative transition:
+                        # local/live row size over derived re-entry 6.
+                        _actual_sz = int(_row.get("size", 0) or 0)
+                        if block_id < TRANSITION_TOLERANCE_END_HEIGHT and _actual_sz > MIN_MAZE_SIZE and _actual_sz <= 255 and _actual_sz != _sz:
+                            logger.warning(f"[LOG6-1] block {block_id}: candidate {str(_mid)[:16]} derived size {_sz} -> actual {_actual_sz}")
+                            _row["size"] = _actual_sz
+                        else:
+                            _row["size"] = _sz
                         if not _row.get("minerid"):
                             # STALE-TIP-FIX4: chain-carried owner from
                             # parent maze_state, sign relay reachable
@@ -30835,7 +30842,9 @@ class PoSWConsensus:
                     _ac_winner_dead = True
             if _ac_stale and _ac_winner_dead and not _r50_foreign_winner:
                 _ac_taken = False
-                for _off in range(1, len(passing) + 1):
+                # LOG6-2 hosted connected first in draw order.
+                _offs = sorted(range(1, len(passing) + 1), key=lambda _o: 0 if str(passing[(rank + _o) % len(passing)][1].get("minerid", "") or "") in self.node.miner_websockets else 1)
+                for _off in _offs:
                     _tidx = (rank + _off) % len(passing)
                     _trow = passing[_tidx][1]
                     if str(_trow.get("maze_id", "")).lower() == str(winner).lower():
@@ -31860,7 +31869,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + (20 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 60)
+                _ss3_deadline = time.monotonic() + (5 if (_lottery_draw or {}).get("takeover") else (10 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 20))  # LOG6-4 no 30/60s stall, next hosted same round via cooldown redraw
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -31952,9 +31961,8 @@ class PoSWConsensus:
                     logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
                 self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
-                # AUTO-HEAL: redraw in 5s, not BLOCK_TIME; late
-                # signature is still checked at produce_block top.
-                self.node._next_block_time = time.time() + 5.0
+                # LOG6-4: redraw immediately, next hosted candidate.
+                self.node._next_block_time = time.time()
                 return False
             except Exception as e:
                 self.node._block_sign_futures.pop(winner_miner_id, None)

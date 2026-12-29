@@ -7386,9 +7386,35 @@ impl ConsensusEngine {
                 })
             };
             let mut kept: Vec<LotteryCandidate> = Vec::with_capacity(candidates.len());
-            for c in candidates.iter().cloned() {
+            for mut c in candidates.iter().cloned() {
                 let actual = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size));
+                // LOG6-1: derived re-entry size 6 vs actual 12-17
+                // (mcx__6.log 70x excluding size6). Actual size is
+                // authoritative in transition when a catch proof
+                // for actual exists (pending chain or DB proof):
+                // sealed size=actual, proof_final/own_final makes
+                // eligible_set_ok accept, attestation resolves.
+                // No proof -> keep derived size, never inflate.
+                if block_id < TRANSITION_TOLERANCE_END_HEIGHT {
+                    if let Some(a) = actual {
+                        if a > MIN_MAZE_SIZE as i64 && a <= 255 && a != c.size {
+                            let pend_proof = {
+                                let q = self.pending_maze_updates.lock();
+                                q.iter().any(|u| u.maze_id.eq_ignore_ascii_case(&c.maze_id)
+                                    && u.new_size == a && u.caught_at_nonce.is_some())
+                            };
+                            let db_proof = self.db.get_maze_proof_for_size(&c.maze_id, a)
+                                .ok().flatten().is_some();
+                            let live_row = rows_by_maze.get(&c.maze_id)
+                                .map(|r| r.size == a).unwrap_or(false);
+                            if pend_proof || db_proof || live_row {
+                                warn!("[LOG6-1] block {block_id}: candidate {} derived size {} -> actual {a} (proof={} live={live_row})", &c.maze_id[..c.maze_id.len().min(16)], c.size, pend_proof || db_proof);
+                                c.size = a; c.weight = maze_att_weight(a);
+                            }
+                        }
+                    }
+                }
                 let resolvable = match actual {
                     None => true,
                     Some(a) if a == c.size => true,
@@ -7406,10 +7432,14 @@ impl ConsensusEngine {
                         "[SEAL] block {block_id}: excluding candidate {} size {} (verify actual {actual:?}) this round",
                         c.maze_id, c.size
                     );
-                    rows_by_maze.remove(&c.maze_id);
+                    if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
+                        rows_by_maze.remove(&c.maze_id);
+                    } else {
+                        kept.push(c);
+                    }
                 }
             }
-            if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { candidates = kept; }
+            candidates = kept;
             if candidates.is_empty() {
                 self.note_producer_gate(&format!("missed_no_candidate_{block_id}"));
                 warn!("[ALL-CAUSES-6] block {block_id}: candidates empty after resolvability filter");
@@ -7460,7 +7490,18 @@ impl ConsensusEngine {
             }
             if ac_stale && winner_dead {
                 let mut taken = false;
-                for off in 1..=order.len() {
+                // LOG6-2: hosted connected candidates first, in
+                // draw order; unhosted walk only after (mcx__6:
+                // 60 unhosted skips before hosted index 44).
+                let mut _offs: Vec<usize> = (1..=order.len()).collect();
+                _offs.sort_by_key(|off| {
+                    let cand = &order[(rank + off) % order.len()];
+                    let mid = rows_by_maze.get(&cand.maze_id).map(|r| r.minerid.clone()).unwrap_or_default();
+                    let hosted = active_miner_ids.contains(&mid)
+                        && active_miner_mazes.get(&mid).map(|m| m.eq_ignore_ascii_case(&cand.maze_id)).unwrap_or(false);
+                    if hosted { 0 } else { 1 }
+                });
+                for off in _offs {
                     let idx = (rank + off) % order.len();
                     let cand = order[idx].clone();
                     if cand.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) { continue; }
@@ -7734,15 +7775,16 @@ impl ConsensusEngine {
         // aborts this round before signing instead of sealing a block
         // Python followers reject (11191 parent-root class).
         {
-            let snap_att_map: HashMap<String, i64> = self.db.get_all_maze_attestations()
-                .unwrap_or_default().into_iter()
-                .map(|a| (a.maze_id, a.last_size)).collect();
+            // LOG6-3: validate with EXACT self-verify inputs
+            // (snap=None). Snap map inflated prior, entry passed
+            // quarantine then self-verify failed 16->17 no catch.
+            let snap_att_map: Option<&HashMap<String, i64>> = None;
             let mut quarantine: Vec<PendingMazeUpdate> = Vec::new();
             for u in pending_updates.clone().iter() {
                 let miner_id = &u.miner_id;
-                if valid_maze_size(u.new_size).is_none() { continue; }
-                let Ok(entry) = serde_json::to_value(u) else { continue };
-                if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", Some(&snap_att_map)) {
+                if valid_maze_size(u.new_size).is_none() { quarantine.push(u.clone()); continue; }
+                let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); continue };
+                if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", snap_att_map) {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
                         || candidate_ids.contains(miner_id)
                     {
@@ -7755,6 +7797,20 @@ impl ConsensusEngine {
                     }
                     warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
                     quarantine.push(u.clone());
+                }
+            }
+            // LOG6-3b: drop every nonce-less entry for a
+            // quarantined maze at/above quarantined size too;
+            // duplicates regenerated each round re-quarantined.
+            if !quarantine.is_empty() {
+                let qbad: Vec<(String, i64)> = quarantine.iter()
+                    .filter(|u| u.caught_at_nonce.is_none())
+                    .map(|u| (u.maze_id.to_ascii_lowercase(), u.new_size)).collect();
+                for u in pending_updates.clone().iter() {
+                    if u.caught_at_nonce.is_none() && !quarantine.contains(u)
+                        && qbad.iter().any(|(m, sz)| m == &u.maze_id.to_ascii_lowercase() && u.new_size >= *sz) {
+                        quarantine.push(u.clone());
+                    }
                 }
             }
             if !quarantine.is_empty() {
@@ -7784,6 +7840,10 @@ impl ConsensusEngine {
             // Drop invalid attestation proofs; R71 size check below
             // decides whether the round can still seal.
             att_proofs.retain(|pf| {
+                if !pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+                    warn!("[LOG6-3] block {block_id}: dropping nonce-less attestation_proof");
+                    return false;
+                }
                 match self.verify_maze_proof_entry(block_id, pf, "attestation_proof") {
                     Ok(()) => true,
                     Err(e) => {
@@ -8080,7 +8140,7 @@ impl ConsensusEngine {
         if let Err(e) = self.verify_block_proof(&sealed, None, false) {
             warn!("[SEAL] block {} self-verify failed, not sealing: {e}", candidate.block_id);
             self.note_producer_gate(&format!("finalize_self_verify_{}", candidate.block_id));
-            self.note_takeover_failure(&candidate.winner_miner_id);
+            // LOG6: signer not cooled down for producer pending poison
             *self.seal_priority_until.write() = 0.0;
             *self.next_block_time.write() = unix_now_f64() + 5.0;
             return Ok(None);
@@ -27522,7 +27582,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "issue5-median-spacing-recovery-13538";
+pub const BUILD_MARKER: &str = "log6-actual-size-signing-pending-13532";
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -34676,7 +34736,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    let signed_msg = tokio::time::timeout(Duration::from_secs(30), rx).await;
+                    // LOG6-4: signing timeout next hosted candidate
+                    // same round, no 30s stall (mcx__6: 5x30s).
+                    // Takeover candidate 5s, normal 10s; cooldown
+                    // excludes timed-out winner, reprepare picks next.
+                    let _sign_secs = if cand.unsigned_block.get("lottery_draw")
+                        .and_then(|l| l.get("takeover")).and_then(|v| v.as_bool()).unwrap_or(false) { 5 } else { 10 };
+                    let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
                     let signed_block = match signed_msg {
                         Ok(Ok(v)) => v,
                         _ => {
