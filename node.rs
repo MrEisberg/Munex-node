@@ -3,8 +3,8 @@
 //! Python node.py remains the reference node; this file sits alongside it.
 //!
 //! Build (stable Rust + Cargo; dependencies cannot live inside a .rs file,
-//! so put this file next to a Cargo.toml with exactly the contents below,
-//! then run: cargo build --release):
+//! copy this file to src/main.rs next to a Cargo.toml with exactly the contents below,
+//! then run: cargo build --release. Cargo does NOT build a loose node.rs beside Cargo.toml):
 //!
 //! [package]
 //! name = "munex_node_rs"
@@ -671,7 +671,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = crate::types::VERSION,
+    version = "64.3-PoSW+final-takeover-marker-13530",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -7437,7 +7437,7 @@ impl ConsensusEngine {
                     hosted.sort();
                     for smid in hosted {
                         let Some(smrow) = self.db.get_miner(&smid).ok().flatten() else { continue };
-                        let smaze = smrow.effective_block_signing_pub().to_string();
+                        let smaze = active_miner_mazes.get(&smid).cloned().unwrap_or_else(|| smrow.effective_block_signing_pub().to_string());
                         if smaze.is_empty() || derived_ids.contains(&smaze.to_ascii_lowercase()) { continue; }
                         let Some(slive) = self.db.get_maze_by_id(&smaze).ok().flatten()
                             .filter(|r| r.minerid == smid) else { continue };
@@ -27468,7 +27468,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "all-causes-union-swap-takeover-13530-13600";
+pub const BUILD_MARKER: &str = "final-takeover-marker-13530";
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -34083,6 +34083,7 @@ fn memleak_rss_mb() -> u64 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("[Startup] build=final-takeover-marker-13530 build_marker=final-takeover-marker-13530 exe={:?}", std::env::current_exe().ok());
     memleak_allocator_tune();
     let workers = num_cpus::get().clamp(2, 8);
     let runtime = tokio::runtime::Builder::new_multi_thread()
