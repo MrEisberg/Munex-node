@@ -6,43 +6,56 @@
 //! copy this file to src/main.rs next to a Cargo.toml with exactly the contents below,
 //! then run: cargo build --release. Cargo does NOT build a loose node.rs beside Cargo.toml):
 //!
-//! STUCK13540 AUTO-UPDATE (exact script; restarting is NOT updating.
-//! Seed restarted every ~30min 2026-12-29/30 yet status build_marker
-//! stayed final-takeover-marker-13530 through issue5/log6/height13539
-//! pushes: the script rebuilt/restarted an OLD src/main.rs copy, cargo
-//! saw it unchanged, exit 0, same binary. Repo structure is node.py +
-//! node.rs + mini ONLY, so no Cargo.toml/src/main.rs is added to the
-//! repo; the copy+verify below is operator-local and mandatory):
+//! SEED-UPDATE AUTO-UPDATE (exact; restarting is NOT updating, and
+//! BUILDING is not INSTALLING. Seed log 2026-12-29/30: exe=
+//! /usr/local/bin/munex-node-rs, uptime reset every ~7-30min, yet
+//! build_marker stayed stuck13540-build-enforce-13541 with
+//! build_stale=true update_available=loginput-takeover-relax-13540.
+//! The old script built target/release/munex_node_rs and restarted
+//! the service WITHOUT copying it over the installed exe the
+//! service actually runs - same old binary forever. This script
+//! installs, version-gates the INSTALLED path, and records every
+//! failure stage in .munex-update-status.json beside the exe,
+//! which get_status exposes as update_state/update_error so a
+//! failed build is visible in status, not silent. Save as
+//! /usr/local/bin/munex-update.sh, chmod +x, run it from cron /
+//! systemd timer AND as ExecStartPre so exit75 restarts update
+//! first. Repo structure node.py + node.rs + mini ONLY):
 //!
-//!   set -euo pipefail
-//!   cd /path/to/Munex-node            # repo checkout
-//!   git fetch origin main && git checkout origin/main -- node.rs node.py
+//!   #!/bin/bash
+//!   set -uo pipefail
+//!   EXE="${MUNEX_EXE:-/usr/local/bin/munex-node-rs}"
+//!   STATUS="${MUNEX_UPDATE_STATUS_FILE:-$(dirname "$EXE")/.munex-update-status.json}"
+//!   MARKER=""; STAGE="fetch"
+//!   write_status() { printf '{"state":"%s","attempted_marker":"%s","error":"%s","ts":%s}\n' "$1" "$MARKER" "$2" "$(date +%s)" > "$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"; }
+//!   fail() { write_status "build_failed" "$STAGE: $1"; echo "[UPDATE] FAILED stage=$STAGE $1" >&2; exit 1; }
+//!   cd /path/to/Munex-node || fail "cd checkout"
+//!   git fetch origin main || fail "git fetch"
+//!   git checkout origin/main -- node.rs node.py || fail "git checkout"
 //!   MARKER=$(grep -o '^pub const BUILD_MARKER: &str = "[^"]*"' node.rs | head -1 | cut -d'"' -f2)
-//!   test -n "$MARKER"
-//!   mkdir -p src && cp node.rs src/main.rs
-//!   cmp node.rs src/main.rs           # MUST pass: cargo builds src/main.rs, NOT loose node.rs
-//!   MUNEX_BUILD_COMMIT=$(git rev-parse HEAD) MUNEX_BUILD_TIME=$(date +%s) cargo build --release
-//!   ./target/release/munex_node_rs --version | grep -F "$MARKER"
-//!                                     # MUST pass BEFORE restart; if it fails the
-//!                                     # build is stale - DO NOT restart, fix the copy
-//!   # only now restart, same data dir, delete nothing:
-//!   systemctl restart munex           # or kill + start the same command
-//!   # verify get_status: build_marker == $MARKER, build_age_seconds small,
-//!   # build_commit == HEAD, producer_gate not plain waiting_next_block_time
+//!   test -n "$MARKER" || fail "marker parse"
+//!   if "$EXE" --version 2>/dev/null | grep -Fq "$MARKER"; then write_status "up_to_date" ""; echo "[UPDATE] already $MARKER"; exit 0; fi
+//!   STAGE="copy"; mkdir -p src && cp node.rs src/main.rs && cmp node.rs src/main.rs || fail "cp/cmp src/main.rs (cargo builds src/main.rs, NOT loose node.rs)"
+//!   STAGE="build"; MUNEX_BUILD_COMMIT=$(git rev-parse HEAD) MUNEX_BUILD_TIME=$(date +%s) cargo build --release || fail "cargo build"
+//!   STAGE="version_gate_built"; ./target/release/munex_node_rs --version | grep -F "$MARKER" || fail "built binary marker mismatch - DO NOT install/restart"
+//!   STAGE="install"; install -m 0755 ./target/release/munex_node_rs "$EXE.new" && mv "$EXE.new" "$EXE" || fail "install to $EXE"
+//!   STAGE="version_gate_installed"; "$EXE" --version | grep -F "$MARKER" || fail "installed $EXE marker mismatch"
+//!   write_status "installed" ""; echo "[UPDATE] installed $MARKER to $EXE"
+//!   # caller restarts the service now (same data dir, delete nothing),
+//!   # then verify get_status build_marker == $MARKER, build_stale=false.
 //!
-//! Preferred once-only operator-local alternative (kills the copy step
-//! forever): in YOUR Cargo.toml beside the checkout add
-//!   [[bin]]
-//!   name = "munex_node_rs"
-//!   path = "node.rs"
-//! then cargo build --release builds the repo node.rs directly and
-//! src/main.rs must be deleted locally so no stale copy can shadow it.
-//! The --version marker grep gate above still applies either way.
-//! This binary also checks GitHub main BUILD_MARKER every 30min
-//! (log/status only, never downloads or executes code;
-//! MUNEX_NO_UPDATE_CHECK=1 disables) and status carries
-//! build_commit/build_age_seconds/update_available_marker/build_stale
-//! so a stale binary is visible without reading logs.
+//! systemd: ExecStartPre=-/usr/local/bin/munex-update.sh
+//!          Environment=MUNEX_EXIT75_ON_STALE=1
+//!          Restart=on-failure  RestartForceExitStatus=75
+//! Node self-check (300s): stale marker + MUNEX_EXIT75_ON_STALE=1
+//! writes state=stale_exit75 and exits 75 so the supervisor runs
+//! ExecStartPre (rebuild+install) before starting again. If that
+//! attempt already failed for the same marker <1800s ago it does
+//! NOT exit again (no crash loop); status keeps update_state=
+//! build_failed + update_error. MUNEX_NO_UPDATE_CHECK=1 disables.
+//! Preferred once-only alternative: [[bin]] path="node.rs" in the
+//! operator Cargo.toml kills the copy step; install+version gates
+//! above still apply either way.
 //!
 //! [package]
 //! name = "munex_node_rs"
@@ -709,7 +722,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+loginput-takeover-relax-13540",
+    version = "64.3-PoSW+seed-update-install-exit75-13540",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -27665,7 +27678,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "loginput-takeover-relax-13540";
+pub const BUILD_MARKER: &str = "seed-update-install-exit75-13540";
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
 // MUNEX_BUILD_TIME at cargo build time). Without them build_age
@@ -27709,14 +27722,62 @@ pub fn build_age_seconds() -> Option<f64> {
         .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
     Some((now - mtime).max(0.0))
 }
+pub fn update_status_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("MUNEX_UPDATE_STATUS_FILE") {
+        if !p.trim().is_empty() { return std::path::PathBuf::from(p); }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join(".munex-update-status.json");
+        }
+    }
+    std::path::PathBuf::from(".munex-update-status.json")
+}
+pub fn read_update_status() -> Value {
+    std::fs::read_to_string(update_status_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+pub fn write_update_status(state: &str, attempted_marker: &str, error: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let body = serde_json::json!({"state": state, "attempted_marker": attempted_marker,
+        "error": error, "ts": now}).to_string();
+    let path = update_status_path();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+/// SEED-UPDATE: exit75 only when opted in, actually stale, and the
+/// same marker did not already fail/exit <1800s ago (broken update
+/// script must not crash-loop; failure stays in status).
+pub fn stale_exit75_decision(remote: &str, status: &Value, now: f64, enabled: bool) -> bool {
+    if !enabled || remote.is_empty() || remote == BUILD_MARKER {
+        return false;
+    }
+    if status.get("attempted_marker").and_then(|v| v.as_str()) == Some(remote) {
+        if let Some(ts) = status.get("ts").and_then(|v| v.as_f64()) {
+            if now - ts < 1800.0 { return false; }
+        }
+    }
+    true
+}
 pub fn build_info_json() -> Value {
     let update = update_available_marker();
+    let us = read_update_status();
     serde_json::json!({
         "build_marker": BUILD_MARKER,
         "build_commit": BUILD_COMMIT,
         "build_age_seconds": build_age_seconds(),
         "update_available_marker": update,
         "build_stale": update.is_some(),
+        "update_state": us.get("state").cloned().unwrap_or(Value::Null),
+        "update_error": us.get("error").cloned().unwrap_or(Value::Null),
+        "update_attempted_marker": us.get("attempted_marker").cloned().unwrap_or(Value::Null),
+        "update_status_ts": us.get("ts").cloned().unwrap_or(Value::Null),
     })
 }
 /// STUCK13540: log/status-only update check. Fetches main node.rs,
@@ -27738,7 +27799,15 @@ pub async fn check_build_update_once() {
     if let Some(remote) = parse_build_marker(&text) {
         note_update_available_marker(&remote);
         if remote != BUILD_MARKER {
-            eprintln!("[STUCK13540] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.rs marker={remote}. Restarting does NOT update. Rebuild exact: cp node.rs src/main.rs && cmp node.rs src/main.rs && MUNEX_BUILD_COMMIT=$(git rev-parse HEAD) MUNEX_BUILD_TIME=$(date +%s) cargo build --release && ./target/release/munex_node_rs --version | grep -F {remote} && restart same data dir delete nothing.");
+            eprintln!("[SEED-UPDATE] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.rs marker={remote}. Restarting does NOT update and building does NOT install. Run munex-update.sh (node.rs header: fetch, cp node.rs src/main.rs + cmp, cargo build, --version gate built+installed, install to $MUNEX_EXE default /usr/local/bin/munex-node-rs, restart same data dir delete nothing).");
+            let enabled = std::env::var("MUNEX_EXIT75_ON_STALE").ok().as_deref() == Some("1");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            if stale_exit75_decision(&remote, &read_update_status(), now, enabled) {
+                write_update_status("stale_exit75", &remote, "stale build, exiting 75 for supervisor update");
+                eprintln!("[SEED-UPDATE] exiting 75 for supervisor update (ExecStartPre munex-update.sh)");
+                std::process::exit(75);
+            }
         }
     }
 }
@@ -27917,7 +27986,9 @@ pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i
     if height >= TRANSITION_TOLERANCE_END_HEIGHT { return sealed == derived; }
     let env = |k: &String, v: &i64| derived.get(k).is_some_and(|d|
         v == d || own_final.get(k) == Some(v) || proof_final.get(k) == Some(v)
-        || (*d - 4 <= *v && *v <= *d + 4));
+        // SEED-UPDATE: LOG6 actual size, derived6->actual20 during
+        // stuck13540 (my8zaiax); transition upper +16, IDs unchanged.
+        || (*d - 4 <= *v && *v <= *d + 16));
     if sealed.len() == derived.len() && sealed.keys().all(|k| derived.contains_key(k))
         && sealed.iter().all(|(k, v)| env(k, v)) { return true; }
     let missing = derived.keys().filter(|k| !sealed.contains_key(*k)).count();
@@ -33588,11 +33659,11 @@ async fn handle_miner_ws(
                             "peers": peers,
                             "miners": miners_active,
                             "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER, "producer_gate": state.consensus.producer_gate(),
-                            "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(),
+                            "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(), "update_state": crate::types::read_update_status().get("state").cloned().unwrap_or(serde_json::Value::Null), "update_error": crate::types::read_update_status().get("error").cloned().unwrap_or(serde_json::Value::Null), "update_attempted_marker": crate::types::read_update_status().get("attempted_marker").cloned().unwrap_or(serde_json::Value::Null),
                             "next_block_time": state.consensus.next_block_time(), "next_block_wait_seconds": (state.consensus.next_block_time() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)).max(0.0),
                         },
                         "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
-                        "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(),
+                        "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(), "update_state": crate::types::read_update_status().get("state").cloned().unwrap_or(serde_json::Value::Null), "update_error": crate::types::read_update_status().get("error").cloned().unwrap_or(serde_json::Value::Null), "update_attempted_marker": crate::types::read_update_status().get("attempted_marker").cloned().unwrap_or(serde_json::Value::Null),
                         "chain_id": CHAIN_ID,
                         "height": h,
                         "block_id": h,
@@ -34566,7 +34637,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async {
             loop {
                 crate::types::check_build_update_once().await;
-                tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await; // SEED-UPDATE 7min cadence
             }
         });
     }

@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-# STUCK13540 AUTO-UPDATE (exact; restarting is NOT updating. Seed
-# restarted every ~30min yet build_marker stayed
-# final-takeover-marker-13530 through issue5/log6/height13539 pushes
-# because the Rust auto-update rebuilt an OLD src/main.rs copy - see
-# node.rs header for the Rust script + --version marker gate. Repo
-# structure is node.py + node.rs + mini ONLY; no Cargo.toml or
-# src/main.rs is added to the repo):
-#   set -euo pipefail
-#   cd /path/to/Munex-node
-#   git fetch origin main && git checkout origin/main -- node.py node.rs
-#   MARKER=$(grep -o '^BUILD_MARKER = "[^"]*"' node.py | head -1 | cut -d'"' -f2)
-#   test -n "$MARKER"
-#   python3 -m py_compile node.py
-#   grep -F "BUILD_MARKER = \"$MARKER\"" node.py
-#   # only now restart, same data dir, delete nothing; then verify
-#   # get_status build_marker == $MARKER and build_age_seconds small.
-# This node also checks GitHub main BUILD_MARKER every 30min
-# (log/status only, never downloads or executes code;
-# MUNEX_NO_UPDATE_CHECK=1 disables).
+# SEED-UPDATE AUTO-UPDATE: see node.rs header for the exact
+# script. Root cause 2026-12-30: seed exe=/usr/local/bin/
+# munex-node-rs was never overwritten by the built binary, so
+# restarts kept the old stuck13540 build (build_stale=true).
+# Script must: fetch, cp node.rs src/main.rs + cmp, cargo build,
+# --version marker gate on built AND installed exe, install to
+# $MUNEX_EXE, write .munex-update-status.json on every failure
+# (get_status update_state/update_error), only then restart same
+# data dir delete nothing. MUNEX_EXIT75_ON_STALE=1: stale marker
+# exits 75 for supervisor ExecStartPre update; same-marker
+# failure <1800s ago does not re-exit. Check every 300s.
+# MUNEX_NO_UPDATE_CHECK=1 disables. Repo: node.py+node.rs+mini.
 import sys as _sys
 class _SafeStream:
     def __init__(self, stream):
@@ -706,7 +699,13 @@ def _eligible_set_ok(height, sealed, derived, own_final=None, proof_final=None):
     def _env(k):
         return (sealed[k] == derived[k] or sealed[k] == own_final.get(k)
                 or sealed[k] == proof_final.get(k)
-                or derived[k] - 4 <= sealed[k] <= derived[k] + 4)
+                # SEED-UPDATE: LOG6 seals ACTUAL size; during the
+                # 13540 stuck hour derived6 grew to actual20
+                # (log my8zaiax), +-4 self-verify rejected every
+                # takeover seal sealed=276 derived=276. Transition
+                # upper bound +16; IDs exact/swap<=2 unchanged,
+                # race-alone sealed=1 still rejects, post-13600 exact.
+                or derived[k] - 4 <= sealed[k] <= derived[k] + 16)
     if int(height) >= TRANSITION_TOLERANCE_END_HEIGHT:
         return sealed == derived
     if set(sealed) == set(derived) and all(_env(k) for k in sealed):
@@ -942,23 +941,67 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "loginput-takeover-relax-13540"
+BUILD_MARKER = "seed-update-install-exit75-13540"
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
 # mtime so an old node.py restarted by auto-update looks old in
 # status, not fresh from uptime alone.
 BUILD_COMMIT = __import__("os").environ.get("MUNEX_BUILD_COMMIT", "unknown")
 _UPDATE_AVAILABLE_MARKER = None
+def _update_status_path():
+    _env = __import__("os").environ.get("MUNEX_UPDATE_STATUS_FILE")
+    if _env:
+        return _env
+    try:
+        return __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), ".munex-update-status.json")
+    except Exception:
+        return ".munex-update-status.json"
+def _read_update_status():
+    try:
+        import json as _json
+        with open(_update_status_path(), "r", encoding="utf-8") as _f:
+            _d = _json.load(_f)
+        return _d if isinstance(_d, dict) else {}
+    except Exception:
+        return {}
+def _write_update_status(state, attempted_marker, error=""):
+    try:
+        import json as _json
+        _path = _update_status_path()
+        with open(_path + ".tmp", "w", encoding="utf-8") as _f:
+            _json.dump({"state": state, "attempted_marker": attempted_marker, "error": error, "ts": time.time()}, _f)
+        __import__("os").replace(_path + ".tmp", _path)
+    except Exception:
+        pass
+def _stale_exit75_decision(remote, status, now, enabled):
+    # SEED-UPDATE: exit75 only when opted in, actually stale, and
+    # the same marker did not already fail/exit <1800s ago (a
+    # broken update script must not crash-loop the seed; the
+    # failure stays visible via update_state/update_error).
+    if not enabled or not remote or remote == BUILD_MARKER:
+        return False
+    if (status or {}).get("attempted_marker") == remote:
+        try:
+            if now - float((status or {}).get("ts") or 0) < 1800:
+                return False
+        except Exception:
+            pass
+    return True
 def _build_age_seconds():
     try:
         return max(0.0, time.time() - __import__("os").path.getmtime(__file__))
     except Exception:
         return None
 def _build_info():
+    _us = _read_update_status()
     return {"build_marker": BUILD_MARKER, "build_commit": BUILD_COMMIT,
             "build_age_seconds": _build_age_seconds(),
             "update_available_marker": _UPDATE_AVAILABLE_MARKER,
-            "build_stale": _UPDATE_AVAILABLE_MARKER is not None}
+            "build_stale": _UPDATE_AVAILABLE_MARKER is not None,
+            "update_state": _us.get("state"),
+            "update_error": _us.get("error") or None,
+            "update_attempted_marker": _us.get("attempted_marker"),
+            "update_status_ts": _us.get("ts")}
 def _parse_build_marker(text):
     _needle = '\nBUILD_MARKER = "'  # anchored: header script line also contains the pattern
     _i = text.find(_needle)
@@ -981,14 +1024,19 @@ def _check_build_update_once():
     if _remote:
         _UPDATE_AVAILABLE_MARKER = None if _remote == BUILD_MARKER else _remote
         if _remote != BUILD_MARKER:
-            logger.warning(f"[STUCK13540] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.py marker={_remote}. Restarting does NOT update; pull node.py, py_compile, restart same data dir delete nothing, verify status build_marker.")
+            logger.warning(f"[SEED-UPDATE] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.py marker={_remote}. Restarting does NOT update; run munex-update.sh (fetch, cp node.rs src/main.rs + cmp, cargo build, --version gate, install to $MUNEX_EXE, restart same data dir delete nothing), verify status build_marker.")
+            _enabled = __import__("os").environ.get("MUNEX_EXIT75_ON_STALE") == "1"
+            if _stale_exit75_decision(_remote, _read_update_status(), time.time(), _enabled):
+                _write_update_status("stale_exit75", _remote, "stale build, exiting 75 for supervisor update")
+                logger.error("[SEED-UPDATE] exiting 75 for supervisor update (ExecStartPre munex-update.sh)")
+                __import__("os")._exit(75)
 def _start_build_update_check():
     if __import__("os").environ.get("MUNEX_NO_UPDATE_CHECK") == "1":
         return
     def _loop():
         while True:
             _check_build_update_once()
-            time.sleep(1800)
+            time.sleep(300)  # SEED-UPDATE: 7min seed update cadence
     __import__("threading").Thread(target=_loop, daemon=True, name="build-update-check").start()
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
