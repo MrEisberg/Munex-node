@@ -250,7 +250,7 @@ async fn health_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
         status_code,
         Json(json!({
             "ok": ok,
-            "version": VERSION, "build": crate::types::BUILD_MARKER,
+            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
             "height": height,
             "last_hash": last_hash,
             "peers": peers,
@@ -272,7 +272,7 @@ async fn status_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
     Json(json!({
         "ok": true,
         "node_id": state.p2p.node_id(),
-        "version": VERSION, "build": crate::types::BUILD_MARKER,
+        "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
         "chain_id": CHAIN_ID,
         "height": height,
         "peer_max_height": peer_max_h,
@@ -2159,7 +2159,7 @@ use crate::types::{
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
-    stale_takeover_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC,
+    stale_takeover_ok, stale_takeover_ts_ok, eligible_set_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -2238,6 +2238,9 @@ pub fn median_ancestor_timestamp(ancestors: &[f64]) -> f64 {
 }
 
 pub fn block_timestamp_ok(ts: f64, ancestors: &[f64], is_genesis: bool) -> bool {
+    block_timestamp_ok_h(ts, ancestors, is_genesis, 0, None)
+}
+pub fn block_timestamp_ok_h(ts: f64, ancestors: &[f64], is_genesis: bool, height: u64, parent_ts: Option<f64>) -> bool {
     if is_genesis {
         return true;
     }
@@ -2248,7 +2251,11 @@ pub fn block_timestamp_ok(ts: f64, ancestors: &[f64], is_genesis: bool) -> bool 
     if m <= 0.0 {
         return false;
     }
-    ts > m && ts <= m + BLOCK_TIME_WINDOW_MAX
+    if ts > m && ts <= m + BLOCK_TIME_WINDOW_MAX {
+        return true;
+    }
+    // ALL-CAUSES-3 stale-takeover timestamp exception (bounded).
+    parent_ts.is_some_and(|pts| stale_takeover_ts_ok(height, ts, pts))
 }
 
 pub fn clamp_producer_timestamp(now: f64, ancestors: &[f64]) -> f64 {
@@ -2770,6 +2777,7 @@ pub struct ConsensusEngine {
     next_block_time: RwLock<f64>,
     seal_priority_until: RwLock<f64>,
     producer_gate: RwLock<String>,
+    takeover_cooldown: Mutex<HashMap<String, f64>>,
 
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_pow: Mutex<HashMap<String, PendingWallPow>>,
@@ -2879,6 +2887,7 @@ impl ConsensusEngine {
             next_block_time: RwLock::new(unix_now_f64()),
             seal_priority_until: RwLock::new(0.0),
             producer_gate: RwLock::new("startup".to_string()),
+            takeover_cooldown: Mutex::new(HashMap::new()),
             maze_locks: Mutex::new(HashMap::new()),
             pending_pow: Mutex::new(HashMap::new()),
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
@@ -3033,6 +3042,53 @@ impl ConsensusEngine {
 
     pub fn note_producer_gate(&self, gate: &str) { *self.producer_gate.write() = gate.to_string(); }
     pub fn producer_gate(&self) -> String { self.producer_gate.read().clone() }
+    /// ALL-CAUSES-2 failure exclusion cooldown (180s, mirrors
+    /// Python _heal_cooldown): a miner that timed out / was
+    /// unreachable / failed finalize is skipped by takeover+swap
+    /// selection until expiry, next candidate tried instead.
+    pub fn note_takeover_failure(&self, miner_id: &str) {
+        let now = unix_now_f64();
+        let mut cd = self.takeover_cooldown.lock();
+        cd.retain(|_, until| *until > now);
+        cd.insert(miner_id.to_string(), now + 180.0);
+    }
+    fn takeover_cooldown_left(&self, miner_id: &str, now: f64) -> f64 {
+        self.takeover_cooldown.lock().get(miner_id).copied().unwrap_or(0.0) - now
+    }
+    /// ALL-CAUSES-2 selection validation (see node.py _ac_validate):
+    /// hosted+ready (connected maze == candidate), cooldown,
+    /// size 6..=255, miner row+wallet, signing key == maze_id,
+    /// current maze row == candidate. Err(reason) = skip to next.
+    fn ac_validate(&self, maze_id: &str, miner_id: &str, sealed_size: i64,
+        active_miner_ids: &HashSet<String>,
+        active_miner_mazes: &HashMap<String, String>, now: f64) -> Result<MazeRow, String> {
+        if miner_id.is_empty() || !active_miner_ids.contains(miner_id) {
+            return Err("unhosted".to_string());
+        }
+        match active_miner_mazes.get(miner_id) {
+            Some(m) if m.eq_ignore_ascii_case(maze_id) => {}
+            Some(_) => return Err("current_maze_mismatch_connected".to_string()),
+            None => return Err("not_ready_no_connected_maze".to_string()),
+        }
+        let left = self.takeover_cooldown_left(miner_id, now);
+        if left > 0.0 { return Err(format!("failure_cooldown_{}s", left as i64)); }
+        if sealed_size <= MIN_MAZE_SIZE as i64 || sealed_size > 255 {
+            return Err(format!("size_{sealed_size}_out_of_6_255"));
+        }
+        let miner = self.db.get_miner(miner_id).ok().flatten()
+            .ok_or_else(|| "miner_row_missing".to_string())?;
+        if miner.wallet.is_empty() { return Err("wallet_missing".to_string()); }
+        if !miner.effective_block_signing_pub().eq_ignore_ascii_case(maze_id) {
+            return Err("signing_key_mismatch".to_string());
+        }
+        let live = self.db.get_mazes_by_miner(miner_id).unwrap_or_default().into_iter()
+            .find(|r| r.maze_id.eq_ignore_ascii_case(maze_id))
+            .or_else(|| self.db.get_maze_by_id(maze_id).ok().flatten()
+                .filter(|r| r.minerid == miner_id))
+            .ok_or_else(|| "current_maze_mismatch".to_string())?;
+        if live.size > 255 { return Err(format!("live_size_{}_over_255", live.size)); }
+        Ok(live)
+    }
     pub fn producing_enabled(&self) -> bool {
         self.producing_enabled.load(Ordering::Acquire)
     }
@@ -3537,9 +3593,14 @@ impl ConsensusEngine {
         let anc_ts = self
             .db
             .get_recent_timestamps(block_id.saturating_sub(1), MEDIAN_WINDOW_BLOCKS)?;
-        if !anc_ts.is_empty() && !block_timestamp_ok(block_ts, &anc_ts, false) {
+        let parent_ts_v = if block_id > 0 {
+            self.db.get_block_by_id(block_id - 1).ok().flatten()
+                .and_then(|par| par.get("ts").and_then(Value::as_f64))
+                .or_else(|| anc_ts.first().copied())
+        } else { None };
+        if !anc_ts.is_empty() && !block_timestamp_ok_h(block_ts, &anc_ts, false, block_id, parent_ts_v) {
             return Err(format!(
-                "block {block_id}: ts {block_ts} outside median window (M={})",
+                "block {block_id}: ts {block_ts} outside median window (M={}) and stale-takeover ts exception",
                 median_ancestor_timestamp(&anc_ts)
             ));
         }
@@ -3696,9 +3757,7 @@ impl ConsensusEngine {
                     own_final.insert(mid.to_ascii_lowercase(), u.get("new_size").map(value_as_i64).unwrap_or(0));
                 }
             }
-            let exact_ok = sealed.len() == derived.len() && sealed.iter().all(|(k, v)| {
-                derived.get(k).is_some_and(|d| v == d || own_final.get(k) == Some(v))
-            });
+            let exact_ok = sealed == derived;
             // LEFTOVER-TRANSITION <13600 envelope/swap (see node.py).
             let mut proof_final: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
             if let Some(proofs) = block.get("attestation_proof").and_then(Value::as_array) {
@@ -3709,15 +3768,18 @@ impl ConsensusEngine {
                     }
                 }
             }
-            let ids_exact = sealed.len() == derived.len() && sealed.keys().all(|k| derived.contains_key(k));
-            let size_env_ok = ids_exact && sealed.iter().all(|(k, v)| {
-                derived.get(k).is_some_and(|d| v == d || own_final.get(k) == Some(v) || proof_final.get(k) == Some(v) || (*d - 4 <= *v && *v <= *d + 4))
-            });
-            let missing_n = derived.keys().filter(|k| !sealed.contains_key(*k)).count();
-            let extra_n = sealed.keys().filter(|k| !derived.contains_key(*k)).count();
-            let swap_ok = sealed.len() == derived.len() && missing_n + extra_n <= 2;
-            let transition_ok = block_id < TRANSITION_TOLERANCE_END_HEIGHT && (size_env_ok || swap_ok);
-            let set_ok = exact_ok || transition_ok;
+            // ALL-CAUSES-4: ENFORCE set rule (was dead: set_ok
+            // computed, never checked). Post-13600 exact only;
+            // transition bounded envelope/swap only; race-alone
+            // sealed=1/derived=25 rejects.
+            let set_ok = eligible_set_ok(block_id, &sealed, &derived, &own_final, &proof_final);
+            if !set_ok {
+                warn!("[Verify] block {block_id} ALL-CAUSES-4 eligible set mismatch sealed={} derived={} - rejecting", sealed.len(), derived.len());
+                return Err(format!("block {block_id}: ALL-CAUSES-4 eligible set mismatch sealed={} derived={}", sealed.len(), derived.len()));
+            }
+            if !exact_ok {
+                warn!("[Verify] block {block_id} ALL-CAUSES-4 transition tolerance sealed={} derived={} - accepting bounded transition set/sizes", sealed.len(), derived.len());
+            }
             let tuples: Vec<(String, i64, u128)> = parsed_cands.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect();
             let commit_v = ld.get("eligible_commitment").filter(|v| !v.is_null());
             let count_v = ld.get("eligible_count").filter(|v| !v.is_null());
@@ -7112,6 +7174,7 @@ impl ConsensusEngine {
         peer_max_height: u64,
         peer_count: usize,
         active_miner_ids: &HashSet<String>,
+        active_miner_mazes: &HashMap<String, String>,
     ) -> Result<Option<SealCandidate>, String> {
         if !self.producing_enabled() {
             self.note_producer_gate("producing_disabled");
@@ -7133,6 +7196,7 @@ impl ConsensusEngine {
                 warn!("[STALE-TIP-FIX2] block {block_id}: parent age {:.0}s, clamping next_block_time", now - parent_ts0);
                 *self.next_block_time.write() = now;
             } else {
+                self.note_producer_gate("waiting_next_block_time");
                 return Ok(None);
             }
         }
@@ -7149,6 +7213,7 @@ impl ConsensusEngine {
             && !self.config.allow_new_genesis
             && !stale_timeout
         {
+            self.note_producer_gate("no_peers");
             *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
             return Ok(None);
         }
@@ -7173,8 +7238,16 @@ impl ConsensusEngine {
         let ancestors = self
             .db
             .get_recent_timestamps(block_id.saturating_sub(1), MEDIAN_WINDOW_BLOCKS)?;
-        let stamped_ts = clamp_producer_timestamp(now, &ancestors);
-        if !block_timestamp_ok(stamped_ts, &ancestors, block_id == 0) {
+        let mut stamped_ts = clamp_producer_timestamp(now, &ancestors);
+        // ALL-CAUSES-3 producer stamp into bounded takeover window.
+        if block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT && parent_ts0 > 0.0
+            && now - parent_ts0 > STALE_TAKEOVER_SEC
+            && !(parent_ts0 + STALE_TAKEOVER_SEC <= stamped_ts && stamped_ts <= parent_ts0 + 7200.0) {
+            stamped_ts = now.max(parent_ts0 + STALE_TAKEOVER_SEC).min(parent_ts0 + 7200.0);
+            warn!("[ALL-CAUSES-3] block {block_id}: stale parent age {:.0}s, stamped ts into takeover window parent+{:.0}s", now - parent_ts0, stamped_ts - parent_ts0);
+        }
+        if !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0)) {
+            self.note_producer_gate("timestamp_window");
             *self.next_block_time.write() = (now + 1.0).max(self.next_block_time());
             return Ok(None);
         }
@@ -7234,6 +7307,10 @@ impl ConsensusEngine {
             }
         }
         if candidates.is_empty() {
+            // ALL-CAUSES-6 empty candidates gate/log (was silent).
+            self.note_producer_gate(&format!("missed_no_candidate_{block_id}"));
+            warn!("[ALL-CAUSES-6] block {block_id}: no eligible candidates (derived empty or parent missing) hosted={} - chain waits", active_miner_ids.len());
+            *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
             return Ok(None);
         }
 
@@ -7282,6 +7359,8 @@ impl ConsensusEngine {
             }
             if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { candidates = kept; }
             if candidates.is_empty() {
+                self.note_producer_gate(&format!("missed_no_candidate_{block_id}"));
+                warn!("[ALL-CAUSES-6] block {block_id}: candidates empty after resolvability filter");
                 return Ok(None);
             }
         }
@@ -7289,41 +7368,107 @@ impl ConsensusEngine {
         let parent_ts = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
             .and_then(|b| b.get("ts").and_then(Value::as_f64)).unwrap_or(stamped_ts - BLOCK_TIME as f64);
         if block_id >= SPACING_ACTIVATION_HEIGHT && stamped_ts < parent_ts + SPACING_MIN as f64 {
+            self.note_producer_gate("spacing");
             *self.next_block_time.write() = now + 1.0;
             return Ok(None);
         }
         let draw_ts = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { parent_ts as i64 + BLOCK_TIME as i64 } else { stamped_ts as i64 };
-        let order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
-        let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len(), block_id) } else { 0 };
+        let mut order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
+        let mut rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len(), block_id) } else { 0 };
         let mut winner_index = rank;
         let mut winner_cand = order[rank].clone();
-        // STALE-TAKEOVER-1 producer (see node.py): draw winner not
-        // hosted here and parent stale >3600s: next-rank wrap order,
-        // first hosted derived candidate with a local maze row.
-        // Sealed rank exact, winner_index differs, takeover=true.
-        if block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
-            && now - parent_ts0 > STALE_TAKEOVER_SEC
-            && stamped_ts >= parent_ts + STALE_TAKEOVER_SEC
-            && !rows_by_maze.get(&winner_cand.maze_id)
-                .map(|r| active_miner_ids.contains(&r.minerid)).unwrap_or(false)
+        // ALL-CAUSES-1/2 takeover+swap (see node.py): validated
+        // selection, next candidate on failure, hosted-dead
+        // trigger, transition swap construction <13600.
         {
-            for off in 1..=order.len() {
-                let idx = (rank + off) % order.len();
-                let cand = &order[idx];
-                let cand_minerid = rows_by_maze.get(&cand.maze_id).map(|r| r.minerid.clone()).or_else(|| {
-                    self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
-                        .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
-                            .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
-                                .map(|m| m.eq_ignore_ascii_case(&cand.maze_id)).unwrap_or(false)))
-                            .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string())))
-                });
-                if let Some(cand_minerid) = cand_minerid {
-                    if active_miner_ids.contains(&cand_minerid) {
-                        self.note_producer_gate("stale_takeover"); warn!("[STALE-TAKEOVER-1] block {block_id}: draw winner {} rank {rank} unhosted parent age {:.0}s - takeover by hosted derived {} index {idx}", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, &cand.maze_id[..cand.maze_id.len().min(16)]);
-                        winner_cand = cand.clone();
-                        winner_index = idx;
-                        break;
+            let ac_stale = block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+                && now - parent_ts0 > STALE_TAKEOVER_SEC
+                && stamped_ts >= parent_ts + STALE_TAKEOVER_SEC;
+            let winner_minerid0 = rows_by_maze.get(&winner_cand.maze_id).map(|r| r.minerid.clone())
+                .or_else(|| self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+                    .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
+                        .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
+                            .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
+                        .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string()))))
+                .unwrap_or_default();
+            let mut winner_dead = false;
+            if ac_stale {
+                if active_miner_ids.contains(&winner_minerid0) {
+                    match self.ac_validate(&winner_cand.maze_id, &winner_minerid0, winner_cand.size, active_miner_ids, active_miner_mazes, now) {
+                        Ok(_) => {}
+                        Err(why) => {
+                            winner_dead = true;
+                            warn!("[ALL-CAUSES-2] block {block_id}: hosted winner {} dead for selection ({why}) parent age {:.0}s - takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+                        }
                     }
+                } else {
+                    winner_dead = true;
+                }
+            }
+            if ac_stale && winner_dead {
+                let mut taken = false;
+                for off in 1..=order.len() {
+                    let idx = (rank + off) % order.len();
+                    let cand = order[idx].clone();
+                    if cand.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) { continue; }
+                    let cand_minerid = rows_by_maze.get(&cand.maze_id).map(|r| r.minerid.clone())
+                        .or_else(|| self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+                            .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
+                                .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
+                                    .map(|m| m.eq_ignore_ascii_case(&cand.maze_id)).unwrap_or(false)))
+                                .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string()))))
+                        .unwrap_or_default();
+                    match self.ac_validate(&cand.maze_id, &cand_minerid, cand.size, active_miner_ids, active_miner_mazes, now) {
+                        Ok(live) => {
+                            rows_by_maze.insert(cand.maze_id.clone(), live);
+                            self.note_producer_gate(&format!("stale_takeover_{block_id}"));
+                            warn!("[STALE-TAKEOVER-1] block {block_id}: draw winner {} rank {rank} unhosted/dead parent age {:.0}s - takeover by hosted derived {} index {idx}", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, &cand.maze_id[..cand.maze_id.len().min(16)]);
+                            winner_cand = cand; winner_index = idx; taken = true; break;
+                        }
+                        Err(why) => {
+                            warn!("[ALL-CAUSES-2] block {block_id}: takeover candidate idx {idx} {} skipped ({why}) - next candidate", &cand.maze_id[..cand.maze_id.len().min(16)]);
+                            continue;
+                        }
+                    }
+                }
+                if !taken && block_id < TRANSITION_TOLERANCE_END_HEIGHT {
+                    let derived_ids: HashSet<String> = candidates.iter().map(|c| c.maze_id.to_ascii_lowercase()).collect();
+                    let mut hosted: Vec<String> = active_miner_ids.iter().cloned().collect();
+                    hosted.sort();
+                    for smid in hosted {
+                        let Some(smrow) = self.db.get_miner(&smid).ok().flatten() else { continue };
+                        let smaze = smrow.effective_block_signing_pub().to_string();
+                        if smaze.is_empty() || derived_ids.contains(&smaze.to_ascii_lowercase()) { continue; }
+                        let Some(slive) = self.db.get_maze_by_id(&smaze).ok().flatten()
+                            .filter(|r| r.minerid == smid) else { continue };
+                        match self.ac_validate(&smaze, &smid, slive.size, active_miner_ids, active_miner_mazes, now) {
+                            Ok(live) => {
+                                let dead_id = winner_cand.maze_id.clone();
+                                for c in candidates.iter_mut() {
+                                    if c.maze_id.eq_ignore_ascii_case(&dead_id) {
+                                        *c = LotteryCandidate { maze_id: smaze.clone(), size: live.size, weight: maze_att_weight(live.size) };
+                                    }
+                                }
+                                candidates.sort_by(|a, b| a.maze_id.cmp(&b.maze_id));
+                                rows_by_maze.insert(smaze.clone(), live.clone());
+                                order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
+                                rank = global_rank(stamped_ts, parent_ts, order.len(), block_id);
+                                winner_index = order.iter().position(|c| c.maze_id.eq_ignore_ascii_case(&smaze)).unwrap_or(rank);
+                                winner_cand = LotteryCandidate { maze_id: smaze.clone(), size: live.size, weight: maze_att_weight(live.size) };
+                                self.note_producer_gate(&format!("transition_swap_{block_id}"));
+                                warn!("[ALL-CAUSES-1] block {block_id}: no hosted derived candidate - transition swap in hosted live {} size {} (len {} diff<=2)", &smaze[..smaze.len().min(16)], live.size, candidates.len());
+                                taken = true; break;
+                            }
+                            Err(why) => {
+                                warn!("[ALL-CAUSES-1] block {block_id}: swap candidate {} skipped ({why}) - next candidate", &smid[..smid.len().min(16)]);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if !taken {
+                    self.note_producer_gate(&format!("no_hosted_derived_{block_id}"));
+                    warn!("[ALL-CAUSES-1] block {block_id}: stale parent age {:.0}s, no valid hosted derived/swap candidate (hosted={} derived={})", now - parent_ts0, active_miner_ids.len(), order.len());
                 }
             }
         }
@@ -7364,6 +7509,7 @@ impl ConsensusEngine {
                     }
                     _ => {
                         warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row and no parent maze_state minerid - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+                        self.note_producer_gate(&format!("winner_no_minerid_{block_id}"));
                         *self.next_block_time.write() = now + 5.0;
                         return Ok(None);
                     }
@@ -7372,6 +7518,7 @@ impl ConsensusEngine {
         };
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && !stale_timeout {
             warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
+            self.note_producer_gate(&format!("winner_unhosted_rank{rank}"));
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         }
@@ -7380,6 +7527,9 @@ impl ConsensusEngine {
         }
         let Some(winner_miner) = self.db.get_miner(&winner_minerid)? else {
             warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_minerid[..winner_minerid.len().min(16)]);
+            // ALL-CAUSES-6 missing miner row gate.
+            self.note_producer_gate(&format!("winner_miner_row_missing_{block_id}"));
+            self.note_takeover_failure(&winner_minerid);
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         };
@@ -7600,6 +7750,8 @@ impl ConsensusEngine {
                 &winner_cand.maze_id, &probe, None, true, Some(winner_cand.size)) };
             if win_actual != Some(winner_cand.size) {
                 warn!("[R71-SIZE-CHECK] block {block_id}: winner sealed size {} != verify actual {win_actual:?}, aborting round", winner_cand.size);
+                self.note_producer_gate(&format!("r71_winner_size_{block_id}"));
+                self.note_takeover_failure(&winner_miner.miner_id);
                 *self.next_block_time.write() = unix_now_f64() + 1.0;
                 return Ok(None);
             }
@@ -7609,6 +7761,7 @@ impl ConsensusEngine {
                     &c.maze_id, &probe, None, false, Some(c.size)) {
                     if actual != c.size {
                         warn!("[R71-SIZE-CHECK] block {block_id}: candidate {} sealed size {} != verify actual {actual}, aborting round", c.maze_id, c.size);
+                        self.note_producer_gate(&format!("r71_candidate_size_{block_id}"));
                         *self.next_block_time.write() = unix_now_f64() + 1.0;
                         return Ok(None);
                     }
@@ -7786,7 +7939,7 @@ impl ConsensusEngine {
             "merkle_root": merkle_root,
             "nonce": 0,
             "difficulty": 0,
-            "version": VERSION, "build": crate::types::BUILD_MARKER,
+            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
             "challenge": "",
             "coverage": 0.0,
             "total_tx_value": total_tx_value,
@@ -7817,6 +7970,9 @@ impl ConsensusEngine {
         let block_hash = calculate_block_hash_value(&unsigned);
 
         *self.seal_priority_until.write() = now + 30.0;
+        if !self.producer_gate().contains("takeover") && !self.producer_gate().contains("swap") {
+            self.note_producer_gate(&format!("candidate_prepared_{block_id}"));
+        }
         Ok(Some(SealCandidate {
             block_id,
             prev_hash,
@@ -7851,11 +8007,14 @@ impl ConsensusEngine {
                 "[SEAL-STALE-TIP-2] block {}: peer ahead ({}) or import in flight - aborting competing seal",
                 candidate.block_id, peer_max_height
             );
+            self.note_producer_gate(&format!("finalize_peer_ahead_{}", candidate.block_id));
             *self.seal_priority_until.write() = 0.0;
             *self.next_block_time.write() = unix_now_f64() + 5.0;
             return Ok(None);
         }
         if !verify_block_signature(&candidate.winner_pub, &candidate.block_hash, signature_hex) {
+            self.note_producer_gate(&format!("finalize_bad_signature_{}", candidate.block_id));
+            self.note_takeover_failure(&candidate.winner_miner_id);
             return Err("invalid block signature from winner".to_string());
         }
         let mut sealed = candidate.unsigned_block.clone();
@@ -7867,6 +8026,8 @@ impl ConsensusEngine {
         // a block followers would reject. Pending stays queued on failure.
         if let Err(e) = self.verify_block_proof(&sealed, None, false) {
             warn!("[SEAL] block {} self-verify failed, not sealing: {e}", candidate.block_id);
+            self.note_producer_gate(&format!("finalize_self_verify_{}", candidate.block_id));
+            self.note_takeover_failure(&candidate.winner_miner_id);
             *self.seal_priority_until.write() = 0.0;
             *self.next_block_time.write() = unix_now_f64() + 5.0;
             return Ok(None);
@@ -7889,6 +8050,7 @@ impl ConsensusEngine {
         }
         let _ = self.db.prune_pending_maze_updates(candidate.block_id as i64);
         *self.seal_priority_until.write() = 0.0;
+        self.note_producer_gate("ok");
         info!(
             "[PoSW] Block {} won by {}, reward={} MCX",
             candidate.block_id,
@@ -18113,6 +18275,12 @@ impl MinerHub {
             .collect()
     }
 
+    pub fn active_miner_mazes(&self) -> HashMap<String, String> {
+        self.miners.read().iter()
+            .filter(|(_, m)| !m.tx.is_closed())
+            .map(|(k, m)| (k.clone(), m.maze_id.clone())).collect()
+    }
+
     pub fn active_count(&self) -> usize {
         self.miners
             .read()
@@ -18619,7 +18787,7 @@ where
     let mut hello = json!({
         "node_id": my_keypair.address,
         "height": my_height,
-        "version": VERSION, "build": crate::types::BUILD_MARKER,
+        "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
         "session_id": session_id_hex,
         "pub_key": my_keypair.pub_hex,
         "auth_sig": auth_sig,
@@ -18871,6 +19039,7 @@ struct PendingHistoryReq {
 struct ForeignMinerRecord {
     maze_id: String,
     host_node_id: String,
+    seen_at: f64,
 }
 
 // --- P2pManager ------------------------------------------------------------
@@ -18906,6 +19075,7 @@ pub struct P2pManager {
     seen_txs_set: Mutex<HashSet<String>>,
 
     peer_high_water: AtomicU64,
+    peer_high_water_at: RwLock<f64>,
     snapshot_sync_running: AtomicBool,
     snapshot_last_attempt: Mutex<f64>,
     snapshot_consec_failures: AtomicUsize,
@@ -18997,6 +19167,7 @@ impl P2pManager {
             seen_txs: Mutex::new(VecDeque::with_capacity(SEEN_HASH_CAP)),
             seen_txs_set: Mutex::new(HashSet::with_capacity(SEEN_HASH_CAP)),
             peer_high_water: AtomicU64::new(0),
+            peer_high_water_at: RwLock::new(0.0),
             snapshot_sync_running: AtomicBool::new(false),
             snapshot_last_attempt: Mutex::new(0.0),
             snapshot_consec_failures: AtomicUsize::new(0),
@@ -19046,7 +19217,19 @@ impl P2pManager {
         // only the host has the miner connected and replies with a
         // signed block; handle_sign_resp ignores error replies.
         // Verify unchanged (winner signature still required).
-        let host = self.foreign_miners.read().get(miner_id).map(|r| r.host_node_id.clone());
+        // ALL-CAUSES-2 foreign-hosted expiry (360s, REG re-gossip 120s).
+        let host = {
+            let mut fm = self.foreign_miners.write();
+            match fm.get(miner_id) {
+                Some(r) if unix_now_f64() - r.seen_at > 360.0 => {
+                    warn!("[ALL-CAUSES-2] foreign miner {} REG expired - no longer foreign-hosted", &miner_id[..miner_id.len().min(16)]);
+                    fm.remove(miner_id);
+                    None
+                }
+                Some(r) => Some(r.host_node_id.clone()),
+                None => None,
+            }
+        };
         if let Some(host) = host {
             let peers = self.peers.read();
             if let Some(peer) = peers.values().find(|p| p.node_id.eq_ignore_ascii_case(&host)) {
@@ -19075,7 +19258,12 @@ impl P2pManager {
             })
             .max()
             .unwrap_or(0);
-        live_max.max(self.peer_high_water.load(Ordering::Acquire))
+        // ALL-CAUSES-6 peer_max expiry: high-water honoured only
+        // <300s (Python parity); a peer that never returns must
+        // not pin peer_ahead/status forever.
+        let hw = self.peer_high_water.load(Ordering::Acquire);
+        let hw_age = unix_now_f64() - *self.peer_high_water_at.read();
+        if hw_age <= 300.0 { live_max.max(hw) } else { live_max }
     }
 
     pub fn metrics_snapshot(&self) -> P2pMetricsSnapshot {
@@ -19120,7 +19308,10 @@ impl P2pManager {
         } else {
             claimed
         };
-        let _ = self.peer_high_water.fetch_max(claimed, Ordering::AcqRel);
+        let prev_hw = self.peer_high_water.fetch_max(bounded, Ordering::AcqRel);
+        if bounded >= prev_hw {
+            *self.peer_high_water_at.write() = unix_now_f64();
+        }
         bounded
     }
 
@@ -20148,7 +20339,7 @@ impl P2pManager {
                     "height": self.consensus.height(),
                     "peers": self.peer_count(),
                     "miners": self.miner_hub.active_count(),
-                    "version": VERSION, "build": crate::types::BUILD_MARKER,
+                    "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                     "last_hash": self.consensus.last_hash(),
                 });
                 if let Ok(bytes) = serde_json::to_vec(&status) {
@@ -21982,6 +22173,7 @@ impl P2pManager {
             ForeignMinerRecord {
                 maze_id: maze_id.to_string(),
                 host_node_id: host_id.to_string(),
+                seen_at: unix_now_f64(),
             },
         );
 
@@ -23681,7 +23873,7 @@ impl SeedManager {
                 "miners": self_miners,
                 "peers": live_peers.len(),
                 "p2p_port": self.p2p_port,
-                "version": VERSION, "build": crate::types::BUILD_MARKER,
+                "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                 "seed": self.seed_mode,
                 "last_seen": unix_now_f64(),
             }
@@ -23722,7 +23914,7 @@ impl SeedManager {
             "miners": self_miners,
             "peers": peers.len(),
             "p2p_port": self.p2p_port,
-            "version": VERSION, "build": crate::types::BUILD_MARKER,
+            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
             "seed": self.seed_mode,
             "last_seen": unix_now_f64(),
         });
@@ -24075,7 +24267,7 @@ impl SeedManager {
                 "miners_active": miners,
                 "peers": peers,
                 "peer_count": peers,
-                "version": VERSION, "build": crate::types::BUILD_MARKER,
+                "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                 "chain_id": CHAIN_ID,
                 "ws_port": self.ws_port,
                 "p2p_port": self.p2p_port,
@@ -24104,7 +24296,7 @@ impl SeedManager {
                 "miners_active": miners,
                 "peers": peers,
                 "peer_count": peers,
-                "version": VERSION, "build": crate::types::BUILD_MARKER,
+                "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                 "chain_id": CHAIN_ID,
                 "ws_port": self.ws_port,
                 "p2p_port": self.p2p_port,
@@ -24291,7 +24483,7 @@ impl SeedManager {
         json!({
             "seed_mode": self.seed_mode,
             "service": "ctn_rust-seed",
-            "version": VERSION, "build": crate::types::BUILD_MARKER,
+            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
             "chain_id": CHAIN_ID,
             "node_id": node_id,
             "height": height,
@@ -27276,7 +27468,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "leftovers-preserve25-transition13600-13530";
+pub const BUILD_MARKER: &str = "all-causes-union-swap-takeover-13530-13600";
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -27390,6 +27582,28 @@ pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
 pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
     height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + STALE_TAKEOVER_SEC
 }
+pub fn stale_takeover_ts_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
+    // ALL-CAUSES-3 bounded exception (see node.py).
+    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+        && ts >= parent_ts + STALE_TAKEOVER_SEC
+        && ts <= parent_ts + 7200.0
+}
+pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i64>,
+    derived: &std::collections::HashMap<String, i64>,
+    own_final: &std::collections::HashMap<String, i64>,
+    proof_final: &std::collections::HashMap<String, i64>) -> bool {
+    // ALL-CAUSES-4 pure set rule (see node.py _eligible_set_ok).
+    if height >= TRANSITION_TOLERANCE_END_HEIGHT { return sealed == derived; }
+    let env = |k: &String, v: &i64| derived.get(k).is_some_and(|d|
+        v == d || own_final.get(k) == Some(v) || proof_final.get(k) == Some(v)
+        || (*d - 4 <= *v && *v <= *d + 4));
+    if sealed.len() == derived.len() && sealed.keys().all(|k| derived.contains_key(k))
+        && sealed.iter().all(|(k, v)| env(k, v)) { return true; }
+    let missing = derived.keys().filter(|k| !sealed.contains_key(*k)).count();
+    let extra = sealed.keys().filter(|k| !derived.contains_key(*k)).count();
+    sealed.len() == derived.len() && missing + extra <= 2
+        && sealed.iter().filter(|(k, _)| derived.contains_key(*k)).all(|(k, v)| env(k, v))
+}
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }
     match parent_ts { None => true, Some(pts) => ts >= pts + SPACING_MIN }
@@ -27460,7 +27674,15 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
             }
         }
     }
-    // LEFTOVER-PRESERVE25: no expiry, no re-entry.
+    // ALL-CAUSES-1 union: sealed preserved, no expiry, PLUS
+    // parent maze_state proof re-entry size 6 >=13530 (see node.py).
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT {
+        for (k, mid) in &sealed_proof {
+            if !out.contains_key(k) && !shrunk_out.contains(k) {
+                out.insert(k.clone(), (mid.clone(), MIN_MAZE_SIZE as i64 + 1));
+            }
+        }
+    }
     if out.is_empty() {
         // Empty-derived bootstrap: parent sealed set (see node.py).
         if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
@@ -30598,7 +30820,7 @@ async fn healthz_handler() -> impl IntoResponse {
         Json(json!({
             "status": "ok",
             "service": "mcx-miner-ws",
-            "version": VERSION, "build": crate::types::BUILD_MARKER,
+            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
         })),
     )
 }
@@ -31996,7 +32218,7 @@ async fn handle_miner_ws(
                         "balance": bal,
                         "confirmed_balance": bal,
                         "nonce": nonce,
-                        "version": VERSION, "build": crate::types::BUILD_MARKER,
+                        "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                     });
                     if is_ctm_slot {
                         if let Some(obj) = reg_reply.as_object_mut() {
@@ -32176,7 +32398,7 @@ async fn handle_miner_ws(
                     "balance": bal,
                     "confirmed_balance": bal,
                     "nonce": nonce,
-                    "version": VERSION, "build": crate::types::BUILD_MARKER,
+                    "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                 });
                 if is_ctm_slot {
                     if let Some(obj) = reg_reply.as_object_mut() {
@@ -33030,9 +33252,9 @@ async fn handle_miner_ws(
                             "height": h,
                             "peers": peers,
                             "miners": miners_active,
-                            "version": VERSION, "build": crate::types::BUILD_MARKER, "producer_gate": state.consensus.producer_gate(),
+                            "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER, "producer_gate": state.consensus.producer_gate(),
                         },
-                        "version": VERSION, "build": crate::types::BUILD_MARKER,
+                        "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                         "chain_id": CHAIN_ID,
                         "height": h,
                         "block_id": h,
@@ -33998,6 +34220,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         consensus.height(),
         consensus.last_hash()
     );
+    info!("[Startup] build={} build_marker={} version={}", crate::types::BUILD_MARKER, crate::types::BUILD_MARKER, VERSION);
 
     let seed = Arc::new(SeedManager::new(&config));
     let loaded_peers = seed.load_cached_peers();
@@ -34308,21 +34531,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = interval.tick() => {
                     let active = prod_hub.active_miner_ids();
                     if active.is_empty() {
+                        prod_consensus.note_producer_gate("no_hosted_miners");
                         continue;
                     }
                     let peer_max = prod_p2p.peer_max_height();
                     let peer_count = prod_p2p.peer_count();
                     let pc = Arc::clone(&prod_consensus);
                     let active_clone = active.clone();
+                    let active_mazes = prod_hub.active_miner_mazes();
                     let cand_opt = match tokio::task::spawn_blocking(move || {
-                        pc.try_prepare_seal_candidate(peer_max, peer_count, &active_clone)
+                        pc.try_prepare_seal_candidate(peer_max, peer_count, &active_clone, &active_mazes)
                     }).await {
                         Ok(Ok(c)) => c,
                         Ok(Err(e)) => {
-                            warn!("[SEAL] candidate prep error: {e}");
+                            // ALL-CAUSES-6 prep error backoff/gate
+                            // (was 500ms hot retry, gate stale).
+                            warn!("[SEAL] candidate prep error: {e} - backing off 5s");
+                            prod_consensus.note_producer_gate("candidate_prep_error");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
                             continue;
                         }
-                        Err(_) => continue,
+                        Err(e) => {
+                            warn!("[SEAL] candidate prep task error: {e} - backing off 5s");
+                            prod_consensus.note_producer_gate("candidate_prep_task_error");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
                     };
                     let Some(cand) = cand_opt else {
                         continue;
@@ -34357,6 +34591,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if !sent {
+                        prod_consensus.note_takeover_failure(&cand.winner_miner_id);
+                        prod_consensus.note_producer_gate("winner_unreachable");
                         prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
                         // LOG-RELOOK-4: no backoff here reprepared the
                         // same rank-cap candidate every 500ms (full
@@ -34371,6 +34607,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(Ok(v)) => v,
                         _ => {
                             prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
+                            prod_consensus.note_takeover_failure(&cand.winner_miner_id);
+                            prod_consensus.note_producer_gate("signing_timeout");
                             prod_health.record_sign_timeout();
                             warn!(
                                 "[SEAL] signing timed out for block #{} winner={}",
@@ -34385,6 +34623,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or("")
                         .to_string();
                     if sig_hex.is_empty() {
+                        prod_consensus.note_takeover_failure(&cand.winner_miner_id);
+                        prod_consensus.note_producer_gate("empty_signature");
                         continue;
                     }
                     let peer_max_after = prod_p2p.peer_max_height();
@@ -34408,8 +34648,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(Ok(None)) => {}
                         Ok(Err(e)) => {
                             warn!("[SEAL] finalize rejected for block #{}: {e}", cand.block_id);
+                            prod_consensus.note_takeover_failure(&cand.winner_miner_id);
+                            prod_consensus.note_producer_gate("finalize_error");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
                         }
-                        Err(_) => {}
+                        Err(e) => {
+                            warn!("[SEAL] finalize task error for block #{}: {e}", cand.block_id);
+                            prod_consensus.note_producer_gate("finalize_task_error");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
                     }
                 }
                 _ = prod_shutdown.changed() => break,

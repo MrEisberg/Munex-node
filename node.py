@@ -583,6 +583,37 @@ def _global_rank(ts, parent_ts, n, height=0):
     return min(n - 1, _raw)
 def _stale_takeover_ok(height, ts, parent_ts):
     return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + STALE_TAKEOVER_SEC
+def _stale_takeover_ts_ok(height, ts, parent_ts):
+    # ALL-CAUSES-3: median clamp M+7200 can sit below parent+3600
+    # (median far behind a stale parent), making a takeover ts
+    # impossible under the median window alone. Bounded exception:
+    # height>=13530 and parent+3600 <= T <= parent+7200.
+    try:
+        return (int(height) >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+                and float(parent_ts) + STALE_TAKEOVER_SEC <= float(ts)
+                <= float(parent_ts) + 7200)
+    except (TypeError, ValueError, OverflowError):
+        return False
+def _eligible_set_ok(height, sealed, derived, own_final=None, proof_final=None):
+    # ALL-CAUSES-4 pure set rule (verify enforces this; it was
+    # computed and discarded before). Post-13600: exact ids+sizes.
+    # Transition <13600: bounded envelope (ids exact, size derived
+    # +-4 or own/proof final exact) or bounded swap (len equal,
+    # symmetric diff <=2, common sizes in envelope). Race-alone
+    # sealed=1/derived=25 rejects under both branches.
+    own_final = own_final or {}; proof_final = proof_final or {}
+    def _env(k):
+        return (sealed[k] == derived[k] or sealed[k] == own_final.get(k)
+                or sealed[k] == proof_final.get(k)
+                or derived[k] - 4 <= sealed[k] <= derived[k] + 4)
+    if int(height) >= TRANSITION_TOLERANCE_END_HEIGHT:
+        return sealed == derived
+    if set(sealed) == set(derived) and all(_env(k) for k in sealed):
+        return True
+    common = set(sealed) & set(derived)
+    return (len(sealed) == len(derived)
+            and len(set(derived) - set(sealed)) + len(set(sealed) - set(derived)) <= 2
+            and all(_env(k) for k in common))
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
 class _GlobalDerivedSize(Exception):
@@ -663,8 +694,18 @@ def _derived_eligible(parent, height=0):
         else:
             out.pop(_mid.lower(), None)
             _shrunk_out.add(_mid.lower())
-    # LEFTOVER-PRESERVE25: no expiry, no re-entry. Parent sealed
-    # candidates preserved; entry only proof-chained 5->6 update.
+    # ALL-CAUSES-1 union: parent sealed candidates preserved exact
+    # (preserve-25, NO expiry -- expiry collapsed derived to a dead
+    # sealed=1 with no hosted candidate), PLUS parent maze_state
+    # proof re-entry at minimal size 6 from height 13530 (entry
+    # 5->6, never claimed size; maze_state is sealed chain data
+    # carrying maze_id+minerid+seed). A maze shrunk to <=5 by a
+    # valid parent update does not re-enter the same height.
+    # Proof-chained 5->6 maze_updates entry above is unchanged.
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT:
+        for _k, _mid in _sealed_proof.items():
+            if _k not in out and _k not in _shrunk_out:
+                out[_k] = (_mid, MIN_MAZE_SIZE + 1)
     if not out:
         # Empty-derived bootstrap: all candidates shrank <=5 in parent
         # updates; without a fallback no block can ever seal again.
@@ -800,7 +841,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "leftovers-preserve25-transition13600-13530"
+BUILD_MARKER = "all-causes-union-swap-takeover-13530-13600"
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -2679,7 +2720,7 @@ def _median_ancestor_timestamp(ancestor_ts: list) -> float:
     return (vals[n // 2 - 1] + vals[n // 2]) / 2.0
 
 
-def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False) -> bool:
+def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False, height=0, parent_ts=None) -> bool:
     """O2: M < T <= M + 7200, where M is the median of the up to 11 most
     recent ancestors' timestamps including genesis. Pure arithmetic over
     chain data only — the verifier never reads a clock. A genesis block
@@ -2695,7 +2736,10 @@ def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False) -> bool:
     M = _median_ancestor_timestamp(ancestor_ts)
     if M <= 0:
         return False
-    return M < T <= M + BLOCK_TIME_WINDOW_MAX
+    if M < T <= M + BLOCK_TIME_WINDOW_MAX:
+        return True
+    # ALL-CAUSES-3 stale-takeover timestamp exception (bounded).
+    return parent_ts is not None and _stale_takeover_ts_ok(height, T, parent_ts)
 
 
 def _clamp_producer_timestamp(now_ts, ancestor_ts) -> float:
@@ -9144,7 +9188,7 @@ class HealthChecker:
             "error_rate": self.errors / max(uptime / 3600, 0.1),
             "last_block": int(self.last_block_time),
             "last_block_age": int(time.time() - self.last_block_time),
-            "version": VERSION,
+            "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER,
             "healthy": self.errors < 10 and (time.time() - self.last_block_time) < BLOCK_TIME * 6
         }
 
@@ -27154,7 +27198,7 @@ class PoSWConsensus:
                     logger.error(f"[SEAL-TS-FAILCLOSED-1] block {block_id}: no ancestor timestamps found "
                                  f"— timestamp unverifiable, deferring seal")
                 return False
-            return _block_timestamp_ok(_ts, _anc)
+            return _block_timestamp_ok(_ts, _anc, height=_bid, parent_ts=float(_anc[-1]))
         except (OverflowError, ArithmeticError):
             return False
 
@@ -30243,7 +30287,28 @@ class PoSWConsensus:
         except Exception:
             return False
 
+    def _set_gate(self, gate):
+        # ALL-CAUSES-5: every producer return sets the gate.
+        self.node._producer_gate = str(gate)
+        self.node._producer_gate_at = time.monotonic()
+
     async def produce_block(self) -> bool:
+        _gate_at0 = getattr(self.node, "_producer_gate_at", 0.0)
+        try:
+            _ok = await self._produce_block_inner()
+        except Exception:
+            self._set_gate(f"produce_error_{getattr(self.node, 'height', '?')}")
+            raise
+        if getattr(self.node, "_producer_gate_at", 0.0) == _gate_at0:
+            # Inner return path set no specific gate: record one
+            # anyway (sealed resets to ok) so /health+/status never
+            # show a stale gate from an earlier height.
+            self._set_gate("ok" if _ok else f"deferred_{getattr(self.node, 'height', '?')}")
+        elif _ok:
+            self._set_gate("ok")
+        return _ok
+
+    async def _produce_block_inner(self) -> bool:
         _seal_t0 = time.monotonic()
         self._produce_stage = "start"
         self._produce_stage_at = time.monotonic()
@@ -30317,6 +30382,19 @@ class PoSWConsensus:
                          f"({type(_ts_err).__name__}: {str(_ts_err)[:120]!r}) — deferring seal")
             self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
             return False
+        # ALL-CAUSES-3 producer stamp: parent stale >3600 at
+        # height>=13530 but median clamp stamped outside
+        # [parent+3600, parent+7200] -> stamp inside the bounded
+        # stale-takeover exception window verify accepts.
+        try:
+            _pts0 = float((latest or {}).get('ts', 0) or 0)
+        except (TypeError, ValueError):
+            _pts0 = 0.0
+        if (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT and _pts0
+                and now - _pts0 > STALE_TAKEOVER_SEC
+                and not (_pts0 + STALE_TAKEOVER_SEC <= float(_stamped_ts) <= _pts0 + 7200)):
+            _stamped_ts = min(max(now, _pts0 + STALE_TAKEOVER_SEC), _pts0 + 7200)
+            logger.warning(f"[ALL-CAUSES-3] block {block_id}: stale parent age {now-_pts0:.0f}s, stamped ts into takeover window parent+{float(_stamped_ts)-_pts0:.0f}s")
         try:
             _ts_ok = await self._produce_timestamp_ok(block_id, _stamped_ts)
         except Exception as _ts_err:
@@ -30555,7 +30633,7 @@ class PoSWConsensus:
                 # V10 MISSED-ROUND: no eligible lottery candidate (all
                 # mazes at/below 5x5x5, or none). No block seals — the
                 # round is missed and the chain waits for a miner.
-                self.node._producer_gate = f"missed_no_candidate_{block_id}"
+                self._set_gate(f"missed_no_candidate_{block_id}")
                 logger.info(f"[MISSED] No eligible lottery candidate for block {block_id} — skipping round, chain waits for a miner")
                 self.node._next_block_time = time.time() + 10.0
                 return False
@@ -30597,28 +30675,156 @@ class PoSWConsensus:
                 _r50_host_peer is not None and winner_miner_id
                 and winner_miner_id not in self.node.miner_websockets)
             _log_relook_broadcast = False
-            if (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id not in self.node.miner_websockets
-                    and not _r50_foreign_winner and (now - prev_ts) > STALE_TAKEOVER_SEC
-                    and float(_stamped_ts) >= float(prev_ts) + STALE_TAKEOVER_SEC):
-                # STALE-TAKEOVER-1 producer: draw winner unhosted and
-                # parent stale >3600s. Next-rank wrap order: first
-                # hosted derived candidate after rank (wrapping)
-                # whose local row proves this maze is hosted here.
-                # Sealed rank stays exact; winner_index differs and
-                # takeover=true. Verify bounds this to stale blocks.
+            # ALL-CAUSES-1/2 takeover+swap selection. Every hosted
+            # candidate tried must pass ALL selection checks, and a
+            # selection failure moves to the NEXT candidate (never
+            # abort the round on the first bad hosted row):
+            # current maze row == candidate maze, signing key
+            # (block_signing_pub or pub) == maze_id, miner row +
+            # wallet present, sealed size 6..255, readiness
+            # (maze_init sent, socket not closing), and failure
+            # exclusion cooldown (_heal_cooldown, 180s).
+            async def _ac_validate(_maze_id, _miner_id, _sealed_size):
+                if not _miner_id or _miner_id not in self.node.miner_websockets:
+                    return (False, "unhosted", None)
+                _ws = self.node.miner_websockets.get(_miner_id)
+                try:
+                    if _ws is not None and self.node._miner_ws_transport_dead(_ws):
+                        return (False, "socket_dead", None)
+                except Exception:
+                    pass
+                _sent = getattr(self.node, "_miner_maze_sent", None)
+                if _sent is not None and _miner_id not in _sent:
+                    return (False, "not_ready_maze_init", None)
+                _cd = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(_miner_id), 0) or 0)
+                if _cd > time.monotonic():
+                    return (False, f"failure_cooldown_{int(_cd-time.monotonic())}s", None)
+                try:
+                    _sz = int(_sealed_size)
+                except (TypeError, ValueError):
+                    return (False, "size_unparseable", None)
+                if _sz <= MIN_MAZE_SIZE or _sz > 255:
+                    return (False, f"size_{_sz}_out_of_6_255", None)
+                _mrow = await self.miner_repo.get(_miner_id)
+                if not _mrow or not str(_mrow.get("wallet", "") or ""):
+                    return (False, "miner_row_or_wallet_missing", None)
+                _sign = str(_mrow.get("block_signing_pub") or _mrow.get("pub") or "")
+                if _sign.lower() != str(_maze_id).lower():
+                    return (False, "signing_key_mismatch", None)
+                _live = None
+                for _lr in (await self.maze_repo.get_by_miner_id(_miner_id) or []):
+                    if str(_lr.get("maze_id", "")).lower() == str(_maze_id).lower():
+                        _live = dict(_lr); break
+                if _live is None:
+                    _by_id = await self.maze_repo.get_by_maze_id(str(_maze_id))
+                    if _by_id and str(_by_id.get("minerid", "")) == str(_miner_id):
+                        _live = dict(_by_id)
+                if _live is None:
+                    return (False, "current_maze_mismatch", None)
+                try:
+                    _lsz = int(_live.get("size", 0) or 0)
+                except (TypeError, ValueError):
+                    _lsz = 0
+                if _lsz > 255:
+                    return (False, f"live_size_{_lsz}_over_255", None)
+                return (True, "ok", _live)
+            _ac_stale = (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+                         and (now - prev_ts) > STALE_TAKEOVER_SEC
+                         and float(_stamped_ts) >= float(prev_ts) + STALE_TAKEOVER_SEC)
+            _ac_winner_dead = False
+            if _ac_stale and not _r50_foreign_winner:
+                if winner_miner_id and winner_miner_id in self.node.miner_websockets:
+                    _ok_w, _why_w, _ = await _ac_validate(winner, winner_miner_id, winner_elect_size)
+                    # ALL-CAUSES-2 hosted-dead trigger: winner is
+                    # connected but cannot sign this maze (dead
+                    # socket / not ready / key or maze mismatch /
+                    # cooldown) -- takeover, do not wait on it.
+                    _ac_winner_dead = not _ok_w
+                    if _ac_winner_dead:
+                        logger.warning(f"[ALL-CAUSES-2] block {block_id}: hosted winner {str(winner)[:16]} dead for selection ({_why_w}) parent age {now-prev_ts:.0f}s - takeover")
+                else:
+                    _ac_winner_dead = True
+            if _ac_stale and _ac_winner_dead and not _r50_foreign_winner:
+                _ac_taken = False
                 for _off in range(1, len(passing) + 1):
-                    _trow = passing[(rank + _off) % len(passing)][1]
+                    _tidx = (rank + _off) % len(passing)
+                    _trow = passing[_tidx][1]
+                    if str(_trow.get("maze_id", "")).lower() == str(winner).lower():
+                        continue
                     _tmid = str(_trow.get("minerid", "") or "")
-                    if _tmid and _tmid in self.node.miner_websockets:
-                        self.node._producer_gate = f"stale_takeover_{block_id}"
-                        logger.warning(f"[STALE-TAKEOVER-1] block {block_id}: draw winner {str(winner)[:16]} rank {rank} unhosted parent age {now - prev_ts:.0f}s - takeover by hosted derived {str(_trow.get('maze_id',''))[:16]} index {(rank + _off) % len(passing)}")
-                        winner_row = _trow
-                        winner = winner_row["maze_id"]
-                        winner_miner_id = _tmid
-                        winner_elect_size = int(winner_row["size"])
-                        _r50_host_peer = None
-                        _r50_foreign_winner = False
+                    if not _tmid:
+                        _dbrow = await self.maze_repo.get_by_maze_id(str(_trow.get("maze_id", "")))
+                        _tmid = str((_dbrow or {}).get("minerid", "") or "")
+                    _ok_t, _why_t, _live_t = await _ac_validate(_trow.get("maze_id"), _tmid, _trow.get("size"))
+                    if not _ok_t:
+                        logger.warning(f"[ALL-CAUSES-2] block {block_id}: takeover candidate idx {_tidx} {str(_trow.get('maze_id',''))[:16]} skipped ({_why_t}) - next candidate")
+                        continue
+                    self._set_gate(f"stale_takeover_{block_id}")
+                    logger.warning(f"[STALE-TAKEOVER-1] block {block_id}: draw winner {str(winner)[:16]} rank {rank} unhosted/dead parent age {now - prev_ts:.0f}s - takeover by hosted derived {str(_trow.get('maze_id',''))[:16]} index {_tidx}")
+                    winner_row = _trow; winner = winner_row["maze_id"]
+                    winner_miner_id = _tmid; winner_elect_size = int(winner_row["size"])
+                    _r50_host_peer = None; _r50_foreign_winner = False
+                    _ac_taken = True
+                    break
+                if not _ac_taken and block_id < TRANSITION_TOLERANCE_END_HEIGHT:
+                    # ALL-CAUSES-1 transition swap construction:
+                    # derived set has NO valid hosted candidate
+                    # (e.g. sealed=1 dead). Verify accepts a bounded
+                    # swap <13600 (len equal, diff<=2) but producer
+                    # never constructed one. Swap the dead rank
+                    # winner for a hosted live miner: current maze
+                    # == signing key, live size 6..255, all
+                    # selection checks above.
+                    _derived_ids = {str(r.get("maze_id", "")).lower() for r in candidate_rows}
+                    for _smid in sorted(self.node.miner_websockets.keys()):
+                        _smrow = await self.miner_repo.get(_smid)
+                        if not _smrow:
+                            continue
+                        _smaze = str(_smrow.get("block_signing_pub") or _smrow.get("pub") or "")
+                        if not _smaze or _smaze.lower() in _derived_ids:
+                            continue
+                        _slive = await self.maze_repo.get_by_maze_id(_smaze)
+                        if not _slive or str(_slive.get("minerid", "")) != str(_smid):
+                            continue
+                        try:
+                            _ssz = int(_slive.get("size", 0) or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        _ok_s, _why_s, _ = await _ac_validate(_smaze, _smid, _ssz)
+                        if not _ok_s:
+                            logger.warning(f"[ALL-CAUSES-1] block {block_id}: swap candidate {str(_smid)[:16]} skipped ({_why_s}) - next candidate")
+                            continue
+                        _srow = dict(_slive); _srow["maze_id"] = _smaze
+                        _srow["minerid"] = _smid; _srow["size"] = _ssz
+                        candidate_rows = [_srow if str(r.get("maze_id", "")).lower() == str(winner).lower() else r
+                                          for r in candidate_rows]
+                        _pos = [(_maze_att_weight(int(r.get("size", 0))), r) for r in candidate_rows
+                                if _maze_att_weight(int(r.get("size", 0))) > 0]
+                        _rem = sorted(_pos, key=lambda pp: str(pp[1].get("maze_id", "")))
+                        _rem_w = sum(w for w, _ in _rem); passing = []; _kk = 0
+                        while _rem:
+                            _dts = _global_draw_ts(float(prev_ts))
+                            _draw = _maze_ticket(prev_hash, block_id, f"__draw__{_kk}", _dts) % _rem_w
+                            _acc = 0; _pick = len(_rem) - 1
+                            for _ii, (_ww, _rr) in enumerate(_rem):
+                                _acc += _ww
+                                if _draw < _acc:
+                                    _pick = _ii; break
+                            _wp, _rp = _rem.pop(_pick); _rem_w -= _wp
+                            passing.append((_kk, _rp)); _kk += 1
+                        passing.sort(key=lambda pp: pp[0])
+                        rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id)
+                        raw_rank = rank
+                        winner_row = _srow; winner = _smaze
+                        winner_miner_id = _smid; winner_elect_size = _ssz
+                        _r50_host_peer = None; _r50_foreign_winner = False
+                        self._set_gate(f"transition_swap_{block_id}")
+                        logger.warning(f"[ALL-CAUSES-1] block {block_id}: no hosted derived candidate - transition swap in hosted live {str(_smaze)[:16]} size {_ssz} (len {len(candidate_rows)} diff<=2, <{TRANSITION_TOLERANCE_END_HEIGHT})")
+                        _ac_taken = True
                         break
+                if not _ac_taken:
+                    self._set_gate(f"no_hosted_derived_{block_id}")
+                    logger.warning(f"[ALL-CAUSES-1] block {block_id}: stale parent age {now-prev_ts:.0f}s, no valid hosted derived/swap candidate (hosted={len(self.node.miner_websockets)} derived={len(passing)}) - deferring/broadcast path")
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # LOG-RELOOK-1: Python missed the Rust STALE-TIP-FIX2
                 # stale-parent exception and deferred forever when the
@@ -30630,7 +30836,7 @@ class PoSWConsensus:
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
-                    self.node._producer_gate = f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}"
+                    self._set_gate(f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}")
                     logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
@@ -34146,7 +34352,8 @@ class P2PNode:
                     "height": self.node.height,
                     "peers": len(self.peers),
                     "miners": len(self.node.miners),
-                    "version": VERSION,
+                    "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER,
+                    "producer_gate": getattr(self.node, "_producer_gate", "startup"),
                     "last_hash": getattr(self.node, "last_hash", "")
                 }
                 payload = json.dumps(status).encode()
@@ -35680,6 +35887,8 @@ class P2PNode:
             "peers": len(getattr(self, "peers", {}) or {}),
             "peer_count": len(getattr(self, "peers", {}) or {}),
             "version": VERSION,
+            "build": BUILD_MARKER, "build_marker": BUILD_MARKER,
+            "producer_gate": str(getattr(self.node, "_producer_gate", "startup") or "startup"),
             "chain_id": CHAIN_ID,
             "ws_port": ws_port,
             "p2p_port": p2p_port,
@@ -37712,6 +37921,10 @@ class MicroCoreNode:
         self.finality_gadget = FinalityGadget(self)
         self._producing_enabled = False
         self._next_block_time = 0.0
+        # ALL-CAUSES-5: producer gate always initialised (was only
+        # getattr-default "unknown"); reset to "ok" after a seal.
+        self._producer_gate = "startup"
+        self._producer_gate_at = time.monotonic()
 
         self.miner_websockets: Dict[str, Any] = {}
         self._miner_maze_sent = set()
@@ -37926,7 +38139,8 @@ class MicroCoreNode:
                 _fmaze = str(_fm.get("block_signing_pub") or "")
                 if _fid and _fnode and _fnode != self.node_id and _fmaze:
                     self._r50_foreign_miners[_fid] = {
-                        "maze_id": _fmaze, "host_node_id": _fnode}
+                        "maze_id": _fmaze, "host_node_id": _fnode,
+                        "seen_at": time.time()}
         except Exception:
             pass
 
@@ -40065,10 +40279,11 @@ class MicroCoreNode:
                     _ar = _branch_blocks.get(_h) or await self.block_repo.get_by_id(_h)
                     if _ar and _ar.get('ts'):
                         _anc.append(_ar.get('ts'))
-                if not _block_timestamp_ok(block_ts, _anc):
-                    logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)})")
-                    return False
                 _par = _branch_blocks.get(_bid_v - 1) or (await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None)
+                _par_ts = float(_par.get('ts') or 0) if _par else (float(_anc[-1]) if _anc else None)
+                if not _block_timestamp_ok(block_ts, _anc, height=_bid_v, parent_ts=_par_ts):
+                    logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)}) and stale-takeover ts exception")
+                    return False
                 if _par and not _spacing_ok(_bid_v, float(block_ts), float(_par.get('ts') or 0) or None):
                     logger.warning(f"[Verify] Block {block['id']} SPACING-1 violation")
                     return False
@@ -40228,9 +40443,7 @@ class MicroCoreNode:
                             continue
                         try: _own_final[_k] = int(_u.get("new_size", 0))
                         except Exception: pass
-                _exact_ok = set(_sealed) == set(_derived) and all(
-                    _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
-                    for _k in _sealed)
+                _exact_ok = _sealed == _derived
                 # LEFTOVER-TRANSITION <13600: ID exact + size envelope
                 # derived+-4 or own_final/attestation_proof exact;
                 # or bounded 1-for-1 swap len equal diff<=2 snapshot
@@ -40242,18 +40455,16 @@ class MicroCoreNode:
                         _pm = str(_pe.get("maze_id") or _pe.get("miner_id") or "").lower()
                         try: _proof_final[_pm] = int(_pe.get("new_size", 0))
                         except Exception: pass
-                _ids_exact = set(_sealed) == set(_derived)
-                _size_env_ok = _ids_exact and all(
-                    _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
-                    or _sealed[_k] == _proof_final.get(_k)
-                    or _derived[_k] - 4 <= _sealed[_k] <= _derived[_k] + 4
-                    for _k in _sealed)
-                _swap_ok = (len(_sealed) == len(_derived)
-                    and len(set(_derived)-set(_sealed)) + len(set(_sealed)-set(_derived)) <= 2)
-                _transition_ok = int(block.get("id", 0)) < TRANSITION_TOLERANCE_END_HEIGHT and (_size_env_ok or _swap_ok)
-                _set_ok = _exact_ok or _transition_ok
-                if _transition_ok and not _exact_ok:
-                    logger.warning(f"[Verify] Block {block['id']} LEFTOVER-TRANSITION tolerance sealed={len(_sealed)} derived={len(_derived)} - accepting bounded transition set/sizes")
+                # ALL-CAUSES-4: ENFORCE the set rule (was dead code:
+                # _set_ok computed, never checked -- race-alone
+                # sealed=1/derived=25 verified). Post-13600 exact
+                # only; transition bounded envelope/swap only.
+                _set_ok = _eligible_set_ok(int(block.get("id", 0)), _sealed, _derived, _own_final, _proof_final)
+                if not _set_ok:
+                    logger.warning(f"[Verify] Block {block['id']} ALL-CAUSES-4 eligible set mismatch sealed={len(_sealed)} derived={len(_derived)} transition_end={TRANSITION_TOLERANCE_END_HEIGHT} - rejecting")
+                    return False
+                if not _exact_ok:
+                    logger.warning(f"[Verify] Block {block['id']} ALL-CAUSES-4 transition tolerance sealed={len(_sealed)} derived={len(_derived)} - accepting bounded transition set/sizes")
                 _commit = _ld.get("eligible_commitment")
                 _count = _ld.get("eligible_count")
                 _count_i = _count if type(_count) is int else (None if _count is None else -1)
@@ -42609,7 +42820,7 @@ class MicroCoreNode:
                         logger.error(f"[Reorg] Candidate {_cid} missing timestamp; aborting reorg")
                         return False
                     _anc_window = _branch_ts[-MEDIAN_WINDOW_BLOCKS:]
-                    if _anc_window and not _block_timestamp_ok(_cts, _anc_window):
+                    if _anc_window and not _block_timestamp_ok(_cts, _anc_window, height=_cid, parent_ts=_prev_ts):
                         logger.error(f"[Reorg] Candidate {_cid} timestamp outside parent-relative bounds; aborting reorg")
                         return False
                     try:
@@ -44128,6 +44339,15 @@ class MicroCoreNode:
         _info = self._r50_foreign_miners.get(miner_id)
         if not _info:
             return None
+        # ALL-CAUSES-2 foreign-hosted expiry: REGs re-gossip every
+        # 120s; an entry unseen >360s is dead. Without expiry a
+        # stale foreign record blocked stale takeover forever
+        # (winner counted foreign-hosted, host long gone).
+        _seen = float(_info.get("seen_at", 0) or 0)
+        if _seen and time.time() - _seen > 360.0:
+            self._r50_foreign_miners.pop(miner_id, None)
+            logger.warning(f"[ALL-CAUSES-2] foreign miner {str(miner_id)[:16]} REG expired age {time.time()-_seen:.0f}s - no longer foreign-hosted")
+            return None
         _host = _info.get("host_node_id")
         if not _host:
             return None
@@ -44340,7 +44560,7 @@ class MicroCoreNode:
                 await self.maze_repo.upsert(dict(_row))
             except Exception:
                 return
-            self._r50_foreign_miners[_mid] = {"maze_id": _maze, "host_node_id": _host}
+            self._r50_foreign_miners[_mid] = {"maze_id": _maze, "host_node_id": _host, "seen_at": time.time()}
             _catt = reg.get("catch")
             if isinstance(_catt, dict):
                 try:
@@ -46728,20 +46948,22 @@ class MicroCoreNode:
                 "burned_total": self.burned_total // SUBS,
                 "burned_total_subunits": self.burned_total,
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
-                "version": VERSION, "build": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"),
+                "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"),
                 "healthy": self.health_checker.get_status().get("healthy", False),
                 "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
             }
             return web.json_response(stats)
 
         app.router.add_get('/stats', stats_handler)
+        app.router.add_get('/status', stats_handler)
 
         async def health_handler(request):
             status = self.health_checker.get_status()
             healthy = bool(status.get("healthy", False))
             body = {
                 "ok": healthy,
-                "version": VERSION,
+                "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER,
+                "producer_gate": getattr(self, "_producer_gate", "startup"),
                 "height": self.height,
                 "last_hash": self.last_hash,
                 "peers": self.p2p.get_peer_count() if self.p2p else 0,
@@ -46772,7 +46994,7 @@ class MicroCoreNode:
                     if getattr(info, 'p2p_ws', ''):
                         _entry["p2p_ws"] = info.p2p_ws
                     peers.append(_entry)
-            _self = {"node_id": str(getattr(self, 'node_id', '') or ''), "height": self.height, "miners": len(getattr(self, 'miner_websockets', {}) or {}), "peers": len(peers), "version": VERSION, "last_seen": time.time()}
+            _self = {"node_id": str(getattr(self, 'node_id', '') or ''), "height": self.height, "miners": len(getattr(self, 'miner_websockets', {}) or {}), "peers": len(peers), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "startup"), "last_seen": time.time()}
             return web.json_response({"peers": peers, "total": len(peers), "self": _self})
 
         app.router.add_get('/peers', peers_handler)
@@ -48739,7 +48961,7 @@ class MicroCoreNode:
             await ws.send_json({"type": "rich_list", "height": self.height, **_rich})
 
         elif msg_type == "get_status":
-            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown")}
+            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown")}
             await ws.send_json({"type": "status", "data": status})
 
         elif msg_type == "get_blocks":
@@ -49039,6 +49261,7 @@ class MicroCoreNode:
                            "Set MCX_ALLOW_AUTO_INSTALL=0 once dependencies are installed.")
 
     async def start(self):
+        logger.info(f"[Startup] build={BUILD_MARKER} build_marker={BUILD_MARKER} version={VERSION}")
         try:
             import importlib.util as _ilu
             _missing_opt = [pip_name for imp, pip_name, req in _DEPS
