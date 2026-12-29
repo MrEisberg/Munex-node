@@ -6,6 +6,44 @@
 //! copy this file to src/main.rs next to a Cargo.toml with exactly the contents below,
 //! then run: cargo build --release. Cargo does NOT build a loose node.rs beside Cargo.toml):
 //!
+//! STUCK13540 AUTO-UPDATE (exact script; restarting is NOT updating.
+//! Seed restarted every ~30min 2026-12-29/30 yet status build_marker
+//! stayed final-takeover-marker-13530 through issue5/log6/height13539
+//! pushes: the script rebuilt/restarted an OLD src/main.rs copy, cargo
+//! saw it unchanged, exit 0, same binary. Repo structure is node.py +
+//! node.rs + mini ONLY, so no Cargo.toml/src/main.rs is added to the
+//! repo; the copy+verify below is operator-local and mandatory):
+//!
+//!   set -euo pipefail
+//!   cd /path/to/Munex-node            # repo checkout
+//!   git fetch origin main && git checkout origin/main -- node.rs node.py
+//!   MARKER=$(grep -o '^pub const BUILD_MARKER: &str = "[^"]*"' node.rs | head -1 | cut -d'"' -f2)
+//!   test -n "$MARKER"
+//!   mkdir -p src && cp node.rs src/main.rs
+//!   cmp node.rs src/main.rs           # MUST pass: cargo builds src/main.rs, NOT loose node.rs
+//!   MUNEX_BUILD_COMMIT=$(git rev-parse HEAD) MUNEX_BUILD_TIME=$(date +%s) cargo build --release
+//!   ./target/release/munex_node_rs --version | grep -F "$MARKER"
+//!                                     # MUST pass BEFORE restart; if it fails the
+//!                                     # build is stale - DO NOT restart, fix the copy
+//!   # only now restart, same data dir, delete nothing:
+//!   systemctl restart munex           # or kill + start the same command
+//!   # verify get_status: build_marker == $MARKER, build_age_seconds small,
+//!   # build_commit == HEAD, producer_gate not plain waiting_next_block_time
+//!
+//! Preferred once-only operator-local alternative (kills the copy step
+//! forever): in YOUR Cargo.toml beside the checkout add
+//!   [[bin]]
+//!   name = "munex_node_rs"
+//!   path = "node.rs"
+//! then cargo build --release builds the repo node.rs directly and
+//! src/main.rs must be deleted locally so no stale copy can shadow it.
+//! The --version marker grep gate above still applies either way.
+//! This binary also checks GitHub main BUILD_MARKER every 30min
+//! (log/status only, never downloads or executes code;
+//! MUNEX_NO_UPDATE_CHECK=1 disables) and status carries
+//! build_commit/build_age_seconds/update_available_marker/build_stale
+//! so a stale binary is visible without reading logs.
+//!
 //! [package]
 //! name = "munex_node_rs"
 //! version = "64.3.0"
@@ -671,7 +709,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+height13539-future-parent-nextblock-13540",
+    version = "64.3-PoSW+stuck13540-build-enforce-13541",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -7240,6 +7278,13 @@ impl ConsensusEngine {
                 || parent_ts0 > now + crate::types::FUTURE_PARENT_SKEW_SEC - crate::types::SPACING_MIN;
             warn!("[HEIGHT13539] block {block_id}: next_block_time {:.0}s ahead, parent_ts {parent_ts0:.0} parent_age {:.0}s - clamping to {}", self.next_block_time() - now, now - parent_ts0, if immediate { "now, sealing this round" } else { "now+50s" });
             *self.next_block_time.write() = if immediate { now } else { now + BLOCK_TIME as f64 };
+        }
+        // STUCK13540 hard invariant: waiting gate can never exceed
+        // BLOCK_TIME, whatever path set next_block_time (final code
+        // sat in plain waiting_next_block_time at 13539/13540).
+        if self.next_block_time() > now + BLOCK_TIME as f64 {
+            warn!("[STUCK13540] block {block_id}: next_block_time {:.0}s ahead after clamp - forcing now, sealing this round", self.next_block_time() - now);
+            *self.next_block_time.write() = now;
         }
         if now < self.next_block_time() {
             self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s", self.next_block_time() - now, now - parent_ts0));
@@ -27596,7 +27641,83 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "height13539-future-parent-nextblock-13540";
+pub const BUILD_MARKER: &str = "stuck13540-build-enforce-13541";
+// STUCK13540 build identity: commit/time are stamped by the exact
+// auto-update script in the file header (MUNEX_BUILD_COMMIT /
+// MUNEX_BUILD_TIME at cargo build time). Without them build_age
+// falls back to the running exe mtime, so an old binary restarted
+// by auto-update shows a large build_age_seconds in status instead
+// of looking fresh from uptime alone.
+pub const BUILD_COMMIT: &str = match option_env!("MUNEX_BUILD_COMMIT") {
+    Some(v) => v,
+    None => "unknown",
+};
+pub const BUILD_TIME_ENV: Option<&str> = option_env!("MUNEX_BUILD_TIME");
+pub const UPDATE_CHECK_URL: &str =
+    "https://raw.githubusercontent.com/Munex-coin/Munex-node/main/node.rs";
+static UPDATE_AVAILABLE_MARKER: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+pub fn note_update_available_marker(marker: &str) {
+    let cell = UPDATE_AVAILABLE_MARKER.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = if marker == BUILD_MARKER { None } else { Some(marker.to_string()) };
+    }
+}
+pub fn update_available_marker() -> Option<String> {
+    UPDATE_AVAILABLE_MARKER.get()?.lock().ok()?.clone()
+}
+pub fn parse_build_marker(text: &str) -> Option<String> {
+    // First BUILD_MARKER const in the fetched node.rs header/types.
+    let needle = "\npub const BUILD_MARKER: &str = \""; // anchored: header script line also contains the pattern
+    let start = text.find(needle)? + needle.len();
+    let end = text[start..].find('"')? + start;
+    let marker = &text[start..end];
+    if marker.is_empty() || marker.len() > 128 { None } else { Some(marker.to_string()) }
+}
+pub fn build_age_seconds() -> Option<f64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    if let Some(t) = BUILD_TIME_ENV.and_then(|v| v.parse::<f64>().ok()) {
+        if t > 0.0 { return Some((now - t).max(0.0)); }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mtime = std::fs::metadata(exe).ok()?.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    Some((now - mtime).max(0.0))
+}
+pub fn build_info_json() -> Value {
+    let update = update_available_marker();
+    serde_json::json!({
+        "build_marker": BUILD_MARKER,
+        "build_commit": BUILD_COMMIT,
+        "build_age_seconds": build_age_seconds(),
+        "update_available_marker": update,
+        "build_stale": update.is_some(),
+    })
+}
+/// STUCK13540: log/status-only update check. Fetches main node.rs,
+/// compares BUILD_MARKER, loud-logs the exact rebuild steps when
+/// stale. NEVER downloads, builds, or executes code itself.
+pub async fn check_build_update_once() {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let text = match client.get(UPDATE_CHECK_URL).send().await {
+        Ok(r) if r.status().is_success() => match r.text().await {
+            Ok(t) => t,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    if let Some(remote) = parse_build_marker(&text) {
+        note_update_available_marker(&remote);
+        if remote != BUILD_MARKER {
+            eprintln!("[STUCK13540] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.rs marker={remote}. Restarting does NOT update. Rebuild exact: cp node.rs src/main.rs && cmp node.rs src/main.rs && MUNEX_BUILD_COMMIT=$(git rev-parse HEAD) MUNEX_BUILD_TIME=$(date +%s) cargo build --release && ./target/release/munex_node_rs --version | grep -F {remote} && restart same data dir delete nothing.");
+        }
+    }
+}
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -33430,9 +33551,11 @@ async fn handle_miner_ws(
                             "peers": peers,
                             "miners": miners_active,
                             "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER, "producer_gate": state.consensus.producer_gate(),
+                            "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(),
                             "next_block_time": state.consensus.next_block_time(), "next_block_wait_seconds": (state.consensus.next_block_time() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)).max(0.0),
                         },
                         "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
+                        "build_commit": crate::types::BUILD_COMMIT, "build_age_seconds": crate::types::build_age_seconds(), "update_available_marker": crate::types::update_available_marker(), "build_stale": crate::types::update_available_marker().is_some(),
                         "chain_id": CHAIN_ID,
                         "height": h,
                         "block_id": h,
@@ -34262,7 +34385,7 @@ fn memleak_rss_mb() -> u64 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("[Startup] build=final-takeover-marker-13530 build_marker=final-takeover-marker-13530 exe={:?}", std::env::current_exe().ok());
+    eprintln!("[Startup] build={} build_marker={} build_commit={} build_age_seconds={:?} exe={:?}", crate::types::BUILD_MARKER, crate::types::BUILD_MARKER, crate::types::BUILD_COMMIT, crate::types::build_age_seconds(), std::env::current_exe().ok());
     memleak_allocator_tune();
     let workers = num_cpus::get().clamp(2, 8);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -34400,7 +34523,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         consensus.height(),
         consensus.last_hash()
     );
-    info!("[Startup] build={} build_marker={} version={}", crate::types::BUILD_MARKER, crate::types::BUILD_MARKER, VERSION);
+    info!("[Startup] build={} build_marker={} build_commit={} build_age_seconds={:?} version={}", crate::types::BUILD_MARKER, crate::types::BUILD_MARKER, crate::types::BUILD_COMMIT, crate::types::build_age_seconds(), VERSION);
+    // STUCK13540: stale-build detector (log/status only, see types).
+    if std::env::var("MUNEX_NO_UPDATE_CHECK").ok().as_deref() != Some("1") {
+        tokio::spawn(async {
+            loop {
+                crate::types::check_build_update_once().await;
+                tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+            }
+        });
+    }
 
     let seed = Arc::new(SeedManager::new(&config));
     let loaded_peers = seed.load_cached_peers();

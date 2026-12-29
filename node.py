@@ -1,4 +1,23 @@
 #!/usr/bin/env python3
+# STUCK13540 AUTO-UPDATE (exact; restarting is NOT updating. Seed
+# restarted every ~30min yet build_marker stayed
+# final-takeover-marker-13530 through issue5/log6/height13539 pushes
+# because the Rust auto-update rebuilt an OLD src/main.rs copy - see
+# node.rs header for the Rust script + --version marker gate. Repo
+# structure is node.py + node.rs + mini ONLY; no Cargo.toml or
+# src/main.rs is added to the repo):
+#   set -euo pipefail
+#   cd /path/to/Munex-node
+#   git fetch origin main && git checkout origin/main -- node.py node.rs
+#   MARKER=$(grep -o '^BUILD_MARKER = "[^"]*"' node.py | head -1 | cut -d'"' -f2)
+#   test -n "$MARKER"
+#   python3 -m py_compile node.py
+#   grep -F "BUILD_MARKER = \"$MARKER\"" node.py
+#   # only now restart, same data dir, delete nothing; then verify
+#   # get_status build_marker == $MARKER and build_age_seconds small.
+# This node also checks GitHub main BUILD_MARKER every 30min
+# (log/status only, never downloads or executes code;
+# MUNEX_NO_UPDATE_CHECK=1 disables).
 import sys as _sys
 class _SafeStream:
     def __init__(self, stream):
@@ -916,7 +935,54 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "height13539-future-parent-nextblock-13540"
+BUILD_MARKER = "stuck13540-build-enforce-13541"
+# STUCK13540 build identity (see header): commit stamped by the
+# auto-update script via MUNEX_BUILD_COMMIT; age from this file's
+# mtime so an old node.py restarted by auto-update looks old in
+# status, not fresh from uptime alone.
+BUILD_COMMIT = __import__("os").environ.get("MUNEX_BUILD_COMMIT", "unknown")
+_UPDATE_AVAILABLE_MARKER = None
+def _build_age_seconds():
+    try:
+        return max(0.0, time.time() - __import__("os").path.getmtime(__file__))
+    except Exception:
+        return None
+def _build_info():
+    return {"build_marker": BUILD_MARKER, "build_commit": BUILD_COMMIT,
+            "build_age_seconds": _build_age_seconds(),
+            "update_available_marker": _UPDATE_AVAILABLE_MARKER,
+            "build_stale": _UPDATE_AVAILABLE_MARKER is not None}
+def _parse_build_marker(text):
+    _needle = '\nBUILD_MARKER = "'  # anchored: header script line also contains the pattern
+    _i = text.find(_needle)
+    if _i < 0:
+        return None
+    _j = text.find('"', _i + len(_needle))
+    if _j < 0:
+        return None
+    _m = text[_i + len(_needle):_j]
+    return _m if 0 < len(_m) <= 128 else None
+def _check_build_update_once():
+    """Log/status-only stale-build check; never executes code."""
+    global _UPDATE_AVAILABLE_MARKER
+    try:
+        import urllib.request as _ur
+        with _ur.urlopen("https://raw.githubusercontent.com/Munex-coin/Munex-node/main/node.py", timeout=10) as _r:
+            _remote = _parse_build_marker(_r.read(2000000).decode("utf-8", "replace"))
+    except Exception:
+        return
+    if _remote:
+        _UPDATE_AVAILABLE_MARKER = None if _remote == BUILD_MARKER else _remote
+        if _remote != BUILD_MARKER:
+            logger.warning(f"[STUCK13540] STALE BUILD: running build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} but GitHub main node.py marker={_remote}. Restarting does NOT update; pull node.py, py_compile, restart same data dir delete nothing, verify status build_marker.")
+def _start_build_update_check():
+    if __import__("os").environ.get("MUNEX_NO_UPDATE_CHECK") == "1":
+        return
+    def _loop():
+        while True:
+            _check_build_update_once()
+            time.sleep(1800)
+    __import__("threading").Thread(target=_loop, daemon=True, name="build-update-check").start()
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -30478,6 +30544,12 @@ class PoSWConsensus:
                           or _pts_wait > now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN)
             logger.warning(f"[HEIGHT13539] block {block_id}: next_block_time {self.node._next_block_time - now:.0f}s ahead, parent_ts {_pts_wait:.0f} parent_age {_pa:.0f}s - clamping to {'now, sealing this round' if _immediate else f'now+{BLOCK_TIME}s'}")
             self.node._next_block_time = now if _immediate else now + BLOCK_TIME
+        # STUCK13540 hard invariant: waiting gate never >BLOCK_TIME,
+        # whatever path set _next_block_time (final code sat in
+        # plain waiting_next_block_time at 13539/13540).
+        if self.node._next_block_time > now + BLOCK_TIME:
+            logger.warning(f"[STUCK13540] block {block_id}: _next_block_time {self.node._next_block_time - now:.0f}s ahead after clamp - forcing now, sealing this round")
+            self.node._next_block_time = now
         if now < self.node._next_block_time:
             self._set_gate(f"waiting_next_block_time_{block_id}_wait{self.node._next_block_time - now:.0f}s_parent_age{_pa:.0f}s")
             return False
@@ -47123,6 +47195,7 @@ class MicroCoreNode:
                 "burned_total_subunits": self.burned_total,
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
                 "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"),
+                **_build_info(),
                 "next_block_time": float(getattr(self, "_next_block_time", 0) or 0), "next_block_wait_seconds": round(max(0.0, float(getattr(self, "_next_block_time", 0) or 0) - time.time()), 1),
                 "healthy": self.health_checker.get_status().get("healthy", False),
                 "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
@@ -49138,7 +49211,7 @@ class MicroCoreNode:
         elif msg_type == "get_status":
             _now_st = time.time()
             _nbt = float(getattr(self, "_next_block_time", 0) or 0)
-            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"), "next_block_time": _nbt, "next_block_wait_seconds": round(max(0.0, _nbt - _now_st), 1), "parent_ts": float((self.blocks[-1].get("ts", 0) if getattr(self, "blocks", None) else 0) or 0)}
+            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"), "next_block_time": _nbt, "next_block_wait_seconds": round(max(0.0, _nbt - _now_st), 1), "parent_ts": float((self.blocks[-1].get("ts", 0) if getattr(self, "blocks", None) else 0) or 0), **_build_info()}
             await ws.send_json({"type": "status", "data": status, **status})
 
         elif msg_type == "get_blocks":
@@ -49438,7 +49511,8 @@ class MicroCoreNode:
                            "Set MCX_ALLOW_AUTO_INSTALL=0 once dependencies are installed.")
 
     async def start(self):
-        logger.info(f"[Startup] build={BUILD_MARKER} build_marker={BUILD_MARKER} version={VERSION}")
+        logger.info(f"[Startup] build={BUILD_MARKER} build_marker={BUILD_MARKER} build_commit={BUILD_COMMIT} build_age_seconds={_build_age_seconds()} version={VERSION}")
+        _start_build_update_check()  # STUCK13540 stale-build detector
         try:
             import importlib.util as _ilu
             _missing_opt = [pip_name for imp, pip_name, req in _DEPS
