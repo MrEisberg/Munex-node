@@ -553,6 +553,21 @@ GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT = 13320
 TRANSITION_TOLERANCE_END_HEIGHT = 13600
 SPACING_ACTIVATION_HEIGHT = 13320
 SPACING_MIN = 45
+# ISSUE5-MEDIAN-SPACING-RECOVERY (JohnnyB813, consensus, coordinated
+# activation height>=13538, all update, mixed builds fork): takeover
+# stamps parent+3600..7200 make parent ts run far ahead of the
+# 11-ancestor median, so median cap M+7200 falls BELOW spacing
+# minimum parent+45. No ts satisfies both rules: producer gate
+# "spacing" forever, escaping only via stale takeover after waiting
+# 1h per block (parent+3600), which perpetuates the gap. Recovery:
+# only in that impossible window (M+7200 < parent+45), verify
+# accepts parent+45 <= T <= now+600 and producer stamps
+# max(now, parent+45, M+1) bounded by now+600. Permanent >=13538
+# (not transition<13600): multi-block recovery stamps ~now each
+# block, median normalises within ~6 blocks, and a later takeover
+# jump past 13600 must not re-wedge the chain. Rank/takeover winner
+# rules unchanged; T>now+600 still rejects.
+MEDIAN_SPACING_RECOVERY_ACTIVATION_HEIGHT = 13538
 GLOBAL_RANK_SLOT_SEC = 300
 # STALE-TAKEOVER-1 (Xaver 2026-12-29, consensus, immediate height
 # 13530, all update, mixed builds fork): derived set collapsed to
@@ -590,8 +605,10 @@ def _stale_takeover_ts_ok(height, ts, parent_ts):
     # height>=13530 and parent+3600 <= T <= parent+7200.
     try:
         return (int(height) >= STALE_TAKEOVER_ACTIVATION_HEIGHT
-                and float(parent_ts) + STALE_TAKEOVER_SEC <= float(ts)
-                <= float(parent_ts) + 7200)
+                and float(ts) >= float(parent_ts) + STALE_TAKEOVER_SEC
+                and (float(ts) <= float(parent_ts) + 7200
+                     or (int(height) < TRANSITION_TOLERANCE_END_HEIGHT
+                         and float(ts) <= time.time() + 600)))
     except (TypeError, ValueError, OverflowError):
         return False
 def _eligible_set_ok(height, sealed, derived, own_final=None, proof_final=None):
@@ -841,7 +858,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "final-takeover-marker-13530"
+BUILD_MARKER = "issue5-median-spacing-recovery-13538"
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -2720,13 +2737,37 @@ def _median_ancestor_timestamp(ancestor_ts: list) -> float:
     return (vals[n // 2 - 1] + vals[n // 2]) / 2.0
 
 
-def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False, height=0, parent_ts=None) -> bool:
+def _median_spacing_conflict(height, ancestor_ts, parent_ts) -> bool:
+    """ISSUE5: True only when NO ts can satisfy both median cap and
+    spacing: M + 7200 < parent + 45, at/after activation 13538."""
+    try:
+        if int(height) < MEDIAN_SPACING_RECOVERY_ACTIVATION_HEIGHT or parent_ts is None:
+            return False
+        M = _median_ancestor_timestamp(ancestor_ts)
+        return M > 0 and M + BLOCK_TIME_WINDOW_MAX < float(parent_ts) + SPACING_MIN
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _median_spacing_recovery_ts_ok(height, ts, ancestor_ts, parent_ts, now_ts=None) -> bool:
+    """ISSUE5 verify exception, impossible window only:
+    parent + 45 <= T <= now + 600 (T > M is implied: parent+45 > M+7200)."""
+    try:
+        if not _median_spacing_conflict(height, ancestor_ts, parent_ts):
+            return False
+        _now = time.time() if now_ts is None else float(now_ts)
+        return float(parent_ts) + SPACING_MIN <= float(ts) <= _now + 600
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False, height=0, parent_ts=None, now_ts=None) -> bool:
     """O2: M < T <= M + 7200, where M is the median of the up to 11 most
-    recent ancestors' timestamps including genesis. Pure arithmetic over
-    chain data only — the verifier never reads a clock. A genesis block
+    recent ancestors' timestamps including genesis. A genesis block
     (height 0) is not checked. OverflowError from a peer-supplied
     arbitrary-precision JSON integer is a plain False (rejection), not an
-    exception."""
+    exception. ISSUE5 exception (height>=13538, impossible window
+    M+7200 < parent+45 only): parent+45 <= T <= now+600."""
     if is_genesis:
         return True
     try:
@@ -2738,7 +2779,12 @@ def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False, height=0, paren
         return False
     if M < T <= M + BLOCK_TIME_WINDOW_MAX:
         return True
-    # ALL-CAUSES-3 stale-takeover timestamp exception (bounded).
+    if _median_spacing_recovery_ts_ok(height, T, ancestor_ts, parent_ts, now_ts=now_ts):
+        return True
+    # ALL-CAUSES-3 + LOG5 snapshot parent unknown transition.
+    _now = time.time() if now_ts is None else float(now_ts)
+    if parent_ts is None and STALE_TAKEOVER_ACTIVATION_HEIGHT <= int(height) < TRANSITION_TOLERANCE_END_HEIGHT and T > M and T <= _now + 600:
+        return True
     return parent_ts is not None and _stale_takeover_ts_ok(height, T, parent_ts)
 
 
@@ -2751,6 +2797,32 @@ def _clamp_producer_timestamp(now_ts, ancestor_ts) -> float:
     lo = M + 1.0
     hi = M + BLOCK_TIME_WINDOW_MAX
     return max(lo, min(float(now_ts), hi))
+
+
+def _producer_stamp_ts(now_ts, ancestor_ts, parent_ts, height) -> float:
+    """ISSUE5 producer stamp. Normal window: clamp(now, max(M+1,
+    parent+45), M+7200) so spacing is met whenever the cap allows.
+    Impossible window (M+7200 < parent+45, height>=13538):
+    max(now, parent+45, M+1); caller defers while that exceeds
+    now+600 (parent future-dated beyond skew), never stamps a ts
+    verify must reject, never waits for parent+3600 takeover."""
+    now = float(now_ts)
+    M = _median_ancestor_timestamp(ancestor_ts)
+    if M <= 0:
+        M = now
+    try:
+        pts = float(parent_ts) if parent_ts is not None else 0.0
+    except (TypeError, ValueError, OverflowError):
+        pts = 0.0
+    if _median_spacing_conflict(height, ancestor_ts, pts or None):
+        return max(now, pts + SPACING_MIN, M + 1.0)
+    lo = M + 1.0
+    if pts and int(height) >= SPACING_ACTIVATION_HEIGHT:
+        lo = max(lo, pts + SPACING_MIN)
+    hi = M + BLOCK_TIME_WINDOW_MAX
+    if lo > hi:
+        lo = hi
+    return max(lo, min(now, hi))
 
 
 def _chain_time_drift_seconds(chain_time, local_clock) -> float:
@@ -30359,7 +30431,9 @@ class PoSWConsensus:
                 _parent_age = time.time() - float((latest or {}).get('ts', 0) or 0)
             except Exception:
                 _parent_age = 0.0
-            if _ahead_h >= block_id and _parent_age > 600:
+            if _ahead_h == block_id and _parent_age > 600:
+                logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer height {_ahead_h} == block height (equal tip {block_id - 1}, not ahead), parent age {_parent_age:.0f}s >600s - sealing normally")
+            elif _ahead_h > block_id and _parent_age > 600:
                 logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer {_ahead_h} ahead but parent age {_parent_age:.0f}s >600s, import not progressing - sealing competing block")
             elif _ahead_h > block_id:
                 logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead_h} already ahead — syncing instead of sealing")
@@ -30376,7 +30450,18 @@ class PoSWConsensus:
         # txs for) a block that verify_block_proof must reject.
         # from the gate is a deferral, never a pass (this used to be
         try:
-            _stamped_ts = _clamp_producer_timestamp(now, await self._ancestor_timestamps(block_id))
+            _anc_ts = await self._ancestor_timestamps(block_id)
+            _pts_pre = float((latest or {}).get('ts', 0) or 0) or None
+            _stamped_ts = _producer_stamp_ts(now, _anc_ts, _pts_pre, block_id)
+            if _median_spacing_conflict(block_id, _anc_ts, _pts_pre):
+                if _stamped_ts > now + 600:
+                    # Parent future-dated beyond skew: bounded wait
+                    # until now >= parent-555, gate/log say so.
+                    self._set_gate(f"spacing_future_parent_{block_id}")
+                    logger.warning(f"[ISSUE5] block {block_id}: median cap {_median_ancestor_timestamp(_anc_ts)+7200:.0f} < spacing minimum {(_pts_pre or 0)+45:.0f}, stamp {_stamped_ts:.0f} > now+600 - deferring {(_pts_pre or 0)-555-now:.0f}s")
+                    self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+                    return False
+                logger.warning(f"[ISSUE5] block {block_id}: median cap {_median_ancestor_timestamp(_anc_ts)+7200:.0f} < spacing minimum {(_pts_pre or 0)+45:.0f} - recovery stamp {_stamped_ts:.0f} (max(now,parent+45,median+1), <=now+600)")
         except Exception as _ts_err:
             logger.error(f"[SEAL-TS-FAILCLOSED-1] block {block_id}: timestamp stamp error "
                          f"({type(_ts_err).__name__}: {str(_ts_err)[:120]!r}) — deferring seal")
@@ -30392,6 +30477,7 @@ class PoSWConsensus:
             _pts0 = 0.0
         if (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT and _pts0
                 and now - _pts0 > STALE_TAKEOVER_SEC
+                and not _block_timestamp_ok(_stamped_ts, _anc_ts, height=block_id, parent_ts=_pts0)
                 and not (_pts0 + STALE_TAKEOVER_SEC <= float(_stamped_ts) <= _pts0 + 7200)):
             _stamped_ts = min(max(now, _pts0 + STALE_TAKEOVER_SEC), _pts0 + 7200)
             logger.warning(f"[ALL-CAUSES-3] block {block_id}: stale parent age {now-_pts0:.0f}s, stamped ts into takeover window parent+{float(_stamped_ts)-_pts0:.0f}s")
@@ -30407,11 +30493,14 @@ class PoSWConsensus:
             except (TypeError, ValueError):
                 _parent_ts = 0
             if _parent_ts and not _spacing_ok(block_id, _stamped_ts, _parent_ts):
+                self._set_gate(f"spacing_{block_id}")
+                logger.warning(f"[SPACING-1] block {block_id}: stamped {_stamped_ts:.0f} < spacing minimum {_parent_ts + SPACING_MIN:.0f} (parent {_parent_ts:.0f}) - deferring seal")
                 self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
                 return False
         if not _ts_ok:
+            self._set_gate(f"timestamp_window_{block_id}")
             if _seal_ts_log_due("caller"):
-                logger.warning(f"[SEAL-TS] block {block_id}: candidate ts outside the median window — deferring seal")
+                logger.warning(f"[SEAL-TS] block {block_id}: candidate ts {_stamped_ts:.0f} outside median/recovery window — deferring seal")
             self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
             return False
 
@@ -40280,7 +40369,7 @@ class MicroCoreNode:
                     if _ar and _ar.get('ts'):
                         _anc.append(_ar.get('ts'))
                 _par = _branch_blocks.get(_bid_v - 1) or (await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None)
-                _par_ts = float(_par.get('ts') or 0) if _par else (float(_anc[-1]) if _anc else None)
+                _par_ts = float(_par.get('ts') or 0) if _par else None
                 if not _block_timestamp_ok(block_ts, _anc, height=_bid_v, parent_ts=_par_ts):
                     logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)}) and stale-takeover ts exception")
                     return False

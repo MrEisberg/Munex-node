@@ -671,7 +671,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+final-takeover-marker-13530",
+    version = "64.3-PoSW+issue5-median-spacing-recovery-13538",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -2254,7 +2254,18 @@ pub fn block_timestamp_ok_h(ts: f64, ancestors: &[f64], is_genesis: bool, height
     if ts > m && ts <= m + BLOCK_TIME_WINDOW_MAX {
         return true;
     }
-    // ALL-CAUSES-3 stale-takeover timestamp exception (bounded).
+    // ISSUE5 recovery exception (impossible window only, >=13538).
+    if crate::types::median_spacing_recovery_ts_ok(height, ts, m, parent_ts,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)) {
+        return true;
+    }
+    // ALL-CAUSES-3 + LOG5 snapshot tip parent unknown locally:
+    // median is old local tip, snapshot ts is wall-clock recent.
+    // Transition <13600, ts>median, ts<=now+600 bounded.
+    if parent_ts.is_none() && height >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+        && height < TRANSITION_TOLERANCE_END_HEIGHT && ts > m && ts <= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) + 600.0 {
+        return true;
+    }
     parent_ts.is_some_and(|pts| stale_takeover_ts_ok(height, ts, pts))
 }
 
@@ -2265,6 +2276,23 @@ pub fn clamp_producer_timestamp(now: f64, ancestors: &[f64]) -> f64 {
     }
     let lo = m + 1.0;
     let hi = m + BLOCK_TIME_WINDOW_MAX;
+    now.max(lo).min(hi)
+}
+
+pub fn producer_stamp_ts(now: f64, ancestors: &[f64], parent_ts: Option<f64>, height: u64) -> f64 {
+    // ISSUE5 (see node.py _producer_stamp_ts).
+    let mut m = median_ancestor_timestamp(ancestors);
+    if m <= 0.0 { m = now; }
+    let pts = parent_ts.filter(|p| *p > 0.0);
+    if crate::types::median_spacing_conflict(height, m, pts) {
+        return now.max(pts.unwrap_or(0.0) + crate::types::SPACING_MIN).max(m + 1.0);
+    }
+    let mut lo = m + 1.0;
+    if height >= crate::types::SPACING_ACTIVATION_HEIGHT {
+        if let Some(p) = pts { lo = lo.max(p + crate::types::SPACING_MIN); }
+    }
+    let hi = m + BLOCK_TIME_WINDOW_MAX;
+    if lo > hi { lo = hi; }
     now.max(lo).min(hi)
 }
 
@@ -3596,7 +3624,6 @@ impl ConsensusEngine {
         let parent_ts_v = if block_id > 0 {
             self.db.get_block_by_id(block_id - 1).ok().flatten()
                 .and_then(|par| par.get("ts").and_then(Value::as_f64))
-                .or_else(|| anc_ts.first().copied())
         } else { None };
         if !anc_ts.is_empty() && !block_timestamp_ok_h(block_ts, &anc_ts, false, block_id, parent_ts_v) {
             return Err(format!(
@@ -7189,8 +7216,14 @@ impl ConsensusEngine {
         // is >=, deferral remains > (peer == block_id is not ahead
         // in next-id convention and must seal normally when young).
         let parent_ts0 = self.db.get_recent_timestamps(block_id.saturating_sub(1), 1).ok()
-            .and_then(|v| v.into_iter().next()).unwrap_or(now);
-        let stale_timeout = block_id > 0 && now - parent_ts0 > 600.0;
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_else(|| {
+                let anc = self.db.get_recent_timestamps(block_id.saturating_sub(1), MEDIAN_WINDOW_BLOCKS).unwrap_or_default();
+                if anc.is_empty() { 0.0 } else { median_ancestor_timestamp(&anc) }
+            });
+        // LOG5: parent row missing/median old must not pin deferral
+        // forever (mcx__5.log SEAL-STALE-TIP peer13537 x4719).
+        let stale_timeout = block_id > 0 && (parent_ts0 <= 0.0 || now - parent_ts0 > 600.0);
         if now < self.next_block_time() {
             if stale_timeout && self.next_block_time() > now + 60.0 {
                 warn!("[STALE-TIP-FIX2] block {block_id}: parent age {:.0}s, clamping next_block_time", now - parent_ts0);
@@ -7224,8 +7257,10 @@ impl ConsensusEngine {
         // choice resolves competing block, verify unchanged.
         if peer_max_height >= block_id {
             let parent_ts = parent_ts0;
-            if stale_timeout {
-                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} >= block, parent age {:.0}s >600s - sealing competing block", now - parent_ts);
+            if stale_timeout && peer_max_height == block_id {
+                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer height {peer_max_height} == block height (equal tip {}, not ahead), parent age {:.0}s >600s - sealing normally", block_id.saturating_sub(1), now - parent_ts);
+            } else if stale_timeout {
+                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} ahead, parent age {:.0}s >600s - sealing competing block", now - parent_ts);
             } else if peer_max_height > block_id {
                 self.note_producer_gate("peer_ahead");
                 warn!("[SEAL-STALE-TIP-1] block {block_id}: peer height {peer_max_height} ahead - deferring seal");
@@ -7238,16 +7273,33 @@ impl ConsensusEngine {
         let ancestors = self
             .db
             .get_recent_timestamps(block_id.saturating_sub(1), MEDIAN_WINDOW_BLOCKS)?;
-        let mut stamped_ts = clamp_producer_timestamp(now, &ancestors);
-        // ALL-CAUSES-3 producer stamp into bounded takeover window.
+        let mut stamped_ts = producer_stamp_ts(now, &ancestors, Some(parent_ts0), block_id);
+        // ISSUE5 recovery stamp / bounded future-parent deferral.
+        {
+            let med = median_ancestor_timestamp(&ancestors);
+            if crate::types::median_spacing_conflict(block_id, med, Some(parent_ts0)) {
+                if stamped_ts > now + 600.0 {
+                    self.note_producer_gate(&format!("spacing_future_parent_{block_id}"));
+                    warn!("[ISSUE5] block {block_id}: median cap {:.0} < spacing minimum {:.0}, stamp {stamped_ts:.0} > now+600 - deferring {:.0}s", med + 7200.0, parent_ts0 + 45.0, parent_ts0 - 555.0 - now);
+                    *self.next_block_time.write() = (now + 1.0).max(self.next_block_time());
+                    return Ok(None);
+                }
+                warn!("[ISSUE5] block {block_id}: median cap {:.0} < spacing minimum {:.0} - recovery stamp {stamped_ts:.0} (max(now,parent+45,median+1), <=now+600)", med + 7200.0, parent_ts0 + 45.0);
+            }
+        }
+        // ALL-CAUSES-3 producer stamp into bounded takeover window,
+        // only when the stamp is not already valid (ISSUE5 recovery
+        // stamp = now must not be dragged back to parent+7200).
         if block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT && parent_ts0 > 0.0
             && now - parent_ts0 > STALE_TAKEOVER_SEC
+            && !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0))
             && !(parent_ts0 + STALE_TAKEOVER_SEC <= stamped_ts && stamped_ts <= parent_ts0 + 7200.0) {
             stamped_ts = now.max(parent_ts0 + STALE_TAKEOVER_SEC).min(parent_ts0 + 7200.0);
             warn!("[ALL-CAUSES-3] block {block_id}: stale parent age {:.0}s, stamped ts into takeover window parent+{:.0}s", now - parent_ts0, stamped_ts - parent_ts0);
         }
         if !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0)) {
-            self.note_producer_gate("timestamp_window");
+            self.note_producer_gate(&format!("timestamp_window_{block_id}"));
+            warn!("[SEAL-TS] block {block_id}: candidate ts {stamped_ts:.0} outside median/recovery window - deferring seal");
             *self.next_block_time.write() = (now + 1.0).max(self.next_block_time());
             return Ok(None);
         }
@@ -7368,7 +7420,8 @@ impl ConsensusEngine {
         let parent_ts = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
             .and_then(|b| b.get("ts").and_then(Value::as_f64)).unwrap_or(stamped_ts - BLOCK_TIME as f64);
         if block_id >= SPACING_ACTIVATION_HEIGHT && stamped_ts < parent_ts + SPACING_MIN as f64 {
-            self.note_producer_gate("spacing");
+            self.note_producer_gate(&format!("spacing_{block_id}"));
+            warn!("[SPACING-1] block {block_id}: stamped {stamped_ts:.0} < spacing minimum {:.0} (parent {parent_ts:.0}) - deferring seal", parent_ts + SPACING_MIN as f64);
             *self.next_block_time.write() = now + 1.0;
             return Ok(None);
         }
@@ -19251,6 +19304,7 @@ impl P2pManager {
             .peers
             .read()
             .values()
+            .filter(|p| unix_now_f64() - *p.last_seen.read() <= 300.0)
             .map(|p| {
                 p.raw_height
                     .load(Ordering::Acquire)
@@ -27468,7 +27522,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "final-takeover-marker-13530";
+pub const BUILD_MARKER: &str = "issue5-median-spacing-recovery-13538";
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -27571,6 +27625,11 @@ pub const GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT: u64 = 13320;
 pub const TRANSITION_TOLERANCE_END_HEIGHT: u64 = 13600;
 pub const SPACING_ACTIVATION_HEIGHT: u64 = 13320;
 pub const SPACING_MIN: f64 = 45.0;
+// ISSUE5-MEDIAN-SPACING-RECOVERY (see node.py): activation >=13538,
+// impossible window M+7200 < parent+45 only, verify accepts
+// parent+45 <= T <= now+600, producer stamps max(now,parent+45,M+1)
+// bounded by now+600. Permanent, not transition<13600.
+pub const MEDIAN_SPACING_RECOVERY_ACTIVATION_HEIGHT: u64 = 13538;
 pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
 // STALE-TAKEOVER-1 (see node.py): consensus, immediate height 13530,
 // all update, mixed builds fork. Derived re-entry from sealed
@@ -27583,10 +27642,15 @@ pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
     height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + STALE_TAKEOVER_SEC
 }
 pub fn stale_takeover_ts_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
-    // ALL-CAUSES-3 bounded exception (see node.py).
+    // ALL-CAUSES-3 + LOG5: peer chain 13530-13536 sealed hours after
+    // parent (ts parent+39908 in mcx__5.log), parent+7200 cap rejects
+    // every import/snapshot forever. Transition <13600: stale ts
+    // accepted bounded by wall clock now+600 future skew, never
+    // unbounded; post-13600 parent+7200 cap exact.
     height >= STALE_TAKEOVER_ACTIVATION_HEIGHT
         && ts >= parent_ts + STALE_TAKEOVER_SEC
-        && ts <= parent_ts + 7200.0
+        && (ts <= parent_ts + 7200.0
+            || (height < TRANSITION_TOLERANCE_END_HEIGHT && ts <= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) + 600.0))
 }
 pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i64>,
     derived: &std::collections::HashMap<String, i64>,
@@ -27607,6 +27671,15 @@ pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }
     match parent_ts { None => true, Some(pts) => ts >= pts + SPACING_MIN }
+}
+pub fn median_spacing_conflict(height: u64, median: f64, parent_ts: Option<f64>) -> bool {
+    height >= MEDIAN_SPACING_RECOVERY_ACTIVATION_HEIGHT
+        && median > 0.0
+        && parent_ts.is_some_and(|pts| median + BLOCK_TIME_WINDOW_MAX < pts + SPACING_MIN)
+}
+pub fn median_spacing_recovery_ts_ok(height: u64, ts: f64, median: f64, parent_ts: Option<f64>, now: f64) -> bool {
+    median_spacing_conflict(height, median, parent_ts)
+        && parent_ts.is_some_and(|pts| ts >= pts + SPACING_MIN && ts <= now + 600.0)
 }
 pub fn eligible_commitment(cands: &[(String, i64, u128)]) -> String {
     let mut lines: Vec<String> = cands.iter().map(|(m, sz, w)| format!("{}:{}:{}", m.to_ascii_lowercase(), sz, w)).collect();
