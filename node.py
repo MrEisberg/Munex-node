@@ -941,7 +941,23 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "stuck13540-live-hashroot-sign-13541"
+BUILD_MARKER = "snap-hist-legacy-repair-13539"
+# SNAP-HIST-13539: markers whose producer sealed hash-bound
+# build/build_marker into blocks pre-denylist DB inserts dropped.
+LEGACY_BUILD_MARKERS = [
+    "final-takeover-marker-13530",
+    "all-causes-union-swap-takeover-13530-13600",
+    "leftovers-preserve25-transition13600-13530",
+    "log5-stale-attested-snapshot-13537",
+    "log6-actual-size-signing-pending-13532",
+    "issue5-median-spacing-recovery-13538",
+    "height13539-future-parent-nextblock-13540",
+    "stuck13540-build-enforce-13541",
+    "candidate-prepared-signing-13540",
+    "loginput-takeover-relax-13540",
+    "seed-update-install-exit75-13540",
+    "stuck13540-live-hashroot-sign-13541",
+]
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
 # mtime so an old node.py restarted by auto-update looks old in
@@ -2852,6 +2868,64 @@ def block_signing_payload(block: dict) -> bytes:
 
 def calculate_block_hash(block: dict) -> str:
     return hashlib.sha256(block_signing_payload(block)).hexdigest()
+
+def repair_legacy_block_hash(block):
+    """SNAP-HIST-13539: exact-hash reconstruction of a legacy block
+    whose hash-bound fields were dropped/mutated by pre-denylist DB
+    storage (build/build_marker whitelist-dropped; column defaults
+    added for originally-absent fields). Returns the repaired dict
+    ONLY when a candidate recomputes to the claimed hash exactly
+    (producer signature binds that hash); else None, caller rejects
+    as before. Never weakens verify."""
+    if not isinstance(block, dict):
+        return None
+    claimed = block.get("hash") or ""
+    if not claimed:
+        return None
+    try:
+        if calculate_block_hash(block) == claimed:
+            return dict(block)
+    except Exception:
+        return None
+    removable = []
+    for k in ("challenge", "merkle_root", "version", "coverage", "miners", "tx_hashes"):
+        v = block.get(k)
+        if v == "" or v == [] or (k == "coverage" and v == 1.0):
+            removable.append(k)
+    markers = [BUILD_MARKER] + list(LEGACY_BUILD_MARKERS)
+    def _ok(cand):
+        try:
+            return calculate_block_hash(cand) == claimed
+        except Exception:
+            return False
+    for m in markers:
+        for mode in range(3):
+            cand = dict(block)
+            if mode != 1:
+                cand["build"] = m
+            if mode != 2:
+                cand["build_marker"] = m
+            if _ok(cand):
+                return cand
+    subsets = range(1, 1 << len(removable))
+    for mask in subsets:
+        cand = dict(block)
+        for i, k in enumerate(removable):
+            if mask & (1 << i):
+                cand.pop(k, None)
+        if _ok(cand):
+            return cand
+    for m in markers:
+        for mask in subsets:
+            cand = dict(block)
+            cand["build"] = m
+            cand["build_marker"] = m
+            for i, k in enumerate(removable):
+                if mask & (1 << i):
+                    cand.pop(k, None)
+            if _ok(cand):
+                return cand
+    return None
 
 def sign_bytes(priv_hex: str, message: bytes) -> str:
     priv_int = int(priv_hex, 16)
@@ -8011,10 +8085,10 @@ class BlockRepo:
         proof_json = json.dumps(proof_fields)
         if self.db.db_type == "sqlite":
             query = "INSERT INTO blocks (id,ts,phash,miners,hash,reward,tx_count,merkle_root,nonce,difficulty,version,challenge,coverage,total_tx_value,total_fees,tx_hashes,finalized,proof) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            params = (block['id'], block['ts'], block['phash'], ','.join(str(m) for m in block.get('miners', [])), block['hash'], block['reward'], block['tx_count'], block['merkle_root'], 0, block['difficulty'], block['version'], block['challenge'], block['coverage'], block['total_tx_value'], block['total_fees'], json.dumps(block['tx_hashes']), block.get('finalized', False), proof_json)
+            params = (block['id'], block['ts'], block['phash'], ','.join(str(m) for m in block.get('miners', [])), block['hash'], block['reward'], block['tx_count'], block['merkle_root'], int(block.get('nonce', 0) or 0), block['difficulty'], block['version'], block['challenge'], block['coverage'], block['total_tx_value'], block['total_fees'], json.dumps(block['tx_hashes']), block.get('finalized', False), proof_json)
         else:
             query = "INSERT INTO blocks (id,ts,phash,miners,hash,reward,tx_count,merkle_root,nonce,difficulty,version,challenge,coverage,total_tx_value,total_fees,tx_hashes,finalized,proof) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)"
-            params = (block['id'], block['ts'], block['phash'], block['miners'], block['hash'], block['reward'], block['tx_count'], block['merkle_root'], 0, block['difficulty'], block['version'], block['challenge'], block['coverage'], block['total_tx_value'], block['total_fees'], block['tx_hashes'], block.get('finalized', False), proof_json)
+            params = (block['id'], block['ts'], block['phash'], block['miners'], block['hash'], block['reward'], block['tx_count'], block['merkle_root'], int(block.get('nonce', 0) or 0), block['difficulty'], block['version'], block['challenge'], block['coverage'], block['total_tx_value'], block['total_fees'], block['tx_hashes'], block.get('finalized', False), proof_json)
         await self.db.execute_dml(query, *params)
         # R16: verify-after-write — the hash must survive the
         # store/load round-trip, or the node bricks on restart.
@@ -37054,11 +37128,17 @@ class P2PNode:
             logger.warning("[Sync] Snapshot history: incomplete window "
                            f"({len(got)}/{end - start + 1} blocks) — rejecting snapshot")
             return None
-        for b in got:
+        for _i, b in enumerate(got):
             try:
-                if b.get("hash") != await _cpu(calculate_block_hash, b):
-                    logger.warning(f"[Sync] Snapshot history: block {b.get('id')} hash mismatch — rejecting snapshot")
-                    return None
+                _recomputed = await _cpu(calculate_block_hash, b)
+                if b.get("hash") != _recomputed:
+                    # SNAP-HIST-13539: exact-hash legacy repair or reject.
+                    _fixed = await _cpu(repair_legacy_block_hash, b)
+                    if _fixed is None:
+                        logger.warning(f"[Sync] Snapshot history: block {b.get('id')} hash mismatch claimed={str(b.get('hash'))[:16]} recomputed={_recomputed[:16]} build_present={'build' in b} — rejecting snapshot")
+                        return None
+                    logger.warning(f"[SNAP-HIST-REPAIR] history block {b.get('id')} legacy hash repaired (build={_fixed.get('build')})")
+                    got[_i] = _fixed
             except Exception as ex:
                 logger.warning(f"[Sync] Snapshot history: block {b.get('id')} hash check failed ({ex}) — rejecting snapshot")
                 return None
@@ -41648,10 +41728,28 @@ class MicroCoreNode:
             try:
                 db_blocks = await self.block_repo.get_range(start, end, limit=max(10, end - start + 1))
                 for b in db_blocks:
-                    cached[b['id']] = b
+                    # SNAP-HIST-13539: a legacy mutated DB row must not
+                    # overwrite the verified in-memory original.
+                    if b['id'] not in cached:
+                        cached[b['id']] = b
             except Exception as e:
                 logger.warning(f"[BlockRepo] get_range error: {e}")
-        return [cached[i] for i in sorted(cached.keys())]
+        out = []
+        for i in sorted(cached.keys()):
+            b = cached[i]
+            # SNAP-HIST-13539: exact-hash repair before serving.
+            try:
+                if b.get('hash') and calculate_block_hash(b) != b.get('hash'):
+                    _fixed = repair_legacy_block_hash(b)
+                    if _fixed is not None:
+                        logger.warning(f"[SNAP-HIST-REPAIR] serving block {i} legacy hash repaired")
+                        b = _fixed
+                    else:
+                        logger.warning(f"[SNAP-HIST-REPAIR] serving block {i} hash mismatch claimed={str(b.get('hash'))[:16]} unrepairable")
+            except Exception:
+                pass
+            out.append(b)
+        return out
 
     async def _relay_verified_blocks(self, blocks):
         """Relay blocks that passed full consensus verification.

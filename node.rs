@@ -8604,6 +8604,73 @@ pub fn calculate_block_hash(block: &Block) -> String {
     calculate_block_hash_value(&val)
 }
 
+
+/// SNAP-HIST-13539: exact-hash reconstruction of a legacy block whose
+/// hash-bound fields were dropped/mutated by pre-denylist DB storage
+/// (build/build_marker whitelist-dropped; column defaults added for
+/// originally-absent challenge/merkle_root/version/coverage/miners/
+/// tx_hashes). Returns Some(block) ONLY when a candidate recomputes
+/// to the claimed hash exactly - the producer signature binds that
+/// hash, so a match proves the original payload; anything else is
+/// None and the caller rejects as before. Never weakens verify.
+pub fn repair_legacy_block_hash(block: &Value) -> Option<Value> {
+    let claimed = block.get("hash").and_then(Value::as_str).unwrap_or("");
+    if claimed.is_empty() || !block.is_object() {
+        return None;
+    }
+    if calculate_block_hash_value(block) == claimed {
+        return Some(block.clone());
+    }
+    // Column-default fields unpack may have added for absent keys.
+    let removable: Vec<&str> = ["challenge", "merkle_root", "version", "coverage", "miners", "tx_hashes"]
+        .into_iter()
+        .filter(|k| match block.get(k) {
+            Some(Value::String(s)) => s.is_empty(),
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::Number(n)) => n.as_f64() == Some(1.0),
+            _ => false,
+        })
+        .collect();
+    let markers: Vec<&str> = std::iter::once(crate::types::BUILD_MARKER)
+        .chain(crate::types::LEGACY_BUILD_MARKERS.iter().copied())
+        .collect();
+    let try_candidate = |cand: &Value| calculate_block_hash_value(cand) == claimed;
+    // Phase 1: restore build/build_marker (both, either, or overwrite).
+    for m in &markers {
+        for mode in 0..3 {
+            let mut cand = block.clone();
+            let obj = cand.as_object_mut().unwrap();
+            if mode != 1 { obj.insert("build".to_string(), Value::String(m.to_string())); }
+            if mode != 2 { obj.insert("build_marker".to_string(), Value::String(m.to_string())); }
+            if try_candidate(&cand) { return Some(cand); }
+        }
+    }
+    // Phase 2: drop subsets of default-added fields.
+    let subsets = 1usize << removable.len();
+    for mask in 1..subsets {
+        let mut cand = block.clone();
+        let obj = cand.as_object_mut().unwrap();
+        for (i, k) in removable.iter().enumerate() {
+            if mask & (1 << i) != 0 { obj.remove(*k); }
+        }
+        if try_candidate(&cand) { return Some(cand); }
+    }
+    // Phase 3: marker restore + default-drop subsets.
+    for m in &markers {
+        for mask in 1..subsets {
+            let mut cand = block.clone();
+            let obj = cand.as_object_mut().unwrap();
+            obj.insert("build".to_string(), Value::String(m.to_string()));
+            obj.insert("build_marker".to_string(), Value::String(m.to_string()));
+            for (i, k) in removable.iter().enumerate() {
+                if mask & (1 << i) != 0 { obj.remove(*k); }
+            }
+            if try_candidate(&cand) { return Some(cand); }
+        }
+    }
+    None
+}
+
 /// Exact SHA-256 transaction hash matching upstream `hash_tx(tx)`.
 pub fn hash_tx(tx: &Value) -> String {
     sha256_hex(&canonical_json_bytes(tx))
@@ -18033,6 +18100,7 @@ use crate::config::{save_genesis_file_atomic, verify_genesis_value, GenesisData,
 use crate::consensus::ConsensusEngine;
 use crate::crypto::{
     calculate_block_hash_value, canonical_json_bytes, derive_p2p_handshake_keys,
+    repair_legacy_block_hash,
     handshake_auth_message, pubkey_to_address, pubkey_to_sha3_address, verify_signature,
     verify_signature_bytes, EphemeralKeypair, NodeKeypair, PeerCipher, PeerDecryptor,
     PeerEncryptor,
@@ -21309,12 +21377,23 @@ impl P2pManager {
             let mut local_ok = true;
             for bid in start..=end {
                 match self.db.get_block_by_id(bid).ok().flatten() {
-                    Some(b)
-                        if b.get("id").and_then(Value::as_u64) == Some(bid)
-                            && b.get("hash").and_then(Value::as_str)
-                                == Some(calculate_block_hash_value(&b).as_str()) =>
-                    {
-                        local.push(b);
+                    Some(b) if b.get("id").and_then(Value::as_u64) == Some(bid) => {
+                        // SNAP-HIST-13539: heal a legacy poisoned local
+                        // row (exact-hash repair) instead of refetching
+                        // the same mutated block from the seed forever.
+                        match repair_legacy_block_hash(&b) {
+                            Some(fixed) => {
+                                if fixed != b {
+                                    warn!("[SNAP-HIST-REPAIR] local history block {bid} legacy hash repaired, writing back");
+                                    let _ = self.db.insert_block(&fixed);
+                                }
+                                local.push(fixed);
+                            }
+                            None => {
+                                local_ok = false;
+                                break;
+                            }
+                        }
                     }
                     _ => {
                         local_ok = false;
@@ -21494,15 +21573,40 @@ impl P2pManager {
             .map(|(_, b)| b.clone())
             .collect();
 
-        for b in &ordered {
-            let claimed = b.get("hash").and_then(Value::as_str).unwrap_or("");
+        let mut ordered = ordered;
+        for b in ordered.iter_mut() {
+            let claimed = b.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
             let recomputed = calculate_block_hash_value(b);
             if claimed != recomputed {
-                warn!(
-                    "[Sync] Snapshot history block {:?} hash mismatch",
-                    b.get("id")
-                );
-                return None;
+                // SNAP-HIST-13539: legacy DB rows dropped hash-bound
+                // build/build_marker; exact-hash reconstruction or reject.
+                match repair_legacy_block_hash(b) {
+                    Some(fixed) => {
+                        warn!(
+                            "[SNAP-HIST-REPAIR] history block {:?} legacy hash repaired (build={:?})",
+                            b.get("id"),
+                            fixed.get("build").and_then(|v| v.as_str()).unwrap_or("")
+                        );
+                        *b = fixed;
+                    }
+                    None => {
+                        warn!(
+                            "[Sync] Snapshot history block {:?} hash mismatch claimed={} recomputed={} build_present={} build_marker_present={}",
+                            b.get("id"),
+                            &claimed[..claimed.len().min(16)],
+                            &recomputed[..recomputed.len().min(16)],
+                            b.get("build").is_some(),
+                            b.get("build_marker").is_some()
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        // Keep the phash-chain checks below on repaired blocks too.
+        for b in &ordered {
+            if let Some(bid) = b.get("id").and_then(Value::as_u64) {
+                fetched.insert(bid, b.clone());
             }
         }
         for (&bid, b) in &fetched {
@@ -23701,6 +23805,7 @@ pub mod seed {
 //! `https://munex-registry.munex.workers.dev/register` and `/nodes`.
 
 use crate::config::{write_file_atomic, NodeConfig};
+use crate::crypto::{calculate_block_hash_value, repair_legacy_block_hash};
 use crate::db::Database;
 use crate::types::{
     PeerInfo, CHAIN_ID, GENESIS_NODE_P2P_PORT, P2P_MAX_MESSAGE_BYTES, REGISTRY_HTTP_TIMEOUT_SEC,
@@ -24410,6 +24515,32 @@ impl SeedManager {
         let take = take.max(1);
         let fetch_end = start.saturating_add(take as u64 - 1).min(clamped_end);
         let mut blocks = db.get_blocks_range(start, fetch_end, take)?;
+        // SNAP-HIST-13539: never serve a legacy mutated block silently.
+        // Exact-hash repair + DB write-back heals the seed row (block
+        // 13539 build/build_marker dropped pre-denylist) so fresh
+        // snapshot history verifies; unrepairable rows log claimed vs
+        // recomputed and still serve (receiver may know newer markers).
+        for b in blocks.iter_mut() {
+            let claimed = b.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+            if !claimed.is_empty() && calculate_block_hash_value(b) != claimed {
+                match repair_legacy_block_hash(b) {
+                    Some(fixed) => {
+                        warn!(
+                            "[SNAP-HIST-REPAIR] serving block {:?} legacy hash repaired, writing back",
+                            b.get("id")
+                        );
+                        let _ = db.insert_block(&fixed);
+                        *b = fixed;
+                    }
+                    None => warn!(
+                        "[SNAP-HIST-REPAIR] serving block {:?} hash mismatch claimed={} recomputed={} unrepairable",
+                        b.get("id"),
+                        &claimed[..claimed.len().min(16)],
+                        &calculate_block_hash_value(b)[..16]
+                    ),
+                }
+            }
+        }
         if blocks.is_empty() {
             let empty = serde_json::to_vec(&json!({ "blocks": [] }))
                 .map_err(|e| format!("serialize empty blocks failed: {e}"))?;
@@ -27730,7 +27861,27 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "stuck13540-live-hashroot-sign-13541";
+pub const BUILD_MARKER: &str = "snap-hist-legacy-repair-13539";
+/// SNAP-HIST-13539: build markers whose producer sealed hash-bound
+/// build/build_marker into blocks that pre-denylist DB inserts then
+/// DROPPED (whitelist proof). Those legacy rows serve mutated and
+/// fail hash verify forever (fresh node: snapshot history block
+/// 13539 hash mismatch, height stuck at 1). Repair tries these
+/// values and accepts ONLY an exact claimed-hash match.
+pub const LEGACY_BUILD_MARKERS: [&str; 12] = [
+    "final-takeover-marker-13530",
+    "all-causes-union-swap-takeover-13530-13600",
+    "leftovers-preserve25-transition13600-13530",
+    "log5-stale-attested-snapshot-13537",
+    "log6-actual-size-signing-pending-13532",
+    "issue5-median-spacing-recovery-13538",
+    "height13539-future-parent-nextblock-13540",
+    "stuck13540-build-enforce-13541",
+    "candidate-prepared-signing-13540",
+    "loginput-takeover-relax-13540",
+    "seed-update-install-exit75-13540",
+    "stuck13540-live-hashroot-sign-13541",
+];
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
 // MUNEX_BUILD_TIME at cargo build time). Without them build_age
