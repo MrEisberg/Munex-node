@@ -7287,24 +7287,41 @@ impl ConsensusEngine {
                 }
             }
         }
-        let winner_row = match rows_by_maze.get(&winner_cand.maze_id) {
-            Some(r) => r.clone(),
+        // STALE-TIP-FIX4: winner_row only supplies minerid downstream.
+        // No local maze row must not freeze: resolve minerid from
+        // parent maze_state (chain-carried) and proceed to foreign
+        // sign relay if miner row exists. Verify unchanged.
+        let winner_minerid: String = match rows_by_maze.get(&winner_cand.maze_id) {
+            Some(r) => r.minerid.clone(),
             None => {
-                warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
-                *self.next_block_time.write() = now + 5.0;
-                return Ok(None);
+                let mid = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+                    .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
+                        .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
+                            .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
+                        .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string())));
+                match mid {
+                    Some(mid) if !mid.is_empty() => {
+                        warn!("[STALE-TIP-FIX4] draw winner {} rank {rank} no local maze row, minerid from parent maze_state - preparing sign relay (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+                        mid
+                    }
+                    _ => {
+                        warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row and no parent maze_state minerid - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+                        *self.next_block_time.write() = now + 5.0;
+                        return Ok(None);
+                    }
+                }
             }
         };
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) && !stale_timeout {
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && !stale_timeout {
             warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         }
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) && stale_timeout {
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && stale_timeout {
             warn!("[STALE-TIP-FIX2] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing for foreign sign relay", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
         }
-        let Some(winner_miner) = self.db.get_miner(&winner_row.minerid)? else {
-            warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_row.minerid[..winner_row.minerid.len().min(16)]);
+        let Some(winner_miner) = self.db.get_miner(&winner_minerid)? else {
+            warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_minerid[..winner_minerid.len().min(16)]);
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         };

@@ -30446,6 +30446,14 @@ class PoSWConsensus:
                             _row = dict(_dbrow or {})
                         _row["maze_id"] = _mid
                         _row["size"] = _sz
+                        if not _row.get("minerid"):
+                            # STALE-TIP-FIX4: chain-carried owner from
+                            # parent maze_state, sign relay reachable
+                            # without local maze row. Verify unchanged.
+                            for _e in ((latest or {}).get("maze_state") or []):
+                                if str(_e.get("maze_id", "")).lower() == _k and _e.get("minerid"):
+                                    _row["minerid"] = str(_e.get("minerid"))
+                                    break
                         _rows.append(_row)
                     candidate_rows = _rows
             self._produce_stage = "candidates"
