@@ -550,6 +550,7 @@ BLOCK_TIME = 50
 # choosing block ts cannot redraw. Rank escapes only by sealed time:
 # rank0 until parent+300s, then +1 per 300s (dead winner liveness).
 GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT = 13320
+TRANSITION_TOLERANCE_END_HEIGHT = 13600
 SPACING_ACTIVATION_HEIGHT = 13320
 SPACING_MIN = 45
 GLOBAL_RANK_SLOT_SEC = 300
@@ -564,6 +565,8 @@ def _global_rank(ts, parent_ts, n):
     return min(n - 1, 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC))
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
+class _GlobalDerivedSize(Exception):
+    pass
 def _derived_eligible(parent):
     # GLOBAL-ELIGIBLE-2: eligible set is chain-carried, never local DB
     # rows (nodes hold different gossip/snapshot rows: sealed=53 vs
@@ -581,20 +584,49 @@ def _derived_eligible(parent):
             continue
         if _mid and _sz > MIN_MAZE_SIZE:
             out[_mid.lower()] = (_mid, _sz)
+    _owners = {}
+    for _e in (parent.get("maze_state") or []):
+        if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid"):
+            _owners[str(_e["maze_id"]).lower()] = str(_e["minerid"])
     for _u in (parent.get("maze_updates") or []):
         if not isinstance(_u, dict):
             continue
         _mid = str(_u.get("maze_id", "") or "")
-        if not _mid:
+        # Only validated-shape updates move the eligible set: legit
+        # growth/ghost updates always carry miner_id+seed+mazeroot.
+        # Maze_id-only entries are never growth-checked by the
+        # maze_updates loop, so they must not legitimise a size.
+        if not _mid or not _u.get("miner_id") or not _u.get("seed") or not _u.get("mazeroot"):
+            continue
+        _owner = _owners.get(_mid.lower())
+        if _owner and str(_u.get("miner_id")) != _owner:
             continue
         try:
             _sz = int(_u.get("new_size", 0))
         except Exception:
             continue
+        _prev = out.get(_mid.lower())
+        if _prev is not None:
+            # One catch grows +1 (FORGE-HARDEN-1); ghost shrink is
+            # bounded per block so one producer cannot exit/shrink
+            # every competitor in a single block.
+            _sz = min(_sz, _prev[1] + 1)
+            _sz = max(_sz, _prev[1] - 3)
         if _sz > MIN_MAZE_SIZE:
             out[_mid.lower()] = (_mid, _sz)
         else:
             out.pop(_mid.lower(), None)
+    if not out:
+        # Empty-derived bootstrap: all candidates shrank <=5 in parent
+        # updates; without a fallback no block can ever seal again.
+        # Deterministic chain-carried fallback = parent sealed set.
+        for _c in (_ld.get("candidates") or []):
+            try:
+                _mid = str(_c.get("maze_id", "") or ""); _sz = int(_c.get("size", 0))
+            except Exception:
+                continue
+            if _mid and _sz > MIN_MAZE_SIZE:
+                out[_mid.lower()] = (_mid, _sz)
     return out
 # : consensus timestamp skew allowance.
 # written into the genesis consensus record and must not change for an
@@ -1716,7 +1748,7 @@ def _valid_maze_size(v):
             return None
     except (TypeError, ValueError, OverflowError):
         return None
-    if n < MIN_MAZE_SIZE:
+    if n < MIN_MAZE_SIZE or n > 255:
         return None
     return n
 
@@ -30208,6 +30240,14 @@ class PoSWConsensus:
             logger.error(f"[SEAL-TS-FAILCLOSED-1] block {block_id}: timestamp gate error "
                          f"({type(_ts_err).__name__}: {str(_ts_err)[:120]!r}) — deferring seal")
             _ts_ok = False
+        if block_id >= SPACING_ACTIVATION_HEIGHT and latest is not None:
+            try:
+                _parent_ts = float(latest.get('ts', 0) or 0)
+            except (TypeError, ValueError):
+                _parent_ts = 0
+            if _parent_ts and not _spacing_ok(block_id, _stamped_ts, _parent_ts):
+                self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+                return False
         if not _ts_ok:
             if _seal_ts_log_due("caller"):
                 logger.warning(f"[SEAL-TS] block {block_id}: candidate ts outside the median window — deferring seal")
@@ -30337,8 +30377,13 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
-            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest:
-                _derived = _derived_eligible(latest)
+            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                if not latest or int(latest.get("id", -1)) != block_id - 1:
+                    candidate_rows = []
+                    latest = None
+                _derived = _derived_eligible(latest) if latest else {}
+                if not _derived:
+                    candidate_rows = []
                 if _derived:
                     _local = {str(r.get("maze_id", "")).lower(): r for r in candidate_rows}
                     _rows = []
@@ -30703,7 +30748,13 @@ class PoSWConsensus:
                 # 19 stuck). Fall back to the live row only when the full
                 # resolver returns None (brand-new maze, no provenance).
                 _rsz = None
+                if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                    # GLOBAL-ELIGIBLE-2: candidate size is parent-derived;
+                    # R29 re-resolution would break exact-set verify.
+                    _rsz = int(_row.get("size", 0) or 0)
                 try:
+                    if _rsz is not None:
+                        raise _GlobalDerivedSize()
                     # R57 (SEAL-SIZE-3): pass the pending maze updates
                     # that WILL be sealed in this block as the block's
                     # maze_updates. R28's resolver checks this block's
@@ -30729,6 +30780,8 @@ class PoSWConsensus:
                     # every signed block, seed stuck at height 8.
                     _rsz = await self.node._resolve_actual_maze_size(_rmid, _r56_blk, _snap_att=_r56_snap_att, _fallback_to_min=False)
                     _rsz = _valid_maze_size(_rsz)
+                except _GlobalDerivedSize:
+                    pass
                 except Exception as _r71_e:
                     logger.warning(f"[R71-SIZE-RESOLVE] block {block_id} candidate {_rmid[:16]} size resolve failed ({type(_r71_e).__name__}: {_r71_e}) -- falling back to live row")
                     _rsz = None
@@ -30751,7 +30804,8 @@ class PoSWConsensus:
                 _r29_rem_w = _r29_total_w
                 _r29_k = 0
                 while _r29_remaining:
-                    _r29_draw = _maze_ticket(prev_hash, block_id, f"__draw__{_r29_k}", _stamped_ts) % _r29_rem_w
+                    _r29_ts = _global_draw_ts(float(latest.get('ts', _stamped_ts - BLOCK_TIME))) if (block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest) else _stamped_ts
+                    _r29_draw = _maze_ticket(prev_hash, block_id, f"__draw__{_r29_k}", _r29_ts) % _r29_rem_w
                     _r29_acc = 0
                     _r29_pick = len(_r29_remaining) - 1
                     for _r29_i, (_r29_w, _r29_row) in enumerate(_r29_remaining):
@@ -39847,14 +39901,15 @@ class MicroCoreNode:
             if block.get('id', 0) > 0:
                 _bid_v = int(block['id'])
                 _anc = []
+                _branch_blocks = (_branch or {}).get("blocks") or {}
                 for _h in range(max(0, _bid_v - MEDIAN_WINDOW_BLOCKS), _bid_v):
-                    _ar = await self.block_repo.get_by_id(_h)
+                    _ar = _branch_blocks.get(_h) or await self.block_repo.get_by_id(_h)
                     if _ar and _ar.get('ts'):
                         _anc.append(_ar.get('ts'))
                 if not _block_timestamp_ok(block_ts, _anc):
                     logger.warning(f"[Verify] Block {block['id']} timestamp {block_ts} outside the median window (M={_median_ancestor_timestamp(_anc)})")
                     return False
-                _par = await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None
+                _par = _branch_blocks.get(_bid_v - 1) or (await self.block_repo.get_by_id(_bid_v - 1) if _bid_v > 0 else None)
                 if _par and not _spacing_ok(_bid_v, float(block_ts), float(_par.get('ts') or 0) or None):
                     logger.warning(f"[Verify] Block {block['id']} SPACING-1 violation")
                     return False
@@ -39936,7 +39991,11 @@ class MicroCoreNode:
         # R28-STRICT-SIZE: the attested size must EQUAL the actual maze size.
         # No cap -- a cap only limits how much can be lied about; equality
         # against the actual state makes lying impossible.
-        _actual_size = await self._resolve_actual_maze_size(att_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _expected_size=att_size)
+        # GLOBAL-ELIGIBLE-2: post-activation attested/candidate size is
+        # parent-derived authoritative; this block's maze_updates take
+        # effect next height. R28 actual (own updates first) would
+        # freeze sizes and make growth/shrink/exit unsealable.
+        _actual_size = att_size if int(block.get('id', 0)) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT else await self._resolve_actual_maze_size(att_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _expected_size=att_size)
         if _actual_size is None or att_size != int(_actual_size):
             logger.warning(f"[Verify] Block {block['id']} attested size {att_size} != actual maze size {_actual_size} for {att_mid[:16]} (R28-STRICT-SIZE)")
             return False
@@ -39981,7 +40040,7 @@ class MicroCoreNode:
                 return False
             _ld_draw_ts = int(block.get("ts", 0))
             if int(block.get("id", 0)) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
-                _gpar = await self.block_repo.get_by_id(int(block.get("id", 0)) - 1)
+                _gpar = ((_branch or {}).get("blocks") or {}).get(int(block.get("id", 0)) - 1) or await self.block_repo.get_by_id(int(block.get("id", 0)) - 1)
                 if not _gpar:
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 parent missing - rejecting")
                     return False
@@ -39989,10 +40048,40 @@ class MicroCoreNode:
                 _ld_draw_ts = _global_draw_ts(_gpts)
                 _derived = {k: v[1] for k, v in _derived_eligible(_gpar).items()}
                 _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
-                if _sealed != _derived:
+                # TRANSITION-13345: mixed-build producers sealed live
+                # sizes (= this block's final maze_updates) and no
+                # eligible_count/commitment. IDs must still equal the
+                # derived set exactly (race-alone stays rejected);
+                # each size must equal derived size OR the block's own
+                # final proven maze_update size for that maze.
+                _own_final = {}
+                if int(block.get("id", 0)) < TRANSITION_TOLERANCE_END_HEIGHT:
+                    _owners = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in (_gpar.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
+                    _last_by_miner = {}
+                    for _u in (block.get("maze_updates") or []):
+                        if isinstance(_u, dict) and _u.get("miner_id"):
+                            _last_by_miner[str(_u["miner_id"])] = _u
+                    for _u in _last_by_miner.values():
+                        if not _u.get("maze_id") or not _u.get("seed") or not _u.get("mazeroot"):
+                            continue
+                        _k = str(_u["maze_id"]).lower()
+                        if _owners.get(_k) and str(_u["miner_id"]) != _owners[_k]:
+                            continue
+                        try: _own_final[_k] = int(_u.get("new_size", 0))
+                        except Exception: pass
+                _set_ok = set(_sealed) == set(_derived) and all(
+                    _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
+                    for _k in _sealed)
+                if not _set_ok:
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} - rejecting")
                     return False
-                if _ld.get("eligible_commitment") != _eligible_commitment(_ld_cands) or int(_ld.get("eligible_count", -1)) != len(_ld_cands):
+                _commit = _ld.get("eligible_commitment")
+                _count = _ld.get("eligible_count")
+                _count_i = _count if type(_count) is int else (None if _count is None else -1)
+                if int(block.get("id", 0)) >= TRANSITION_TOLERANCE_END_HEIGHT and (_commit is None or _count_i is None):
+                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 missing commitment/count after transition - rejecting")
+                    return False
+                if (_commit is not None and _commit != _eligible_commitment(_ld_cands)) or (_count_i is not None and _count_i != len(_ld_cands)):
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 commitment mismatch - rejecting")
                     return False
                 if _ld.get("takeover") or _ld_widx != _ld_rank or _ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands)):
@@ -40041,7 +40130,7 @@ class MicroCoreNode:
             # R28-STRICT-SIZE: every lottery candidate size must equal
             # its actual maze size when resolvable; an unresolvable
             # candidate is skipped, not rejected.
-            for _clw, _cl in _ld_pos:
+            for _clw, _cl in (_ld_pos if int(block.get('id', 0)) < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT else []):
                 _cl_mid = str(_cl.get("maze_id", "") or "")
                 _cl_sz = int(_cl.get("size", 0))
                 _cl_actual = await self._resolve_actual_maze_size(_cl_mid, block, _proven_base=_proven_base, _snap_att=_snap_att, _reorg_mode=_reorg_mode, _fallback_to_min=False, _expected_size=_cl_sz)
@@ -42601,6 +42690,7 @@ class MicroCoreNode:
                 if not await self.verify_block_proof(b, _att_base, _maze_base, _branch_ctx, _proven_base, _allow_equivocation=True):
                     logger.error(f"[Reorg] Block {b.get('id')} failed verification before reorg adoption; aborting reorg")
                     return False
+                _branch_ctx.setdefault("blocks", {})[int(b['id'])] = b
                 try:
                     _blk_last = _proven_sizes_from_updates(b.get("maze_updates"))
                 except Exception as _pse:
@@ -44020,7 +44110,7 @@ class MicroCoreNode:
             # Cap candidate size at catch-proven size (floor MIN) so
             # unproven growth never counts in the draw.
             try:
-                _proven = await self.consensus._proven_update_size(_maze, int(getattr(self.consensus, 'height', 0) or 0) + 1)
+                _proven = await self.consensus._proven_update_size(_maze, int(getattr(self, 'height', 0) or 0) + 1)
                 _cap = max(MIN_MAZE_SIZE, int(_proven)) if _proven else MIN_MAZE_SIZE
                 if int(_row.get('size') or 0) > _cap:
                     logger.info(f"[FOREIGN-CAP-1] {_mid[:16]} claimed size {_row.get('size')} capped to proven {_cap}")

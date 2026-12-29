@@ -143,9 +143,22 @@ pub async fn run_api_server(
         .parse()
         .map_err(|e| format!("invalid api bind address '{addr_str}': {e}"))?;
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed to bind api server on {addr}: {e}"))?;
+    // BIND-RETRY-1: restart same data can race a dying process /
+    // TIME_WAIT; retry AddrInUse briefly, then fail loud naming port.
+    let listener = {
+        let mut attempt = 0;
+        loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => break l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 15 => {
+                    attempt += 1;
+                    eprintln!("[API] bind {addr} in use (stale process?), retry {attempt}/15 in 2s");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(format!("failed to bind api server on {addr}: {e} (port in use by stale process, or bind IP not on this host)")),
+            }
+        }
+    };
     info!("[API] listening on http://{addr} (/health, /status, /peers, /miners, /blocks, /seed, /metrics)");
 
     let router = build_api_router(state);
@@ -2145,7 +2158,7 @@ use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
-    GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, SPACING_ACTIVATION_HEIGHT,
+    GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -3570,9 +3583,10 @@ impl ConsensusEngine {
         }
 
         // R28-STRICT-SIZE check for attested maze
-        let actual_size = self
+        // GLOBAL-ELIGIBLE-2: derived size authoritative post-activation.
+        let actual_size = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { att_size } else { self
             .resolve_actual_maze_size_expected(att_mid, block, snap_att, true, Some(att_size))
-            .unwrap_or(MIN_MAZE_SIZE as i64);
+            .unwrap_or(MIN_MAZE_SIZE as i64) };
         if att_size != actual_size {
             return Err(format!(
                 "block {block_id}: attested size {att_size} != actual {actual_size} for {att_mid}"
@@ -3623,14 +3637,61 @@ impl ConsensusEngine {
             draw_ts = pts as i64 + BLOCK_TIME as i64;
             let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent).into_iter().map(|(k, v)| (k, v.1)).collect();
             let sealed: std::collections::HashMap<String, i64> = parsed_cands.iter().map(|c| (c.maze_id.to_ascii_lowercase(), c.size)).collect();
-            if sealed != derived {
+            // TRANSITION-13345: IDs exact vs derived; size = derived
+            // OR this block's own final maze_update size. Missing
+            // commitment/count (pre-eligible-fields producer) accepted.
+            let mut own_final: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            if block_id < TRANSITION_TOLERANCE_END_HEIGHT {
+                let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
+                    for e in ms {
+                        let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
+                        if !mid.is_empty() && !owner.is_empty() {
+                            owners.insert(mid.to_ascii_lowercase(), owner.to_string());
+                        }
+                    }
+                }
+                let mut last_by_miner: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
+                if let Some(upds) = block.get("maze_updates").and_then(Value::as_array) {
+                    for u in upds {
+                        let miner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+                        if !miner.is_empty() { last_by_miner.insert(miner.to_string(), u); }
+                    }
+                }
+                for (miner, u) in &last_by_miner {
+                    let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                    let seed = u.get("seed").and_then(Value::as_str).unwrap_or("");
+                    let root = u.get("mazeroot").and_then(Value::as_str).unwrap_or("");
+                    if mid.is_empty() || seed.is_empty() || root.is_empty() { continue; }
+                    if let Some(owner) = owners.get(&mid.to_ascii_lowercase()) {
+                        if miner != owner { continue; }
+                    }
+                    own_final.insert(mid.to_ascii_lowercase(), u.get("new_size").map(value_as_i64).unwrap_or(0));
+                }
+            }
+            let set_ok = sealed.len() == derived.len() && sealed.iter().all(|(k, v)| {
+                derived.get(k).is_some_and(|d| v == d || own_final.get(k) == Some(v))
+            });
+            if !set_ok {
                 return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={} derived={}", sealed.len(), derived.len()));
             }
             let tuples: Vec<(String, i64, u128)> = parsed_cands.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect();
-            let commit = ld.get("eligible_commitment").and_then(Value::as_str).unwrap_or("");
-            let count = ld.get("eligible_count").map(value_as_i64).unwrap_or(-1);
-            if commit != eligible_commitment(&tuples) || count != parsed_cands.len() as i64 {
-                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+            let commit_v = ld.get("eligible_commitment").filter(|v| !v.is_null());
+            let count_v = ld.get("eligible_count").filter(|v| !v.is_null());
+            if block_id >= TRANSITION_TOLERANCE_END_HEIGHT && (commit_v.is_none() || count_v.is_none()) {
+                return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 missing commitment/count after transition"));
+            }
+            if let Some(commit) = commit_v {
+                if commit.as_str() != Some(eligible_commitment(&tuples).as_str()) {
+                    return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+                }
+            }
+            if let Some(count_v2) = count_v {
+                let count = count_v2.as_i64().or_else(|| count_v2.as_u64().map(|u| u as i64)).unwrap_or(-1);
+                if count != parsed_cands.len() as i64 {
+                    return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+                }
             }
             let takeover_pre = ld.get("takeover").and_then(Value::as_bool).unwrap_or(false);
             if takeover_pre || ld_widx != ld_rank || ld_rank != global_rank(block_ts, pts, parsed_cands.len()) as i64 {
@@ -3666,7 +3727,7 @@ impl ConsensusEngine {
         }
         // R28 candidate sizes (Python): resolvable candidate must equal
         // actual; unresolvable is skipped, not rejected.
-        for c in &parsed_cands {
+        for c in if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { &[][..] } else { &parsed_cands[..] } {
             if let Some(actual) = self.resolve_actual_maze_size_expected(
                 &c.maze_id, block, snap_att, false, Some(c.size),
             ) {
@@ -7071,8 +7132,13 @@ impl ConsensusEngine {
             }
         }
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
-            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id - 1) {
+            match self.db.get_block_by_id(block_id - 1) {
+                Ok(Some(parent)) => {
                 let derived = derived_eligible(&parent);
+                if derived.is_empty() {
+                    // GLOBAL-ELIGIBLE-2: never fall back to local rows.
+                    candidates = Vec::new();
+                }
                 if !derived.is_empty() {
                     let mut dcands: Vec<LotteryCandidate> = Vec::new();
                     for (_k, (mid, sz)) in &derived {
@@ -7085,8 +7151,11 @@ impl ConsensusEngine {
                         }
                         dcands.push(LotteryCandidate { maze_id: mid.clone(), size: *sz, weight: w });
                     }
-                    if !dcands.is_empty() { candidates = dcands; }
+                    dcands.sort_by(|a, b| a.maze_id.cmp(&b.maze_id));
+                    candidates = dcands;
                 }
+                }
+                _ => { candidates = Vec::new(); }
             }
         }
         if candidates.is_empty() {
@@ -7144,13 +7213,24 @@ impl ConsensusEngine {
 
         let parent_ts = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
             .and_then(|b| b.get("ts").and_then(Value::as_f64)).unwrap_or(stamped_ts - BLOCK_TIME as f64);
+        if block_id >= SPACING_ACTIVATION_HEIGHT && stamped_ts < parent_ts + SPACING_MIN as f64 {
+            *self.next_block_time.write() = now + 1.0;
+            return Ok(None);
+        }
         let draw_ts = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { parent_ts as i64 + BLOCK_TIME as i64 } else { stamped_ts as i64 };
         let order = compute_lottery_order(&prev_hash, block_id, draw_ts, &candidates)?;
         let rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len()) } else { 0 };
         let winner_cand = &order[rank];
-        let winner_row = rows_by_maze
-            .get(&winner_cand.maze_id)
-            .ok_or_else(|| "missing winning maze row".to_string())?;
+        let winner_row = match rows_by_maze.get(&winner_cand.maze_id) {
+            Some(r) => r,
+            None => {
+                // GLOBAL-ELIGIBLE-2: derived winner may have no local
+                // row (foreign/snapshot). Defer, never error-loop.
+                warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row - deferring", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
+                *self.next_block_time.write() = now + 5.0;
+                return Ok(None);
+            }
+        };
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_row.minerid) {
             warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
             *self.next_block_time.write() = now + 5.0;
@@ -18856,9 +18936,20 @@ impl P2pManager {
 
         // Bind raw TCP P2P listener
         let bind_addr = format!("{}:{}", self.config.node.bind_ip, self.config.node.p2p_port);
-        let listener = TcpListener::bind(&bind_addr)
-            .await
-            .map_err(|e| format!("failed to bind P2P TCP listener on {bind_addr}: {e}"))?;
+        let listener = {
+            let mut attempt = 0;
+            loop {
+                match TcpListener::bind(&bind_addr).await {
+                    Ok(l) => break l,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 15 => {
+                        attempt += 1;
+                        eprintln!("[P2P] bind {bind_addr} in use (stale process?), retry {attempt}/15 in 2s");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Err(e) => return Err(format!("failed to bind P2P TCP listener on {bind_addr}: {e} (port in use by stale process, or bind IP not on this host)")),
+                }
+            }
+        };
         info!(
             "[P2P] Encrypted TCP listener bound on {} (max_peers={}, seed_mode={})",
             bind_addr, self.seed.max_peers, self.seed.seed_mode
@@ -27088,6 +27179,7 @@ pub const BLOCK_TIME: u64 = 50;
 // set from parent state (size>5, lastactiveheight in ACTIVE window).
 // Draw ticket binds prev_hash+height+canonical slot ts (parent+50).
 pub const GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT: u64 = 13320;
+pub const TRANSITION_TOLERANCE_END_HEIGHT: u64 = 13600;
 pub const SPACING_ACTIVATION_HEIGHT: u64 = 13320;
 pub const SPACING_MIN: f64 = 45.0;
 pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
@@ -27112,15 +27204,46 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
             }
         }
     }
+    let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
+        for e in ms {
+            let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+            let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
+            if !mid.is_empty() && !owner.is_empty() {
+                owners.insert(mid.to_ascii_lowercase(), owner.to_string());
+            }
+        }
+    }
     if let Some(upds) = parent.get("maze_updates").and_then(Value::as_array) {
         for u in upds {
             let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
-            if mid.is_empty() { continue; }
-            let sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+            let miner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+            let seed = u.get("seed").and_then(Value::as_str).unwrap_or("");
+            let root = u.get("mazeroot").and_then(Value::as_str).unwrap_or("");
+            if mid.is_empty() || miner.is_empty() || seed.is_empty() || root.is_empty() { continue; }
+            if let Some(owner) = owners.get(&mid.to_ascii_lowercase()) {
+                if miner != owner { continue; }
+            }
+            let mut sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+            if let Some(prev) = out.get(&mid.to_ascii_lowercase()) {
+                sz = sz.min(prev.1 + 1).max(prev.1 - 3);
+            }
             if sz > MIN_MAZE_SIZE as i64 {
                 out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
             } else {
                 out.remove(&mid.to_ascii_lowercase());
+            }
+        }
+    }
+    if out.is_empty() {
+        // Empty-derived bootstrap: parent sealed set (see node.py).
+        if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+            for c in cands {
+                let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                let sz = c.get("size").map(crate::state::value_as_i64).unwrap_or(0);
+                if !mid.is_empty() && sz > MIN_MAZE_SIZE as i64 {
+                    out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
+                }
             }
         }
     }
@@ -30212,12 +30335,22 @@ pub async fn run_ws_server(
         .parse()
         .map_err(|e| format!("invalid ws bind address '{addr_str}': {e}"))?;
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed to bind ws server on {addr}: {e}"))?
-        .tap_io(|tcp_stream| {
-            let _ = tcp_stream.set_nodelay(true);
-        });
+    let listener = {
+        let mut attempt = 0;
+        loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => break l.tap_io(|tcp_stream| {
+                    let _ = tcp_stream.set_nodelay(true);
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 15 => {
+                    attempt += 1;
+                    eprintln!("[WS] bind {addr} in use (stale process?), retry {attempt}/15 in 2s");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(format!("failed to bind ws server on {addr}: {e} (port in use by stale process, or bind IP not on this host)")),
+            }
+        }
+    };
     info!("[WS] listening on http://{addr} (/ws, /ctm, /p2p, /healthz, /rpc)");
 
     let router = build_ws_router(state);
@@ -33751,7 +33884,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let ws_shutdown = shutdown_rx.clone();
     let ws_task = tokio::spawn(async move {
         if let Err(e) = run_ws_server(ws_state, ws_shutdown).await {
-            error!("[WS] server stopped with error: {e}");
+            error!("[WS] server stopped with error: {e} - exiting, node would be deaf");
+            std::process::exit(1);
         }
     });
 
@@ -33769,7 +33903,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let api_shutdown = shutdown_rx.clone();
     let api_task = tokio::spawn(async move {
         if let Err(e) = run_api_server(api_state, api_shutdown).await {
-            error!("[API] server stopped with error: {e}");
+            error!("[API] server stopped with error: {e} - exiting, node would be deaf");
+            std::process::exit(1);
         }
     });
 
