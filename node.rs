@@ -722,7 +722,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+seed-update-install-exit75-13540",
+    version = "64.3-PoSW+stuck13540-live-hashroot-sign-13541",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -4289,7 +4289,8 @@ impl ConsensusEngine {
             }
             if !check.matched {
                 return Err(format!(
-                    "state_root mismatch on block {block_id}: claimed={claimed_root}"
+                    "state_root mismatch on block {block_id}: claimed={claimed_root} computed={} label={}",
+                    crate::state::state_root_from_snapshot(&check.snapshot), check.label
                 ));
             }
             matched_snap = Some(check.snapshot);
@@ -4496,7 +4497,8 @@ impl ConsensusEngine {
             }
             if !check.matched {
                 return Err(format!(
-                    "state_root mismatch on block {block_id}: claimed={claimed_root}"
+                    "state_root mismatch on block {block_id}: claimed={claimed_root} computed={} label={}",
+                    crate::state::state_root_from_snapshot(&check.snapshot), check.label
                 ));
             }
             if check.label != "as-is" {
@@ -7465,6 +7467,14 @@ impl ConsensusEngine {
                 })
             };
             let mut kept: Vec<LotteryCandidate> = Vec::with_capacity(candidates.len());
+            // LIVE13540-4: precompute pending catch-proof set once;
+            // per-candidate queue scan + DB lookup over 276 cands
+            // made prep rounds 60-90s (log my90tezt).
+            let pend_proof_set: HashSet<(String, i64)> = {
+                let q = self.pending_maze_updates.lock();
+                q.iter().filter(|u| u.caught_at_nonce.is_some())
+                    .map(|u| (u.maze_id.to_ascii_lowercase(), u.new_size)).collect()
+            };
             for mut c in candidates.iter().cloned() {
                 let actual = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size));
@@ -7478,15 +7488,13 @@ impl ConsensusEngine {
                 if block_id < TRANSITION_TOLERANCE_END_HEIGHT {
                     if let Some(a) = actual {
                         if a > MIN_MAZE_SIZE as i64 && a <= 255 && a != c.size {
-                            let pend_proof = {
-                                let q = self.pending_maze_updates.lock();
-                                q.iter().any(|u| u.maze_id.eq_ignore_ascii_case(&c.maze_id)
-                                    && u.new_size == a && u.caught_at_nonce.is_some())
-                            };
-                            let db_proof = self.db.get_maze_proof_for_size(&c.maze_id, a)
-                                .ok().flatten().is_some();
+                            let pend_proof = pend_proof_set
+                                .contains(&(c.maze_id.to_ascii_lowercase(), a));
                             let live_row = rows_by_maze.get(&c.maze_id)
                                 .map(|r| r.size == a).unwrap_or(false);
+                            let db_proof = !live_row && !pend_proof
+                                && self.db.get_maze_proof_for_size(&c.maze_id, a)
+                                    .ok().flatten().is_some();
                             if pend_proof || db_proof || live_row {
                                 warn!("[LOG6-1] block {block_id}: candidate {} derived size {} -> actual {a} (proof={} live={live_row})", &c.maze_id[..c.maze_id.len().min(16)], c.size, pend_proof || db_proof);
                                 c.size = a; c.weight = maze_att_weight(a);
@@ -7876,7 +7884,29 @@ impl ConsensusEngine {
             // quarantine then self-verify failed 16->17 no catch.
             let snap_att_map: Option<&HashMap<String, i64>> = None;
             let mut quarantine: Vec<PendingMazeUpdate> = Vec::new();
+            // LIVE13540-5: chain-carried parent sizes. Quarantine
+            // prior was LOCAL row (live size17 passes), follower /
+            // post-shrink prior16 rejects 16->17 no-catch at
+            // self-verify (my90tezt x3). Nonce-less growth above
+            // parent sealed size is poison on every node: drop
+            // before signing, deterministic.
+            // maze_state carries no size; derived_eligible(parent)
+            // is the chain-carried size map every node recomputes.
+            let parent_sizes: HashMap<String, i64> = self.db
+                .get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+                .map(|parent| derived_eligible(&parent, block_id).into_iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.1)).collect())
+                .unwrap_or_default();
             for u in pending_updates.clone().iter() {
+                if u.caught_at_nonce.is_none() {
+                    if let Some(&psz) = parent_sizes.get(&u.maze_id.to_ascii_lowercase()) {
+                        if u.new_size > psz {
+                            warn!("[LIVE13540-5] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (parent-size poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
+                            quarantine.push(u.clone());
+                            continue;
+                        }
+                    }
+                }
                 let miner_id = &u.miner_id;
                 if valid_maze_size(u.new_size).is_none() { quarantine.push(u.clone()); continue; }
                 let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); continue };
@@ -10037,9 +10067,9 @@ impl Database {
         if !proof_raw.is_empty() {
             if let Ok(Value::Object(proof_map)) = serde_json::from_str::<Value>(&proof_raw) {
                 for (k, v) in proof_map {
-                    if BLOCK_PROOF_KEYS.contains(&k.as_str()) {
-                        map.insert(k, v);
-                    }
+                    // LIVE13540-1: restore every preserved extra field
+                    // (build/build_marker/future hash-bound fields).
+                    map.insert(k, v);
                 }
             }
         }
@@ -10084,10 +10114,20 @@ impl Database {
             _ => 0,
         };
 
+        // LIVE13540-1: preserve EVERY non-column field, not a
+        // whitelist. Producer seals build/build_marker (hash-bound,
+        // not excluded); whitelist dropped them on DB round-trip, so
+        // a peer serving block13540 from DB sent a mutated block:
+        // claimed aee12e02 expected 17ab820f hash mismatch forever,
+        // while the broadcast copy verified. Denylist = columns.
+        const COLUMN_KEYS: [&str; 17] = ["id","ts","phash","miners","hash",
+            "reward","tx_count","merkle_root","nonce","difficulty","version",
+            "challenge","coverage","total_tx_value","total_fees","tx_hashes",
+            "finalized"];
         let mut proof_map = Map::new();
-        for &k in &BLOCK_PROOF_KEYS {
-            if let Some(v) = obj.get(k) {
-                proof_map.insert(k.to_string(), v.clone());
+        for (k, v) in obj {
+            if !COLUMN_KEYS.contains(&k.as_str()) {
+                proof_map.insert(k.clone(), v.clone());
             }
         }
         let proof_json = serde_json::to_string(&Value::Object(proof_map))
@@ -21622,8 +21662,20 @@ impl P2pManager {
                     continue;
                 };
                 if q_bid < h {
-                    warn!("[Sync] Quorum tip {} behind snapshot {}", q_bid, h);
-                    continue;
+                    // LIVE13540-3: force rescue (import rejected at
+                    // tip) may accept snapshot exactly one ahead of
+                    // quorum when it extends OUR tip hash and its
+                    // root already verified above. Log: quorum13539
+                    // behind snapshot13540 rejected every rescue
+                    // while peer tip13540 block import failed.
+                    let extends_local = force && q_bid + 1 == h
+                        && tip_block.get("phash").and_then(Value::as_str)
+                            == Some(self.consensus.last_hash().as_str());
+                    if !extends_local {
+                        warn!("[Sync] Quorum tip {} behind snapshot {}", q_bid, h);
+                        continue;
+                    }
+                    warn!("[LIVE13540-3] snapshot {h} extends local tip, quorum {q_bid} one behind - force rescue accepting root-verified snapshot");
                 }
                 if q_bid == h
                     && q_hash != tip_block.get("hash").and_then(Value::as_str).unwrap_or("")
@@ -27678,7 +27730,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "seed-update-install-exit75-13540";
+pub const BUILD_MARKER: &str = "stuck13540-live-hashroot-sign-13541";
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
 // MUNEX_BUILD_TIME at cargo build time). Without them build_age
@@ -33509,9 +33561,10 @@ async fn handle_miner_ws(
                     .or_else(|| bound_miner_id.clone())
                     .unwrap_or_default();
                 if let Some(block) = val.get("block").cloned() {
+                    let _bid = block.get("id").cloned();
                     let delivered = state.miner_hub.complete_sign_waiter(&mid, block);
                     if !delivered {
-                        debug!("[WS] late/unmatched block_signed from {mid}");
+                        warn!("[LIVE13540-2] late/unmatched block_signed from {mid} block={_bid:?} - signature arrived after sign window or no waiter");
                     }
                 }
             }
@@ -35029,7 +35082,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     // CANDIDATE13540: 5s every candidate (was 10s
                     // normal); timeout -> cooldown -> takeover
                     // next hosted at parent+900, redraw same round.
-                    let _sign_secs = 5;
+                    // LIVE13540-2: stale/takeover sign window 30s.
+                    // Log my90tezt: 38 timeouts at 5s; miner must
+                    // canonical-hash a 276-candidate block + PQC-sign
+                    // while mining. 5s (candidate13540) starved it.
+                    let _sign_secs = if cand.block_id >= 13540 { 30 } else { 5 };
                     let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
                     let signed_block = match signed_msg {
                         Ok(Ok(v)) => v,

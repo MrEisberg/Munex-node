@@ -941,7 +941,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "seed-update-install-exit75-13540"
+BUILD_MARKER = "stuck13540-live-hashroot-sign-13541"
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
 # mtime so an old node.py restarted by auto-update looks old in
@@ -2010,7 +2010,7 @@ SNAPSHOT_REQUEST_TIMEOUT = 30
 # from sync, so a node only fetches from alive nodes.
 PEER_ALIVE_WINDOW = 300
 CONSENSUS_EXCLUDED_FIELDS = {"hash", "signature", "pqc_signature", "finalized"}
-_BLOCK_PROOF_KEYS = {"winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw","base_fee_per_gas"}
+_BLOCK_PROOF_KEYS = {"winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw","base_fee_per_gas","build","build_marker"}  # LIVE13540-1 hash-bound build fields must round-trip
 MAZE_ROW_COLS = frozenset({
     "maze_id", "minerid", "size", "walldensityppm", "seed", "posx", "posy",
     "posz", "goalx", "goaly", "goalz", "movenonce", "consecutivewallhits",
@@ -7999,12 +7999,15 @@ class BlockRepo:
                 try: proof = json.loads(proof)
                 except Exception: proof = {}
             for k,v in proof.items():
-                if k in _BLOCK_PROOF_KEYS:
-                    row[k] = v
+                # LIVE13540-1: restore every preserved extra field.
+                row[k] = v
             del row['proof']
         return row
     async def create(self, block):
-        proof_fields = {k: block[k] for k in ("winner","producer_pub","signature","state_root","transactions","maze_attestation","reward_wallet","maze_updates","attestation_proof","global_shrink_factor","slashes","maze_state","svf_epoch_certificates","lottery_draw","base_fee_per_gas") if k in block}
+        # LIVE13540-1: preserve every non-column field (build/
+        # build_marker dropped by whitelist -> served hash mismatch).
+        _col_keys = {"id","ts","phash","miners","hash","reward","tx_count","merkle_root","nonce","difficulty","version","challenge","coverage","total_tx_value","total_fees","tx_hashes","finalized"}
+        proof_fields = {k: v for k, v in block.items() if k not in _col_keys}
         proof_json = json.dumps(proof_fields)
         if self.db.db_type == "sqlite":
             query = "INSERT INTO blocks (id,ts,phash,miners,hash,reward,tx_count,merkle_root,nonce,difficulty,version,challenge,coverage,total_tx_value,total_fees,tx_hashes,finalized,proof) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -37269,7 +37272,12 @@ class P2PNode:
         # is more than a window stale.
         _qh = int(quorum["block_id"])
         if _qh < H:
-            return f"tip cross-check: quorum tip {_qh} is behind snapshot tip {H}"
+            # LIVE13540-3: snapshot exactly one ahead of quorum
+            # extending our tip hash, root verified above: accept.
+            _local_hash = getattr(self.node, "last_hash", "") or ""
+            if not (_qh + 1 == H and _local_hash and str(tip.get("phash", "")) == str(_local_hash)):
+                return f"tip cross-check: quorum tip {_qh} is behind snapshot tip {H}"
+            logger.warning(f"[LIVE13540-3] snapshot {H} extends local tip, quorum {_qh} one behind - accepting root-verified snapshot")
         if _qh == H and str(quorum["hash"]) != str(tip.get("hash", "")):
             return f"tip cross-check: quorum tip {_qh}/{str(quorum['hash'])[:16]}... != snapshot tip {H}/{str(tip.get('hash', ''))[:16]}..."
         if _qh - H > SNAPSHOT_WINDOW:
