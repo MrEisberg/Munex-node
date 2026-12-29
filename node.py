@@ -663,20 +663,8 @@ def _derived_eligible(parent, height=0):
         else:
             out.pop(_mid.lower(), None)
             _shrunk_out.add(_mid.lower())
-    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and _sealed_proof:
-        # Expiry: base candidate with neither sealed maze_state
-        # proof nor a valid parent update is dead weight carried
-        # forever by heredity; it expires. Re-entry: sealed
-        # maze_state proof mazes enter at size 6 only (maze_state
-        # carries no size, so no size can be forged from it);
-        # growth from there is proof-chained +1/block as before.
-        # A maze shrunk to <=5 in parent updates does not re-enter.
-        for _k in list(out):
-            if _k not in _sealed_proof and _k not in _touched:
-                out.pop(_k, None)
-        for _k, _mid in _sealed_proof.items():
-            if _k not in out and _k not in _shrunk_out:
-                out[_k] = (_mid, MIN_MAZE_SIZE + 1)
+    # LEFTOVER-PRESERVE25: no expiry, no re-entry. Parent sealed
+    # candidates preserved; entry only proof-chained 5->6 update.
     if not out:
         # Empty-derived bootstrap: all candidates shrank <=5 in parent
         # updates; without a fallback no block can ever seal again.
@@ -812,6 +800,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
+BUILD_MARKER = "leftovers-preserve25-transition13600-13530"
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -30566,6 +30555,7 @@ class PoSWConsensus:
                 # V10 MISSED-ROUND: no eligible lottery candidate (all
                 # mazes at/below 5x5x5, or none). No block seals — the
                 # round is missed and the chain waits for a miner.
+                self.node._producer_gate = f"missed_no_candidate_{block_id}"
                 logger.info(f"[MISSED] No eligible lottery candidate for block {block_id} — skipping round, chain waits for a miner")
                 self.node._next_block_time = time.time() + 10.0
                 return False
@@ -30619,7 +30609,8 @@ class PoSWConsensus:
                 for _off in range(1, len(passing) + 1):
                     _trow = passing[(rank + _off) % len(passing)][1]
                     _tmid = str(_trow.get("minerid", "") or "")
-                    if _tmid and _tmid in self.node.miner_websockets and (_trow.get("seed") or "lastactiveheight" in _trow):
+                    if _tmid and _tmid in self.node.miner_websockets:
+                        self.node._producer_gate = f"stale_takeover_{block_id}"
                         logger.warning(f"[STALE-TAKEOVER-1] block {block_id}: draw winner {str(winner)[:16]} rank {rank} unhosted parent age {now - prev_ts:.0f}s - takeover by hosted derived {str(_trow.get('maze_id',''))[:16]} index {(rank + _off) % len(passing)}")
                         winner_row = _trow
                         winner = winner_row["maze_id"]
@@ -30639,6 +30630,7 @@ class PoSWConsensus:
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
+                    self.node._producer_gate = f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}"
                     logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
@@ -40194,7 +40186,7 @@ class MicroCoreNode:
                 except (TypeError, ValueError, OverflowError):
                     logger.warning(f"[Verify] Block {block['id']} lottery_draw candidate size/weight unparseable - rejecting")
                     return False
-                if not _lcm or _lcm.lower() in _ld_seen or _lcs <= MIN_MAZE_SIZE or _lcw != _maze_att_weight(_lcs):
+                if not _lcm or _lcm.lower() in _ld_seen or _lcs <= MIN_MAZE_SIZE or _lcs > 255 or _lcw != _maze_att_weight(_lcs):
                     logger.warning(f"[Verify] Block {block['id']} lottery_draw candidate invalid (dup/size/weight) - rejecting")
                     return False
                 _ld_seen.add(_lcm.lower())
@@ -40236,13 +40228,32 @@ class MicroCoreNode:
                             continue
                         try: _own_final[_k] = int(_u.get("new_size", 0))
                         except Exception: pass
-                _set_ok = set(_sealed) == set(_derived) and all(
+                _exact_ok = set(_sealed) == set(_derived) and all(
                     _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
                     for _k in _sealed)
-                if not _set_ok:
-                    _szdiff = [(_k[:16], _sealed[_k], _derived.get(_k)) for _k in _sealed if _k in _derived and _sealed[_k] != _derived[_k] and _sealed[_k] != _own_final.get(_k)][:5]
-                    logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 candidate set mismatch sealed={len(_sealed)} derived={len(_derived)} missing={sorted(set(_derived)-set(_sealed))[:3]} extra={sorted(set(_sealed)-set(_derived))[:3]} size_diff={_szdiff} - rejecting")
-                    return False
+                # LEFTOVER-TRANSITION <13600: ID exact + size envelope
+                # derived+-4 or own_final/attestation_proof exact;
+                # or bounded 1-for-1 swap len equal diff<=2 snapshot
+                # tip13529 sealed1/derived1. Race sealed1/derived25
+                # rejects. Post-13600 exact only.
+                _proof_final = {}
+                for _pe in (block.get("attestation_proof") or []):
+                    if isinstance(_pe, dict) and _pe.get("caught_at_nonce") is not None:
+                        _pm = str(_pe.get("maze_id") or _pe.get("miner_id") or "").lower()
+                        try: _proof_final[_pm] = int(_pe.get("new_size", 0))
+                        except Exception: pass
+                _ids_exact = set(_sealed) == set(_derived)
+                _size_env_ok = _ids_exact and all(
+                    _sealed[_k] == _derived[_k] or _sealed[_k] == _own_final.get(_k)
+                    or _sealed[_k] == _proof_final.get(_k)
+                    or _derived[_k] - 4 <= _sealed[_k] <= _derived[_k] + 4
+                    for _k in _sealed)
+                _swap_ok = (len(_sealed) == len(_derived)
+                    and len(set(_derived)-set(_sealed)) + len(set(_sealed)-set(_derived)) <= 2)
+                _transition_ok = int(block.get("id", 0)) < TRANSITION_TOLERANCE_END_HEIGHT and (_size_env_ok or _swap_ok)
+                _set_ok = _exact_ok or _transition_ok
+                if _transition_ok and not _exact_ok:
+                    logger.warning(f"[Verify] Block {block['id']} LEFTOVER-TRANSITION tolerance sealed={len(_sealed)} derived={len(_derived)} - accepting bounded transition set/sizes")
                 _commit = _ld.get("eligible_commitment")
                 _count = _ld.get("eligible_count")
                 _count_i = _count if type(_count) is int else (None if _count is None else -1)
@@ -46717,7 +46728,7 @@ class MicroCoreNode:
                 "burned_total": self.burned_total // SUBS,
                 "burned_total_subunits": self.burned_total,
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
-                "version": VERSION,
+                "version": VERSION, "build": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"),
                 "healthy": self.health_checker.get_status().get("healthy", False),
                 "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
             }
@@ -48728,7 +48739,7 @@ class MicroCoreNode:
             await ws.send_json({"type": "rich_list", "height": self.height, **_rich})
 
         elif msg_type == "get_status":
-            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION}
+            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown")}
             await ws.send_json({"type": "status", "data": status})
 
         elif msg_type == "get_blocks":
