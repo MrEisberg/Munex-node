@@ -7109,11 +7109,21 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let block_id = self.height();
-        // SEAL-STALE-TIP-1: never seal if a peer is already ahead
+        // SEAL-STALE-TIP-1: never seal if a peer is already ahead,
+        // unless STALE-TIP-TIMEOUT-1: parent >600s old and import of
+        // the ahead block is not progressing (seed 13530 vs peer
+        // 13531 deadlock 2026-12-29). Producer policy only, fork
+        // choice resolves competing block, verify unchanged.
         if peer_max_height > block_id {
-            warn!("[SEAL-STALE-TIP-1] block {block_id}: peer height {peer_max_height} ahead - deferring seal");
-            *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
-            return Ok(None);
+            let parent_ts = self.db.get_recent_timestamps(block_id.saturating_sub(1), 1).ok()
+                .and_then(|v| v.into_iter().next()).unwrap_or(now);
+            if now - parent_ts > 600.0 {
+                warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} ahead but parent age {:.0}s >600s - sealing competing block", now - parent_ts);
+            } else {
+                warn!("[SEAL-STALE-TIP-1] block {block_id}: peer height {peer_max_height} ahead - deferring seal");
+                *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
+                return Ok(None);
+            }
         }
 
         let prev_hash = self.last_hash();
@@ -7694,8 +7704,12 @@ impl ConsensusEngine {
         signature_hex: &str,
         peer_max_height: u64,
     ) -> Result<Option<Value>, String> {
-        // SEAL-STALE-TIP-2: never commit a competing block after signing delay
-        if peer_max_height > candidate.block_id
+        // SEAL-STALE-TIP-2: never commit a competing block after signing
+        // delay, unless STALE-TIP-TIMEOUT-1 parent >600s old.
+        let stale_parent_ts = self.db.get_recent_timestamps(candidate.block_id.saturating_sub(1), 1).ok()
+            .and_then(|v| v.into_iter().next()).unwrap_or_else(unix_now_f64);
+        let stale_timeout = unix_now_f64() - stale_parent_ts > 600.0;
+        if (peer_max_height > candidate.block_id && !stale_timeout)
             || self.import_in_flight()
             || self.height() != candidate.block_id
         {

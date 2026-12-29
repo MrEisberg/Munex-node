@@ -29539,7 +29539,15 @@ class PoSWConsensus:
         # missed round, never a fork. Same sync-kick throttle as
         # SEAL-STALE-TIP-1.
         _seal_ahead = await self._stale_tip_ahead_height()
-        if _seal_ahead > block_id:
+        _seal_parent_age = 0.0
+        try:
+            _seal_latest = await self.block_repo.get_latest()
+            _seal_parent_age = time.time() - float((_seal_latest or {}).get('ts', 0) or 0)
+        except Exception:
+            _seal_parent_age = 0.0
+        if _seal_ahead > block_id and _seal_parent_age > 600:
+            logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer {_seal_ahead} ahead parent age {_seal_parent_age:.0f}s - sealing competing signed block")
+        elif _seal_ahead > block_id:
             logger.warning(f"[SEAL-STALE-TIP-2] block {block_id}: peer height {_seal_ahead} already ahead — not sealing signed block, syncing instead")
             _p2p2 = getattr(self.node, "p2p", None)
             if _p2p2 is not None:
@@ -30236,7 +30244,19 @@ class PoSWConsensus:
         _p2p = getattr(self.node, "p2p", None)
         if _p2p is not None:
             _ahead_h = await self._stale_tip_ahead_height()
-            if _ahead_h > block_id:
+            # STALE-TIP-TIMEOUT-1: peer ahead by a block that import
+            # keeps rejecting must not deadlock sealing forever
+            # (seed 13530 vs peer 13531, parent age hours, 2026-12-29).
+            # Producer policy only: if parent is >600s old, seal a
+            # competing block; fork choice resolves. Verify unchanged.
+            _parent_age = 0.0
+            try:
+                _parent_age = time.time() - float((latest or {}).get('ts', 0) or 0)
+            except Exception:
+                _parent_age = 0.0
+            if _ahead_h > block_id and _parent_age > 600:
+                logger.warning(f"[STALE-TIP-TIMEOUT-1] block {block_id}: peer {_ahead_h} ahead but parent age {_parent_age:.0f}s >600s, import not progressing - sealing competing block")
+            elif _ahead_h > block_id:
                 logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead_h} already ahead — syncing instead of sealing")
                 _now_ts = time.time()
                 _last = float(getattr(self.node, "_last_stale_sync_ts", 0.0) or 0.0)
@@ -30284,7 +30304,7 @@ class PoSWConsensus:
             # for a stale tip; aborting here releases the lock at once.
             if _p2p is not None:
                 _ahead2 = await self._stale_tip_ahead_height()
-                if _ahead2 > block_id:
+                if _ahead2 > block_id and _parent_age <= 600:
                     logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead2} ahead at lock acquire - aborting produce, sync owns resources")
                     self._produce_stage = "idle-sync"
                     self._produce_stage_at = time.monotonic()
