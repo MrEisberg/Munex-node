@@ -584,8 +584,66 @@ GLOBAL_RANK_SLOT_SEC = 300
 # rank slots; takeover cannot invent a candidate or inflate size.
 STALE_TAKEOVER_ACTIVATION_HEIGHT = 13530
 STALE_TAKEOVER_SEC = 3600
-def _spacing_ok(height, ts, parent_ts):
-    return height < SPACING_ACTIVATION_HEIGHT or parent_ts is None or ts >= parent_ts + SPACING_MIN
+# HEIGHT13539-FUTURE-PARENT (consensus, coordinated activation
+# height>=13540, all update, mixed builds fork): tip 13539 gate
+# waiting_next_block_time for 22min+. Root: takeover/issue5 stamps
+# pushed parent ts into the future; every tip-advance path set
+# _next_block_time = max(now, parent_ts+BLOCK_TIME) hours ahead, the
+# stale clamp only fired for OLD parents (age>600), never future
+# ones, and Python returned on the wait BEFORE the clamp (dead
+# code). Worse, parent+45 > now+600 means NO ts satisfies spacing
+# within the future-skew cap, so even a producer that tried could
+# only defer spacing_future_parent. Recovery, bounded: only when
+# parent_ts > now+555 (spacing minimum beyond now+600 skew),
+# height>=13540, verify accepts a clock-reset stamp
+# median-7200 <= T <= now+600, T < parent_ts (never further future);
+# producer stamps now and seals immediately. Normal parent
+# (<=now+555): spacing/median rules exact, unchanged. Pacing:
+# _next_block_time is NEVER more than BLOCK_TIME ahead of wall
+# clock (load/import/snapshot/seal/deferral all clamp); a legacy
+# far-future value with stale/future-beyond-skew parent clamps to
+# now (seal this round), otherwise to now+BLOCK_TIME. No wait >50s.
+FUTURE_PARENT_RECOVERY_ACTIVATION_HEIGHT = 13540
+FUTURE_PARENT_SKEW_SEC = 600
+def _future_parent_recovery_ok(height, ts, parent_ts, now_ts=None, median_ts=None):
+    """True only in the impossible future-parent window: spacing
+    minimum parent+45 exceeds the now+600 skew cap and T is a
+    bounded clock-reset stamp (see HEIGHT13539 above)."""
+    try:
+        if int(height) < FUTURE_PARENT_RECOVERY_ACTIVATION_HEIGHT or parent_ts is None:
+            return False
+        _now = time.time() if now_ts is None else float(now_ts)
+        _pts = float(parent_ts); _ts = float(ts)
+        return (_pts > _now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN
+                and _ts <= _now + FUTURE_PARENT_SKEW_SEC
+                and (median_ts is None or _ts >= float(median_ts) - 7200)
+                and _ts < _pts)
+    except (TypeError, ValueError, OverflowError):
+        return False
+def _next_block_time_for_tip(now_ts, tip_ts):
+    """Pacing for a tip stamped tip_ts: never wait >BLOCK_TIME.
+    Stale (>600s old) or future-beyond-skew tip seals now; a tip
+    stamped slightly future waits only until wall+BLOCK_TIME."""
+    _now = float(now_ts)
+    try:
+        _ts = float(tip_ts or 0)
+    except (TypeError, ValueError, OverflowError):
+        _ts = 0.0
+    if not _ts or _now - _ts > 600 or _ts > _now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN:
+        return _now
+    return min(max(_now, _ts + BLOCK_TIME), _now + BLOCK_TIME)
+def _clamp_next_block_time(now_ts, candidate):
+    """Any deferral: at most BLOCK_TIME ahead of wall clock."""
+    _now = float(now_ts)
+    try:
+        _cand = float(candidate)
+    except (TypeError, ValueError, OverflowError):
+        return _now
+    return min(max(_now, _cand), _now + BLOCK_TIME)
+def _spacing_ok(height, ts, parent_ts, now_ts=None):
+    if height < SPACING_ACTIVATION_HEIGHT or parent_ts is None or ts >= parent_ts + SPACING_MIN:
+        return True
+    return _future_parent_recovery_ok(height, ts, parent_ts, now_ts=now_ts)
 def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
@@ -858,7 +916,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "log6-actual-size-signing-pending-13532"
+BUILD_MARKER = "height13539-future-parent-nextblock-13540"
 REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
 REGISTRY_INTERVAL_SEC = 300
 REGISTRY_FIRST_DELAY_SEC = 5
@@ -2781,6 +2839,8 @@ def _block_timestamp_ok(block_ts, ancestor_ts, is_genesis=False, height=0, paren
         return True
     if _median_spacing_recovery_ts_ok(height, T, ancestor_ts, parent_ts, now_ts=now_ts):
         return True
+    if _future_parent_recovery_ok(height, T, parent_ts, now_ts=now_ts, median_ts=M):
+        return True
     # ALL-CAUSES-3 + LOG5 snapshot parent unknown transition.
     _now = time.time() if now_ts is None else float(now_ts)
     if parent_ts is None and STALE_TAKEOVER_ACTIVATION_HEIGHT <= int(height) < TRANSITION_TOLERANCE_END_HEIGHT and T > M and T <= _now + 600:
@@ -2814,6 +2874,10 @@ def _producer_stamp_ts(now_ts, ancestor_ts, parent_ts, height) -> float:
         pts = float(parent_ts) if parent_ts is not None else 0.0
     except (TypeError, ValueError, OverflowError):
         pts = 0.0
+    if pts and _future_parent_recovery_ok(height, now, pts, now_ts=now):
+        # HEIGHT13539: parent future beyond skew, stamp wall clock
+        # now (bounded reset verify accepts >=13540), seal now.
+        return now
     if _median_spacing_conflict(height, ancestor_ts, pts or None):
         return max(now, pts + SPACING_MIN, M + 1.0)
     lo = M + 1.0
@@ -29704,7 +29768,7 @@ class PoSWConsensus:
                 if (_now_ts2 - _last2) >= 5.0 and (_task2 is None or getattr(_task2, "done", lambda: True)()):
                     self.node._last_stale_sync_ts = _now_ts2
                     self.node._stale_sync_task = asyncio.create_task(_p2p2.sync_with_peers())
-            self.node._next_block_time = max(time.time() + 5.0, self.node._next_block_time)
+            self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 5.0, self.node._next_block_time))
             await _rollback_producer_credit()
             return False
         # TX-LOCK-RELEASE-1 Stage 2: re-stage inside a fresh transaction with
@@ -30385,9 +30449,6 @@ class PoSWConsensus:
         self._produce_stage = "start"
         self._produce_stage_at = time.monotonic()
         now = time.time()
-        if now < self.node._next_block_time:
-            return False
-
         latest = await self.block_repo.get_latest()
         if latest and latest['id'] >= self.node.height:
             self.node.height = latest['id'] + 1
@@ -30395,19 +30456,31 @@ class PoSWConsensus:
             latest_ts = latest.get('ts', now)
             if hasattr(latest_ts, 'timestamp'):
                 latest_ts = latest_ts.timestamp()
-            self.node._next_block_time = max(now, float(latest_ts) + BLOCK_TIME)
+            # HEIGHT13539: tip advance never paces >BLOCK_TIME out
+            # (future parent ts used to wedge waiting_next_block_time).
+            self.node._next_block_time = _next_block_time_for_tip(now, float(latest_ts))
+            self._set_gate(f"tip_advanced_{self.node.height}_wait{max(0.0, self.node._next_block_time - now):.0f}s")
             return False
 
         block_id = self.node.height
-        # STALE-TIP-FIX2: far-future next_block_time (future-ts import)
-        # must not freeze sealing when parent is >600s old.
+        # HEIGHT13539: clamp BEFORE the wait check (the old stale
+        # clamp sat after an early return: dead code while waiting).
+        # Legacy far-future next_block_time: stale or
+        # future-beyond-skew parent seals THIS round; otherwise the
+        # wait is capped at BLOCK_TIME. No wait >50s, ever.
         try:
-            _pa = time.time() - float((latest or {}).get('ts', 0) or 0)
+            _pts_wait = float((latest or {}).get('ts', 0) or 0)
         except Exception:
-            _pa = 0.0
-        if _pa > 600 and self.node._next_block_time > time.time() + 60:
-            logger.warning(f"[STALE-TIP-FIX2] block {block_id}: parent age {_pa:.0f}s, clamping next_block_time")
-            self.node._next_block_time = time.time()
+            _pts_wait = 0.0
+        _pa = now - _pts_wait if _pts_wait else 0.0
+        if self.node._next_block_time > now + BLOCK_TIME:
+            _immediate = (not _pts_wait or _pa > 600
+                          or _pts_wait > now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN)
+            logger.warning(f"[HEIGHT13539] block {block_id}: next_block_time {self.node._next_block_time - now:.0f}s ahead, parent_ts {_pts_wait:.0f} parent_age {_pa:.0f}s - clamping to {'now, sealing this round' if _immediate else f'now+{BLOCK_TIME}s'}")
+            self.node._next_block_time = now if _immediate else now + BLOCK_TIME
+        if now < self.node._next_block_time:
+            self._set_gate(f"waiting_next_block_time_{block_id}_wait{self.node._next_block_time - now:.0f}s_parent_age{_pa:.0f}s")
+            return False
         prev_hash = self.node.last_hash
         if not prev_hash and block_id > 0:
             # INTEGRITY-1: never seal phash='' (live 9387). Reload tip.
@@ -30443,7 +30516,7 @@ class PoSWConsensus:
                 if (_now_ts - _last) >= 5.0 and (_task is None or getattr(_task, "done", lambda: True)()):
                     self.node._last_stale_sync_ts = _now_ts
                     self.node._stale_sync_task = asyncio.create_task(_p2p.sync_with_peers())
-                self.node._next_block_time = max(time.time() + 5.0, self.node._next_block_time)
+                self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 5.0, self.node._next_block_time))
                 return False
 
         # timestamp rule verifiers enforce - never seal (and never execute
@@ -30453,19 +30526,21 @@ class PoSWConsensus:
             _anc_ts = await self._ancestor_timestamps(block_id)
             _pts_pre = float((latest or {}).get('ts', 0) or 0) or None
             _stamped_ts = _producer_stamp_ts(now, _anc_ts, _pts_pre, block_id)
-            if _median_spacing_conflict(block_id, _anc_ts, _pts_pre):
+            if _pts_pre and _future_parent_recovery_ok(block_id, _stamped_ts, _pts_pre, now_ts=now):
+                logger.warning(f"[HEIGHT13539] block {block_id}: parent_ts {_pts_pre:.0f} is {_pts_pre - now:.0f}s in the future (spacing minimum beyond now+600 skew) - clock-reset stamp {_stamped_ts:.0f}, sealing now")
+            elif _median_spacing_conflict(block_id, _anc_ts, _pts_pre):
                 if _stamped_ts > now + 600:
                     # Parent future-dated beyond skew: bounded wait
                     # until now >= parent-555, gate/log say so.
                     self._set_gate(f"spacing_future_parent_{block_id}")
                     logger.warning(f"[ISSUE5] block {block_id}: median cap {_median_ancestor_timestamp(_anc_ts)+7200:.0f} < spacing minimum {(_pts_pre or 0)+45:.0f}, stamp {_stamped_ts:.0f} > now+600 - deferring {(_pts_pre or 0)-555-now:.0f}s")
-                    self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+                    self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 1.0, self.node._next_block_time))
                     return False
                 logger.warning(f"[ISSUE5] block {block_id}: median cap {_median_ancestor_timestamp(_anc_ts)+7200:.0f} < spacing minimum {(_pts_pre or 0)+45:.0f} - recovery stamp {_stamped_ts:.0f} (max(now,parent+45,median+1), <=now+600)")
         except Exception as _ts_err:
             logger.error(f"[SEAL-TS-FAILCLOSED-1] block {block_id}: timestamp stamp error "
                          f"({type(_ts_err).__name__}: {str(_ts_err)[:120]!r}) — deferring seal")
-            self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+            self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 1.0, self.node._next_block_time))
             return False
         # ALL-CAUSES-3 producer stamp: parent stale >3600 at
         # height>=13530 but median clamp stamped outside
@@ -30495,13 +30570,13 @@ class PoSWConsensus:
             if _parent_ts and not _spacing_ok(block_id, _stamped_ts, _parent_ts):
                 self._set_gate(f"spacing_{block_id}")
                 logger.warning(f"[SPACING-1] block {block_id}: stamped {_stamped_ts:.0f} < spacing minimum {_parent_ts + SPACING_MIN:.0f} (parent {_parent_ts:.0f}) - deferring seal")
-                self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+                self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 1.0, self.node._next_block_time))
                 return False
         if not _ts_ok:
             self._set_gate(f"timestamp_window_{block_id}")
             if _seal_ts_log_due("caller"):
                 logger.warning(f"[SEAL-TS] block {block_id}: candidate ts {_stamped_ts:.0f} outside median/recovery window — deferring seal")
-            self.node._next_block_time = max(time.time() + 1.0, self.node._next_block_time)
+            self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 1.0, self.node._next_block_time))
             return False
 
         async with self.node.blockexecutionlock:
@@ -30515,7 +30590,7 @@ class PoSWConsensus:
                     logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead2} ahead at lock acquire - aborting produce, sync owns resources")
                     self._produce_stage = "idle-sync"
                     self._produce_stage_at = time.monotonic()
-                    self.node._next_block_time = max(time.time() + 5.0, self.node._next_block_time)
+                    self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 5.0, self.node._next_block_time))
                     return False
             # R48-FIX4-LATE-1: a valid signature that arrived after the
             # 60 s signing wait is held on the node (see the
@@ -31044,7 +31119,7 @@ class PoSWConsensus:
                     else:
                         # here - wait, never hot-spin on a static key
                         _next = time.time() + SLOT_TIMEOUT
-                    self.node._next_block_time = max(time.time() + 0.5, _next)
+                    self.node._next_block_time = _clamp_next_block_time(time.time(), max(time.time() + 0.5, _next))
                     return False
 
             _prev_att = await self.maze_attestation_repo.get(winner)
@@ -38208,7 +38283,9 @@ class MicroCoreNode:
             latest_ts = latest.get('ts', 0)
             if hasattr(latest_ts, 'timestamp'):
                 latest_ts = latest_ts.timestamp()
-            self._next_block_time = max(self._next_block_time, float(latest_ts) + BLOCK_TIME)
+            # HEIGHT13539 restart: reset/clamp, never inherit a
+            # future-parent wait (<=now+BLOCK_TIME, stale/future=now).
+            self._next_block_time = _next_block_time_for_tip(time.time(), float(latest_ts))
             load_start = max(0, self.height - STARTUP_BLOCK_CACHE)
             logger.info(f"[Startup] loading last {min(self.height, STARTUP_BLOCK_CACHE)} blocks into cache (height={self.height})")
             all_blocks = await self.block_repo.get_range(load_start, self.height - 1, limit=STARTUP_BLOCK_CACHE)
@@ -45638,7 +45715,7 @@ class MicroCoreNode:
             self.blocks.append(block_dict)
             self.height = 1
             self.last_hash = block_hash
-            self._next_block_time = genesis_ts + BLOCK_TIME
+            self._next_block_time = _next_block_time_for_tip(time.time(), float(genesis_ts))
             _update_genesis_pin_in_file(block_hash)
         else:
             # before trusting any of it (fail-closed) - the same verifier
@@ -45698,7 +45775,7 @@ class MicroCoreNode:
             self.blocks.append(genesis_block)
             self.height = 1
             self.last_hash = self.genesis_hash
-            self._next_block_time = genesis_block["ts"] + BLOCK_TIME
+            self._next_block_time = _next_block_time_for_tip(time.time(), float(genesis_block["ts"]))
             logger.info(f"{GREEN}[GENESIS]{RESET} Restored genesis block from {GENESIS_FILE} (hash={self.genesis_hash[:16]}...)")
             assert self.height == 1 and self.last_hash, "genesis restore failed"
 
@@ -47046,6 +47123,7 @@ class MicroCoreNode:
                 "burned_total_subunits": self.burned_total,
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
                 "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"),
+                "next_block_time": float(getattr(self, "_next_block_time", 0) or 0), "next_block_wait_seconds": round(max(0.0, float(getattr(self, "_next_block_time", 0) or 0) - time.time()), 1),
                 "healthy": self.health_checker.get_status().get("healthy", False),
                 "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)}, "sync": dict(getattr(self, "_sync_metrics", {}) or {}),
             }
@@ -49058,8 +49136,10 @@ class MicroCoreNode:
             await ws.send_json({"type": "rich_list", "height": self.height, **_rich})
 
         elif msg_type == "get_status":
-            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown")}
-            await ws.send_json({"type": "status", "data": status})
+            _now_st = time.time()
+            _nbt = float(getattr(self, "_next_block_time", 0) or 0)
+            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"), "next_block_time": _nbt, "next_block_wait_seconds": round(max(0.0, _nbt - _now_st), 1), "parent_ts": float((self.blocks[-1].get("ts", 0) if getattr(self, "blocks", None) else 0) or 0)}
+            await ws.send_json({"type": "status", "data": status, **status})
 
         elif msg_type == "get_blocks":
             limit, offset = _ws_page_params(data)

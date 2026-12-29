@@ -671,7 +671,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+issue5-median-spacing-recovery-13538",
+    version = "64.3-PoSW+height13539-future-parent-nextblock-13540",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -2259,6 +2259,10 @@ pub fn block_timestamp_ok_h(ts: f64, ancestors: &[f64], is_genesis: bool, height
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)) {
         return true;
     }
+    if crate::types::future_parent_recovery_ok_m(height, ts, parent_ts,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), Some(m)) {
+        return true;
+    }
     // ALL-CAUSES-3 + LOG5 snapshot tip parent unknown locally:
     // median is old local tip, snapshot ts is wall-clock recent.
     // Transition <13600, ts>median, ts<=now+600 bounded.
@@ -2284,6 +2288,9 @@ pub fn producer_stamp_ts(now: f64, ancestors: &[f64], parent_ts: Option<f64>, he
     let mut m = median_ancestor_timestamp(ancestors);
     if m <= 0.0 { m = now; }
     let pts = parent_ts.filter(|p| *p > 0.0);
+    if crate::types::future_parent_recovery_ok(height, now, pts, now) {
+        return now; // HEIGHT13539 clock-reset stamp, seal now
+    }
     if crate::types::median_spacing_conflict(height, m, pts) {
         return now.max(pts.unwrap_or(0.0) + crate::types::SPACING_MIN).max(m + 1.0);
     }
@@ -2949,8 +2956,8 @@ impl ConsensusEngine {
             *self.last_hash.write() = tip_hash;
             if let Some(latest) = self.db.get_block_by_id(tip_id)? {
                 let ts = latest.get("ts").and_then(Value::as_f64).unwrap_or(unix_now_f64());
-                let next_t = unix_now_f64().max(ts + BLOCK_TIME as f64);
-                *self.next_block_time.write() = next_t;
+                // HEIGHT13539 restart: reset/clamp <=now+BLOCK_TIME.
+                *self.next_block_time.write() = crate::types::next_block_time_for_tip(unix_now_f64(), ts);
                 self.next_base_fee
                     .store(next_base_fee_from_parent(&latest), Ordering::Release);
             }
@@ -4808,7 +4815,7 @@ impl ConsensusEngine {
         self.height.store(block_id + 1, Ordering::Release);
         *self.last_hash.write() = block_hash;
         let ts = block.get("ts").and_then(Value::as_f64).unwrap_or_else(unix_now_f64);
-        *self.next_block_time.write() = unix_now_f64().max(ts + BLOCK_TIME as f64);
+        *self.next_block_time.write() = crate::types::next_block_time_for_tip(unix_now_f64(), ts); // HEIGHT13539 clamp
         self.refresh_global_avg_size();
         Ok(())
     }
@@ -4886,7 +4893,7 @@ impl ConsensusEngine {
             .get("ts")
             .and_then(Value::as_f64)
             .unwrap_or_else(unix_now_f64);
-        *self.next_block_time.write() = unix_now_f64().max(ts + BLOCK_TIME as f64);
+        *self.next_block_time.write() = crate::types::next_block_time_for_tip(unix_now_f64(), ts); // HEIGHT13539 clamp
         self.refresh_global_avg_size();
         info!(
             "[Sync] Snapshot applied: height={} (window={}) total_minted={} MCX",
@@ -7224,18 +7231,23 @@ impl ConsensusEngine {
         // LOG5: parent row missing/median old must not pin deferral
         // forever (mcx__5.log SEAL-STALE-TIP peer13537 x4719).
         let stale_timeout = block_id > 0 && (parent_ts0 <= 0.0 || now - parent_ts0 > 600.0);
+        // HEIGHT13539: legacy far-future next_block_time (future
+        // parent ts) must not wedge waiting_next_block_time. Stale
+        // or future-beyond-skew parent seals THIS round; otherwise
+        // wait capped at BLOCK_TIME. No wait >50s, ever.
+        if self.next_block_time() > now + BLOCK_TIME as f64 {
+            let immediate = stale_timeout
+                || parent_ts0 > now + crate::types::FUTURE_PARENT_SKEW_SEC - crate::types::SPACING_MIN;
+            warn!("[HEIGHT13539] block {block_id}: next_block_time {:.0}s ahead, parent_ts {parent_ts0:.0} parent_age {:.0}s - clamping to {}", self.next_block_time() - now, now - parent_ts0, if immediate { "now, sealing this round" } else { "now+50s" });
+            *self.next_block_time.write() = if immediate { now } else { now + BLOCK_TIME as f64 };
+        }
         if now < self.next_block_time() {
-            if stale_timeout && self.next_block_time() > now + 60.0 {
-                warn!("[STALE-TIP-FIX2] block {block_id}: parent age {:.0}s, clamping next_block_time", now - parent_ts0);
-                *self.next_block_time.write() = now;
-            } else {
-                self.note_producer_gate("waiting_next_block_time");
-                return Ok(None);
-            }
+            self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s", self.next_block_time() - now, now - parent_ts0));
+            return Ok(None);
         }
         if self.import_in_flight() && !stale_timeout {
             self.note_producer_gate("import_in_flight");
-            *self.next_block_time.write() = (now + 2.0).max(self.next_block_time());
+            *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 2.0).max(self.next_block_time()));
             return Ok(None);
         }
         if self.import_in_flight() && stale_timeout {
@@ -7247,7 +7259,7 @@ impl ConsensusEngine {
             && !stale_timeout
         {
             self.note_producer_gate("no_peers");
-            *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
+            *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 5.0).max(self.next_block_time()));
             return Ok(None);
         }
         // SEAL-STALE-TIP-1: never seal if a peer is already ahead,
@@ -7264,7 +7276,7 @@ impl ConsensusEngine {
             } else if peer_max_height > block_id {
                 self.note_producer_gate("peer_ahead");
                 warn!("[SEAL-STALE-TIP-1] block {block_id}: peer height {peer_max_height} ahead - deferring seal");
-                *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
+                *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 5.0).max(self.next_block_time()));
                 return Ok(None);
             }
         }
@@ -7277,11 +7289,13 @@ impl ConsensusEngine {
         // ISSUE5 recovery stamp / bounded future-parent deferral.
         {
             let med = median_ancestor_timestamp(&ancestors);
-            if crate::types::median_spacing_conflict(block_id, med, Some(parent_ts0)) {
+            if crate::types::future_parent_recovery_ok(block_id, stamped_ts, Some(parent_ts0), now) {
+                warn!("[HEIGHT13539] block {block_id}: parent_ts {parent_ts0:.0} is {:.0}s in the future (spacing minimum beyond now+600 skew) - clock-reset stamp {stamped_ts:.0}, sealing now", parent_ts0 - now);
+            } else if crate::types::median_spacing_conflict(block_id, med, Some(parent_ts0)) {
                 if stamped_ts > now + 600.0 {
                     self.note_producer_gate(&format!("spacing_future_parent_{block_id}"));
                     warn!("[ISSUE5] block {block_id}: median cap {:.0} < spacing minimum {:.0}, stamp {stamped_ts:.0} > now+600 - deferring {:.0}s", med + 7200.0, parent_ts0 + 45.0, parent_ts0 - 555.0 - now);
-                    *self.next_block_time.write() = (now + 1.0).max(self.next_block_time());
+                    *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 1.0).max(self.next_block_time()));
                     return Ok(None);
                 }
                 warn!("[ISSUE5] block {block_id}: median cap {:.0} < spacing minimum {:.0} - recovery stamp {stamped_ts:.0} (max(now,parent+45,median+1), <=now+600)", med + 7200.0, parent_ts0 + 45.0);
@@ -7300,7 +7314,7 @@ impl ConsensusEngine {
         if !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0)) {
             self.note_producer_gate(&format!("timestamp_window_{block_id}"));
             warn!("[SEAL-TS] block {block_id}: candidate ts {stamped_ts:.0} outside median/recovery window - deferring seal");
-            *self.next_block_time.write() = (now + 1.0).max(self.next_block_time());
+            *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 1.0).max(self.next_block_time()));
             return Ok(None);
         }
 
@@ -7362,7 +7376,7 @@ impl ConsensusEngine {
             // ALL-CAUSES-6 empty candidates gate/log (was silent).
             self.note_producer_gate(&format!("missed_no_candidate_{block_id}"));
             warn!("[ALL-CAUSES-6] block {block_id}: no eligible candidates (derived empty or parent missing) hosted={} - chain waits", active_miner_ids.len());
-            *self.next_block_time.write() = (now + 5.0).max(self.next_block_time());
+            *self.next_block_time.write() = crate::types::clamp_next_block_time(now, (now + 5.0).max(self.next_block_time()));
             return Ok(None);
         }
 
@@ -27582,7 +27596,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "log6-actual-size-signing-pending-13532";
+pub const BUILD_MARKER: &str = "height13539-future-parent-nextblock-13540";
 pub const CHAIN_ID: u64 = 6621;
 pub const PROTOCOL_VERSION: u32 = 64;
 pub const SUBS: u64 = 1_000_000;
@@ -27698,6 +27712,31 @@ pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
 // then, winner in exact all-eligible derived set, proof unchanged.
 pub const STALE_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13530;
 pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
+// HEIGHT13539-FUTURE-PARENT (see node.py): activation >=13540,
+// parent_ts > now+555 (spacing minimum beyond now+600 skew) only,
+// verify accepts clock-reset median-7200<=T<=now+600, T<parent_ts;
+// producer stamps now, seals immediately. Pacing never >BLOCK_TIME.
+pub const FUTURE_PARENT_RECOVERY_ACTIVATION_HEIGHT: u64 = 13540;
+pub const FUTURE_PARENT_SKEW_SEC: f64 = 600.0;
+pub fn future_parent_recovery_ok(height: u64, ts: f64, parent_ts: Option<f64>, now: f64) -> bool {
+    future_parent_recovery_ok_m(height, ts, parent_ts, now, None)
+}
+pub fn future_parent_recovery_ok_m(height: u64, ts: f64, parent_ts: Option<f64>, now: f64, median: Option<f64>) -> bool {
+    height >= FUTURE_PARENT_RECOVERY_ACTIVATION_HEIGHT
+        && parent_ts.is_some_and(|pts| pts > now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN
+            && ts <= now + FUTURE_PARENT_SKEW_SEC && median.is_none_or(|m| ts >= m - 7200.0)
+            && ts < pts)
+}
+pub fn next_block_time_for_tip(now: f64, tip_ts: f64) -> f64 {
+    if tip_ts <= 0.0 || now - tip_ts > 600.0 || tip_ts > now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN {
+        now
+    } else {
+        (tip_ts + BLOCK_TIME as f64).max(now).min(now + BLOCK_TIME as f64)
+    }
+}
+pub fn clamp_next_block_time(now: f64, candidate: f64) -> f64 {
+    candidate.max(now).min(now + BLOCK_TIME as f64)
+}
 pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
     height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + STALE_TAKEOVER_SEC
 }
@@ -27730,7 +27769,12 @@ pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i
 }
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }
-    match parent_ts { None => true, Some(pts) => ts >= pts + SPACING_MIN }
+    match parent_ts {
+        None => true,
+        Some(pts) => ts >= pts + SPACING_MIN
+            || future_parent_recovery_ok(height, ts, Some(pts),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)),
+    }
 }
 pub fn median_spacing_conflict(height: u64, median: f64, parent_ts: Option<f64>) -> bool {
     height >= MEDIAN_SPACING_RECOVERY_ACTIVATION_HEIGHT
@@ -33386,6 +33430,7 @@ async fn handle_miner_ws(
                             "peers": peers,
                             "miners": miners_active,
                             "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER, "producer_gate": state.consensus.producer_gate(),
+                            "next_block_time": state.consensus.next_block_time(), "next_block_wait_seconds": (state.consensus.next_block_time() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)).max(0.0),
                         },
                         "version": VERSION, "build": crate::types::BUILD_MARKER, "build_marker": crate::types::BUILD_MARKER,
                         "chain_id": CHAIN_ID,
@@ -33398,6 +33443,7 @@ async fn handle_miner_ws(
                         "miners_active": miners_active,
                         "mempool": state.mempool.len(),
                         "producing": state.consensus.producing_enabled(), "producer_gate": state.consensus.producer_gate(),
+                        "next_block_time": state.consensus.next_block_time(), "next_block_wait_seconds": (state.consensus.next_block_time() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)).max(0.0),
                         "seed_mode": state.config.seed_mode,
                         "uptime_seconds": state.health.uptime_seconds(),
                     }),
