@@ -2864,6 +2864,16 @@ pub struct ConsensusEngine {
     seal_priority_until: RwLock<f64>,
     producer_gate: RwLock<String>,
     takeover_cooldown: Mutex<HashMap<String, f64>>,
+    // SLOWPREP-13604: per-parent draw cache. Unhosted-winner
+    // deferral reprepared every 5s (log my949xc5: LOG6-1 x2529,
+    // excluding x743, only 33 unique) rescanning ~317 candidates,
+    // DB proof lookups and pending validation each round while
+    // rank/takeover cannot change. Cache exact candidates+rows
+    // keyed (block_id, prev_hash); hosted/active checked live.
+    prep_draw_cache: Mutex<Option<(u64, String, Vec<LotteryCandidate>, HashMap<String, MazeRow>)>>,
+    prep_log_once: Mutex<HashSet<String>>,
+    prep_proof_cache: Mutex<HashMap<String, bool>>,
+    proof_verify_cache: Mutex<HashSet<String>>,
 
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_pow: Mutex<HashMap<String, PendingWallPow>>,
@@ -2974,6 +2984,10 @@ impl ConsensusEngine {
             seal_priority_until: RwLock::new(0.0),
             producer_gate: RwLock::new("startup".to_string()),
             takeover_cooldown: Mutex::new(HashMap::new()),
+            prep_draw_cache: Mutex::new(None),
+            prep_log_once: Mutex::new(HashSet::new()),
+            prep_proof_cache: Mutex::new(HashMap::new()),
+            proof_verify_cache: Mutex::new(HashSet::new()),
             maze_locks: Mutex::new(HashMap::new()),
             pending_pow: Mutex::new(HashMap::new()),
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
@@ -3128,6 +3142,17 @@ impl ConsensusEngine {
 
     pub fn note_producer_gate(&self, gate: &str) { *self.producer_gate.write() = gate.to_string(); }
     pub fn producer_gate(&self) -> String { self.producer_gate.read().clone() }
+    /// SLOWPREP watchdog bounded self-heal: clear prep/proof/log
+    /// caches (stale decision cannot pin a height), wake producer
+    /// now. Caller bounds to 3/hour. No consensus change.
+    pub fn watchdog_heal(&self) {
+        *self.prep_draw_cache.lock() = None;
+        self.prep_log_once.lock().clear();
+        self.prep_proof_cache.lock().clear();
+        self.proof_verify_cache.lock().clear();
+        *self.next_block_time.write() = unix_now_f64();
+        self.note_producer_gate("watchdog_heal");
+    }
     /// ALL-CAUSES-2 failure exclusion cooldown (180s, mirrors
     /// Python _heal_cooldown): a miner that timed out / was
     /// unreachable / failed finalize is skipped by takeover+swap
@@ -7328,6 +7353,7 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let now = unix_now_f64();
+        let _prep_t0 = std::time::Instant::now();
         let block_id = self.height();
         // STALE-TIP-FIX2: parent age bounds every producer deferral.
         // height() is next block id (tip+1); peer_max uses same
@@ -7362,7 +7388,7 @@ impl ConsensusEngine {
             *self.next_block_time.write() = now;
         }
         if now < self.next_block_time() {
-            self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s", self.next_block_time() - now, now - parent_ts0));
+            self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s_last_{}", self.next_block_time() - now, now - parent_ts0, self.producer_gate()));
             return Ok(None);
         }
         if self.import_in_flight() && !stale_timeout {
@@ -7500,6 +7526,25 @@ impl ConsensusEngine {
             return Ok(None);
         }
 
+        // SLOWPREP-13604 draw cache hit: exact same parent =>
+        // exact same derived set/order inputs; skip rescan/filter.
+        let mut _draw_cached = false;
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
+            let hit = {
+                let g = self.prep_draw_cache.lock();
+                match &*g {
+                    Some((bid, ph, cands, rows)) if *bid == block_id && *ph == prev_hash => {
+                        Some((cands.clone(), rows.clone()))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((cands, rows)) = hit {
+                candidates = cands;
+                rows_by_maze = rows;
+                _draw_cached = true;
+            }
+        }
         // MEMLEAK-1/sealing-collapse (issue #2: 88x lottery candidate
         // size mismatch, rounds aborting): a candidate whose live size
         // does not resolve from sealed history + this block's pending
@@ -7509,7 +7554,7 @@ impl ConsensusEngine {
         // rejoin once their pending update seals); winner is then
         // always resolvable. A DB catch proof for the size also
         // resolves it (attestation_proof is built from it below).
-        {
+        if !_draw_cached {
             let probe = {
                 let q = self.pending_maze_updates.lock();
                 let all: Vec<PendingMazeUpdate> = q.iter().cloned().collect();
@@ -7535,6 +7580,14 @@ impl ConsensusEngine {
                     .map(|u| ((u.maze_id.to_ascii_lowercase(), u.new_size), u.old_size)).collect()
             };
             for mut c in candidates.iter().cloned() {
+                // SLOWPREP-13604: post-transition exact derived
+                // sizes are deterministic chain-carried; resolving
+                // actual/DB-proof/excluding kept candidates anyway
+                // (global set cannot shrink) was pure churn.
+                if block_id >= TRANSITION_TOLERANCE_END_HEIGHT {
+                    kept.push(c);
+                    continue;
+                }
                 let actual = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size));
                 // LOG6-1: derived re-entry size 6 vs actual 12-17
@@ -7551,16 +7604,30 @@ impl ConsensusEngine {
                                 .contains(&(c.maze_id.to_ascii_lowercase(), a));
                             let live_row = rows_by_maze.get(&c.maze_id)
                                 .map(|r| r.size == a).unwrap_or(false);
-                            let db_proof = !pend_proof
-                                && self.db.get_maze_proof_for_size(&c.maze_id, a)
-                                    .ok().flatten()
-                                    .and_then(|pr| serde_json::from_str::<Value>(&pr.proof_json).ok())
-                                    .is_some_and(|v| v.get("caught_at_nonce").is_some_and(|n| !n.is_null()));
+                            let db_proof = if pend_proof { false } else {
+                                let _pk = format!("{}:{a}", c.maze_id.to_ascii_lowercase());
+                                let cached = self.prep_proof_cache.lock().get(&_pk).copied();
+                                match cached {
+                                    Some(v) => v,
+                                    None => {
+                                        let v = self.db.get_maze_proof_for_size(&c.maze_id, a)
+                                            .ok().flatten()
+                                            .and_then(|pr| serde_json::from_str::<Value>(&pr.proof_json).ok())
+                                            .is_some_and(|v| v.get("caught_at_nonce").is_some_and(|n| !n.is_null()));
+                                        let mut g = self.prep_proof_cache.lock();
+                                        if g.len() > 4096 { g.clear(); }
+                                        g.insert(_pk, v);
+                                        v
+                                    }
+                                }
+                            };
                             // IMPORT13595: live row alone is NOT proof.
                             let shrink_old = pend_shrink_old
                                 .get(&(c.maze_id.to_ascii_lowercase(), a)).copied();
                             if crate::types::actual_size_proven(c.size, a, pend_proof || db_proof, shrink_old) {
-                                warn!("[LOG6-1] block {block_id}: candidate {} derived size {} -> actual {a} (proof={} live={live_row})", &c.maze_id[..c.maze_id.len().min(16)], c.size, pend_proof || db_proof);
+                                if self.prep_log_once.lock().insert(format!("log6:{block_id}:{}:{}:{a}", c.maze_id.to_ascii_lowercase(), c.size)) {
+                                    warn!("[LOG6-1] block {block_id}: candidate {} derived size {} -> actual {a} (proof={} live={live_row})", &c.maze_id[..c.maze_id.len().min(16)], c.size, pend_proof || db_proof);
+                                }
                                 c.size = a; c.weight = maze_att_weight(a);
                             }
                         }
@@ -7579,10 +7646,12 @@ impl ConsensusEngine {
                 if resolvable {
                     kept.push(c);
                 } else {
-                    warn!(
-                        "[SEAL] block {block_id}: excluding candidate {} size {} (verify actual {actual:?}) this round",
-                        c.maze_id, c.size
-                    );
+                    if self.prep_log_once.lock().insert(format!("excl:{block_id}:{}:{}:{actual:?}", c.maze_id.to_ascii_lowercase(), c.size)) {
+                        warn!(
+                            "[SEAL] block {block_id}: excluding candidate {} size {} (verify actual {actual:?}) this round",
+                            c.maze_id, c.size
+                        );
+                    }
                     if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
                         rows_by_maze.remove(&c.maze_id);
                     } else {
@@ -7595,6 +7664,9 @@ impl ConsensusEngine {
                 self.note_producer_gate(&format!("missed_no_candidate_{block_id}"));
                 warn!("[ALL-CAUSES-6] block {block_id}: candidates empty after resolvability filter");
                 return Ok(None);
+            }
+            if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
+                *self.prep_draw_cache.lock() = Some((block_id, prev_hash.clone(), candidates.clone(), rows_by_maze.clone()));
             }
         }
 
@@ -7778,14 +7850,22 @@ impl ConsensusEngine {
                 }
             }
         };
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && !stale_timeout {
-            warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, no takeover", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
-            self.note_producer_gate(&format!("winner_unhosted_rank{rank}"));
+        // SLOWPREP-13612: rank slots are 300s; unhosted rank0/1
+        // winners deferred to foreign-relay at >600s and takeover
+        // at 900s = 10-15min blocks (log my958rz2 height13612).
+        // Foreign sign relay is producer policy, verify still
+        // requires winner signature: relay at parent age >180s
+        // (bounded by 30s sign window + 180s failure cooldown).
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && now - parent_ts0 <= 180.0 {
+            let _tk_in = (parent_ts0 + crate::types::stale_takeover_threshold(block_id) - now).max(0.0);
+            warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, relay_in={:.0}s takeover_in={_tk_in:.0}s (prep_ms={} cached={_draw_cached} candidates={})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], (180.0 - (now - parent_ts0)).max(0.0), _prep_t0.elapsed().as_millis(), candidates.len());
+            self.note_producer_gate(&format!("winner_unhosted_rank{rank}_parent_age{:.0}s_relay_in{:.0}s_takeover_in{_tk_in:.0}s", now - parent_ts0, (180.0 - (now - parent_ts0)).max(0.0)));
             *self.next_block_time.write() = now + 5.0;
             return Ok(None);
         }
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && stale_timeout {
-            warn!("[STALE-TIP-FIX2] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing for foreign sign relay", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
+        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) {
+            warn!("[SLOWPREP-RELAY] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing foreign sign relay (prep_ms={} cached={_draw_cached})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, _prep_t0.elapsed().as_millis());
+            self.note_producer_gate(&format!("foreign_relay_rank{rank}_parent_age{:.0}s", now - parent_ts0));
         }
         let Some(winner_miner) = self.db.get_miner(&winner_minerid)? else {
             warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_minerid[..winner_minerid.len().min(16)]);
@@ -7977,7 +8057,20 @@ impl ConsensusEngine {
                 .map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
             let valid_catch: std::collections::HashSet<usize> = pending_vals.iter().enumerate()
                 .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
-                .filter(|(_, u)| self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok())
+                .filter(|(_, u)| {
+                    // SLOWPREP-13604: catch proof verify (maze
+                    // regen/root) cached by exact entry; same
+                    // pending set revalidated every prep round.
+                    let key = u.to_string();
+                    if self.proof_verify_cache.lock().contains(&key) { return true; }
+                    let ok = self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok();
+                    if ok {
+                        let mut g = self.proof_verify_cache.lock();
+                        if g.len() > 4096 { g.clear(); }
+                        g.insert(key);
+                    }
+                    ok
+                })
                 .map(|(i, _)| i).collect();
             let seq_priors = crate::types::sequence_priors_before_each(
                 &pending_vals, &parent_sizes, &parent_owners, &valid_catch);
@@ -8065,8 +8158,15 @@ impl ConsensusEngine {
                     warn!("[LOG6-3] block {block_id}: dropping nonce-less attestation_proof");
                     return false;
                 }
+                let _pf_key = pf.to_string();
+                if self.proof_verify_cache.lock().contains(&_pf_key) { return true; }
                 match self.verify_maze_proof_entry(block_id, pf, "attestation_proof") {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        let mut g = self.proof_verify_cache.lock();
+                        if g.len() > 4096 { g.clear(); }
+                        g.insert(_pf_key);
+                        true
+                    }
                     Err(e) => {
                         warn!("[SEAL] block {block_id}: dropping invalid attestation_proof: {e}");
                         false
@@ -8303,6 +8403,7 @@ impl ConsensusEngine {
         });
         let block_hash = calculate_block_hash_value(&unsigned);
 
+        info!("[SEAL-TIMING] block {block_id} prep_ms={} candidates={} cached={_draw_cached}", _prep_t0.elapsed().as_millis(), candidates.len());
         *self.seal_priority_until.write() = now + 30.0;
         if !self.producer_gate().contains("takeover") && !self.producer_gate().contains("swap") {
             self.note_producer_gate(&format!("candidate_prepared_{block_id}_winner{}_rank{rank}_idx{winner_index}", &winner_miner.miner_id[..winner_miner.miner_id.len().min(16)]));
@@ -18248,7 +18349,7 @@ pub const WS_MAX_CONNECTIONS_PER_IP: usize = 1024;
 const HANDSHAKE_TIMEOUT_SEC: u64 = 10;
 const PEER_IDLE_TIMEOUT_SEC: f64 = 90.0;
 const SNAPSHOT_REQUEST_TIMEOUT_SEC: u64 = 30;
-const SNAPSHOT_ATTEMPT_TIMEOUT_SEC: u64 = 90;
+const SNAPSHOT_ATTEMPT_TIMEOUT_SEC: u64 = 240; // SLOWPREP bootstrap: was 90 == history cap, request+quorum ran first so fresh node always timed out
 const TIP_QUORUM_TIMEOUT_SEC: u64 = 5;
 const MAX_PENDING_HANDSHAKES_PER_IP: usize = 6;
 const MAX_CONN_PER_IP: usize = 16;
@@ -20585,7 +20686,7 @@ impl P2pManager {
     /// timer. Map is capped and window-expired entries pruned.
     fn serve_allowed(&self, peer_addr: &str, kind: u8) -> bool {
         let now = unix_now_f64();
-        let (window, cap) = if kind == 0 { (10.0, 30u32) } else { (60.0, 3u32) };
+        let (window, cap) = if kind == 0 { (10.0, 30u32) } else { (60.0, 10u32) };
         let mut map = self.serve_rate.lock();
         if map.len() > 4096 {
             map.retain(|_, (start, _, _)| now - *start < 60.0);
@@ -21069,7 +21170,7 @@ impl P2pManager {
             }
             MSG_GET_SNAPSHOT => {
                 if !self.serve_allowed(&peer.address, 1) {
-                    debug!("[Sync] GET_SNAPSHOT rate-limited for {}", peer.address);
+                    warn!("[Sync] GET_SNAPSHOT rate-limited for {} (bootstrap starved)", peer.address);
                     return;
                 }
                 let seed = Arc::clone(&self.seed);
@@ -21752,7 +21853,7 @@ impl P2pManager {
             let cooldown = if force {
                 crate::types::snapshot_force_cooldown(
                     self.snapshot_consec_failures.load(Ordering::Acquire))
-            } else { SNAPSHOT_RETRY_COOLDOWN as f64 };
+            } else if self.consensus.height() <= 1 { 15.0 } else { SNAPSHOT_RETRY_COOLDOWN as f64 };
             if now - last < cooldown {
                 return false;
             }
@@ -27960,14 +28061,14 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "import13595-chainprior-catch";
+pub const BUILD_MARKER: &str = "slowprep-cache-bootstrap-13604";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 13] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 14] = [
     "final-takeover-marker-13530",
     "all-causes-union-swap-takeover-13530-13600",
     "leftovers-preserve25-transition13600-13530",
@@ -27981,6 +28082,7 @@ pub const LEGACY_BUILD_MARKERS: [&str; 13] = [
     "seed-update-install-exit75-13540",
     "stuck13540-live-hashroot-sign-13541",
     "snap-hist-legacy-repair-13539",
+    "import13595-chainprior-catch",
 ];
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
@@ -28145,7 +28247,7 @@ pub const SNAPSHOT_SYNC_THRESHOLD: u64 = 200;
 pub const SNAPSHOT_WINDOW: u64 = 100;
 pub const SNAPSHOT_RETRY_COOLDOWN: u64 = 60;
 pub const SNAP_HIST_CHUNK_SIZE: usize = 25;
-pub const SNAP_HIST_DEADLINE_CAP_SEC: u64 = 90; // Python _hist_start+90 cap inside 90s attempt
+pub const SNAP_HIST_DEADLINE_CAP_SEC: u64 = 180;
 
 pub const BURN_ADDRESS_ZERO: &str = "0x0000000000000000000000000000000000000000";
 pub const BURN_ADDRESS_DEAD: &str = "0x000000000000000000000000000000000000dEaD";
@@ -35404,6 +35506,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     // canonical-hash a 276-candidate block + PQC-sign
                     // while mining. 5s (candidate13540) starved it.
                     let _sign_secs = if cand.block_id >= 13540 { 30 } else { 5 };
+                    let _sign_t0 = std::time::Instant::now();
                     let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
                     let signed_block = match signed_msg {
                         Ok(Ok(v)) => v,
@@ -35413,8 +35516,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             prod_consensus.note_producer_gate(&format!("signing_timeout_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
                             prod_health.record_sign_timeout();
                             warn!(
-                                "[SEAL] signing timed out for block #{} winner={}",
-                                cand.block_id, cand.winner_miner_id
+                                "[SEAL] signing timed out for block #{} winner={} after {}ms (window {}s)",
+                                cand.block_id, cand.winner_miner_id, _sign_t0.elapsed().as_millis(), _sign_secs
                             );
                             continue;
                         }
@@ -35539,6 +35642,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         let now = std::time::Instant::now();
                         marker_times.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
                         if marker_times.len() < 3 {
+                            // SLOWPREP bounded self-heal (3/hour):
+                            // clear prep caches, wake producer,
+                            // re-gossip regs, resync peers.
+                            wd_consensus.watchdog_heal();
+                            wd_p2p.broadcast_local_regs();
+                            let _wd_sync = Arc::clone(&wd_p2p);
+                            tokio::spawn(async move { _wd_sync.sync_with_peers().await; });
+                            warn!("[WATCHDOG-HEAL] caches cleared, producer woken, regs re-gossiped, peer resync started gate={}", wd_consensus.producer_gate());
                             marker_times.push(now);
                             let marker = wd_data_dir.join("watchdog.marker");
                             let _ = std::fs::write(&marker, format!("{sig}\nheight={height} miners={miners} peer_max={peer_max}\n"));

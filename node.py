@@ -1004,7 +1004,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "import13595-chainprior-catch"
+BUILD_MARKER = "slowprep-cache-bootstrap-13604"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
@@ -1936,7 +1936,7 @@ SNAPSHOT_RETRY_COOLDOWN = 60
 # try snapshot first, but one attempt is capped end-to-end and
 # any failure/timeout/cooldown falls through to chunked block
 # sync instead of waiting forever. Verification is unchanged.
-SNAPSHOT_ATTEMPT_TIMEOUT = 90  # FAST-SYNC-1: was 180; bounded, then pipelined block sync
+SNAPSHOT_ATTEMPT_TIMEOUT = 240  # FAST-SYNC-1: was 180; bounded, then pipelined block sync
 FAST_SYNC_WINDOWS = 4  # FAST-SYNC-1: chunk windows in flight (4x50=200 blocks)
 FAST_SYNC_BUFFER_BLOCKS = 250
 FAST_SYNC_LOOKAHEAD_BLOCKS = 4
@@ -1944,7 +1944,7 @@ FAST_SYNC_WINDOW_TTL_S = 20.0
 SEAL_LIVENESS_NO_PROGRESS_S = 600.0  # FAST-SYNC-1: was 180 inline
 SNAPSHOT_PREWARM_TIMEOUT = 20
 SNAPSHOT_TIP_VERIFY_TIMEOUT = 60
-SNAPSHOT_HISTORY_TIMEOUT = 45
+SNAPSHOT_HISTORY_TIMEOUT = 180
 # R37 (F4): pool-wait timeout (seconds) for _ensure_maze_cached.
 # Measured on this cell, not assumed. The run-5 blocking key
 # (size 24) costs 29.7 s of solo in-process generation (size 23:
@@ -30998,7 +30998,13 @@ class PoSWConsensus:
                             _pend_proof = (_k, _actual_sz) in _pend_proof_set
                             _shrink_old = _pend_shrink_map.get((_k, _actual_sz))
                             _db_proof = False
-                            if not _pend_proof:
+                            _slowprep_pk = (block_id, _k, _actual_sz)
+                            _slowprep_cache = getattr(self, "_slowprep_proof_cache", None)
+                            if _slowprep_cache is None:
+                                _slowprep_cache = self._slowprep_proof_cache = {}
+                            if _slowprep_pk in _slowprep_cache:
+                                _db_proof = _slowprep_cache[_slowprep_pk]
+                            elif not _pend_proof:
                                 _mpr_log6 = getattr(self.node, "maze_proof_repo", None)
                                 if _mpr_log6 is not None:
                                     try:
@@ -31008,10 +31014,19 @@ class PoSWConsensus:
                                         _db_proof = bool(isinstance(_rec_log6, dict) and _rec_log6.get("caught_at_nonce") is not None)
                                     except Exception:
                                         _db_proof = False
+                                if len(_slowprep_cache) > 4096:
+                                    _slowprep_cache.clear()
+                                _slowprep_cache[_slowprep_pk] = _db_proof
                             _actual_proven = _actual_size_proven(
                                 int(_sz), _actual_sz, _pend_proof or _db_proof, _shrink_old)
                         if _actual_proven:
-                            logger.warning(f"[LOG6-1] block {block_id}: candidate {str(_mid)[:16]} derived size {_sz} -> actual {_actual_sz}")
+                            _slowprep_seen = getattr(self, "_slowprep_log_once", None)
+                            if _slowprep_seen is None:
+                                _slowprep_seen = self._slowprep_log_once = set()
+                            _slowprep_lk = (block_id, _k, int(_sz), _actual_sz)
+                            if _slowprep_lk not in _slowprep_seen:
+                                _slowprep_seen.add(_slowprep_lk)
+                                logger.warning(f"[LOG6-1] block {block_id}: candidate {str(_mid)[:16]} derived size {_sz} -> actual {_actual_sz}")
                             _row["size"] = _actual_sz
                         else:
                             _row["size"] = _sz
@@ -31310,11 +31325,11 @@ class PoSWConsensus:
                 # and broadcast MSG_SIGN_REQ to all peers; only the
                 # host can return the winner signature. Verify
                 # unchanged, no takeover.
-                if winner_miner_id and (now - prev_ts) > 600:
+                if winner_miner_id and (now - prev_ts) > 180:
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
-                    self._set_gate(f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}")
+                    self._set_gate(f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}_relay_in{max(0,int(180-(now-prev_ts)))}_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}")
                     logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
@@ -37129,7 +37144,7 @@ class P2PNode:
                     # the overall start+150s cap, so later chunks
                     # are not starved by time earlier chunks used.
                     _r66_hist_deadline = min(
-                        _hist_start + 90.0,
+                        _hist_start + 180.0,
                         max(_r66_hist_deadline,
                             time.monotonic() + SNAPSHOT_REQUEST_TIMEOUT))
                     _chunk_deadline = time.monotonic() + max(
@@ -37160,7 +37175,7 @@ class P2PNode:
                             # the 240s snapshot attempt cap).
                             _now = time.monotonic()
                             _r66_hist_deadline = min(
-                                _hist_start + 90.0,
+                                _hist_start + 180.0,
                                 max(_r66_hist_deadline,
                                     _now + SNAPSHOT_REQUEST_TIMEOUT))
                             _chunk_deadline = min(
