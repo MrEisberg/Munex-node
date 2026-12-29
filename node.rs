@@ -3425,6 +3425,9 @@ impl ConsensusEngine {
     }
 
     fn verify_maze_proof_entry_snap(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>) -> Result<(), String> {
+        self.verify_maze_proof_entry_priors(block_id, entry, label, snap_att, None)
+    }
+    fn verify_maze_proof_entry_priors(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>, extra_prior: Option<i64>) -> Result<(), String> {
         let mid = entry
             .get("maze_id")
             .or_else(|| entry.get("miner_id"))
@@ -3474,6 +3477,10 @@ impl ConsensusEngine {
                 if let Some(&sv) = map.get(maze_key).or_else(|| map.get(&maze_key.to_ascii_lowercase())) {
                     if valid_maze_size(sv).is_some() { prior = prior.max(sv); }
                 }
+            }
+            // IMPORT13595: chain-derived / sequence / sealed-proof prior.
+            if let Some(ep) = extra_prior {
+                if valid_maze_size(ep).is_some() { prior = prior.max(ep); }
             }
             if (new_size as i64) > prior {
                 return Err(format!(
@@ -3810,11 +3817,23 @@ impl ConsensusEngine {
         let ld_widx = ld.get("winner_index").map(value_as_i64).unwrap_or(-1);
         let phash = block.get("phash").and_then(Value::as_str).unwrap_or("");
         let mut draw_ts = block_ts as i64;
+        let mut chain_sizes: HashMap<String, i64> = HashMap::new();
+        let mut chain_owners: HashMap<String, String> = HashMap::new();
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
             let parent = self.db.get_block_by_id(block_id - 1)?.ok_or_else(|| format!("block {block_id}: GLOBAL-ELIGIBLE-1 parent missing"))?;
             let pts = parent.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             draw_ts = pts as i64 + BLOCK_TIME as i64;
             let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent, block_id).into_iter().map(|(k, v)| (k, v.1)).collect();
+            chain_sizes = derived.clone();
+            if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
+                for e in ms {
+                    let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                    let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
+                    if !mid.is_empty() && !owner.is_empty() {
+                        chain_owners.insert(mid.to_ascii_lowercase(), owner.to_string());
+                    }
+                }
+            }
             let sealed: std::collections::HashMap<String, i64> = parsed_cands.iter().map(|c| (c.maze_id.to_ascii_lowercase(), c.size)).collect();
             // TRANSITION-13345: IDs exact vs derived; size = derived
             // OR this block's own final maze_update size. Missing
@@ -3953,6 +3972,31 @@ impl ConsensusEngine {
 
         // Verify maze_updates (last entry per miner_id)
         if let Some(updates) = block.get("maze_updates").and_then(Value::as_array) {
+            // IMPORT13595: deterministic priors. Valid same-block
+            // catches (full verify) sequence-chain from chain size;
+            // attestation proof prior bound to sealed candidate size
+            // and full-verified here (later loop re-checks shape).
+            let valid_catch: std::collections::HashSet<usize> = updates.iter().enumerate()
+                .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
+                .filter(|(_, u)| self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok())
+                .map(|(i, _)| i).collect();
+            let seq_priors = crate::types::sequence_prior_before_last(
+                updates, &chain_sizes, &chain_owners, &valid_catch);
+            let mut sealed_sizes: HashMap<String, i64> = HashMap::new();
+            for c in &parsed_cands { sealed_sizes.insert(c.maze_id.to_ascii_lowercase(), c.size); }
+            let mut proof_priors: HashMap<String, i64> = HashMap::new();
+            if let Some(ap) = block.get("attestation_proof").and_then(Value::as_array) {
+                for pe in ap {
+                    if !pe.get("caught_at_nonce").is_some_and(|v| !v.is_null()) { continue; }
+                    let pm = pe.get("maze_id").or_else(|| pe.get("miner_id"))
+                        .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let psz = pe.get("new_size").map(value_as_i64).unwrap_or(0);
+                    if sealed_sizes.get(&pm) == Some(&psz)
+                        && self.verify_maze_proof_entry(block_id, pe, "attestation_proof").is_ok() {
+                        proof_priors.insert(pm, psz);
+                    }
+                }
+            }
             let mut last_by_miner: HashMap<String, &Value> = HashMap::new();
             for u in updates {
                 let mid = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
@@ -3963,7 +4007,16 @@ impl ConsensusEngine {
             let entries: Vec<&Value> = last_by_miner.values().copied().collect();
             let results: Vec<Result<(), String>> = entries
                 .par_iter()
-                .map(|u| self.verify_maze_proof_entry_snap(block_id, u, "maze_update", snap_att))
+                .map(|u| {
+                    let miner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+                    let maze = u.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let extra = [
+                        chain_sizes.get(&maze).copied(),
+                        seq_priors.get(miner).copied(),
+                        proof_priors.get(&maze).copied(),
+                    ].into_iter().flatten().max();
+                    self.verify_maze_proof_entry_priors(block_id, u, "maze_update", snap_att, extra)
+                })
                 .collect();
             for result in results {
                 result?;
@@ -7475,6 +7528,12 @@ impl ConsensusEngine {
                 q.iter().filter(|u| u.caught_at_nonce.is_some())
                     .map(|u| (u.maze_id.to_ascii_lowercase(), u.new_size)).collect()
             };
+            // IMPORT13595: pending sequence shrink old_size per (maze,new).
+            let pend_shrink_old: HashMap<(String, i64), i64> = {
+                let q = self.pending_maze_updates.lock();
+                q.iter().filter(|u| u.caught_at_nonce.is_none())
+                    .map(|u| ((u.maze_id.to_ascii_lowercase(), u.new_size), u.old_size)).collect()
+            };
             for mut c in candidates.iter().cloned() {
                 let actual = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size));
@@ -7492,10 +7551,15 @@ impl ConsensusEngine {
                                 .contains(&(c.maze_id.to_ascii_lowercase(), a));
                             let live_row = rows_by_maze.get(&c.maze_id)
                                 .map(|r| r.size == a).unwrap_or(false);
-                            let db_proof = !live_row && !pend_proof
+                            let db_proof = !pend_proof
                                 && self.db.get_maze_proof_for_size(&c.maze_id, a)
-                                    .ok().flatten().is_some();
-                            if pend_proof || db_proof || live_row {
+                                    .ok().flatten()
+                                    .and_then(|pr| serde_json::from_str::<Value>(&pr.proof_json).ok())
+                                    .is_some_and(|v| v.get("caught_at_nonce").is_some_and(|n| !n.is_null()));
+                            // IMPORT13595: live row alone is NOT proof.
+                            let shrink_old = pend_shrink_old
+                                .get(&(c.maze_id.to_ascii_lowercase(), a)).copied();
+                            if crate::types::actual_size_proven(c.size, a, pend_proof || db_proof, shrink_old) {
                                 warn!("[LOG6-1] block {block_id}: candidate {} derived size {} -> actual {a} (proof={} live={live_row})", &c.maze_id[..c.maze_id.len().min(16)], c.size, pend_proof || db_proof);
                                 c.size = a; c.weight = maze_att_weight(a);
                             }
@@ -7892,19 +7956,50 @@ impl ConsensusEngine {
             // before signing, deterministic.
             // maze_state carries no size; derived_eligible(parent)
             // is the chain-carried size map every node recomputes.
-            let parent_sizes: HashMap<String, i64> = self.db
-                .get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
-                .map(|parent| derived_eligible(&parent, block_id).into_iter()
+            let parent_block = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten();
+            let parent_sizes: HashMap<String, i64> = parent_block.as_ref()
+                .map(|parent| derived_eligible(parent, block_id).into_iter()
                     .map(|(k, v)| (k.to_ascii_lowercase(), v.1)).collect())
                 .unwrap_or_default();
-            for u in pending_updates.clone().iter() {
+            let parent_owners: HashMap<String, String> = parent_block.as_ref()
+                .and_then(|p| p.get("maze_state")).and_then(Value::as_array)
+                .map(|ms| ms.iter().filter_map(|e| {
+                    let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                    let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
+                    if mid.is_empty() || owner.is_empty() { None }
+                    else { Some((mid.to_ascii_lowercase(), owner.to_string())) }
+                }).collect()).unwrap_or_default();
+            // IMPORT13595: producer prior == follower prior (minus
+            // local/snap): chain derived, sequence-chained valid
+            // same-block catches, proven walk, sealed attestation
+            // proof. Unknown maze base is MIN, not local live size.
+            let pending_vals: Vec<Value> = pending_updates.iter()
+                .map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
+            let valid_catch: std::collections::HashSet<usize> = pending_vals.iter().enumerate()
+                .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
+                .filter(|(_, u)| self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok())
+                .map(|(i, _)| i).collect();
+            let seq_priors = crate::types::sequence_priors_before_each(
+                &pending_vals, &parent_sizes, &parent_owners, &valid_catch);
+            let proof_priors: HashMap<String, i64> = att_proofs.iter().filter_map(|pf| {
+                let pm = pf.get("maze_id").or_else(|| pf.get("miner_id"))
+                    .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let psz = pf.get("new_size").map(value_as_i64).unwrap_or(0);
+                if pm.is_empty() || psz <= 0 { None } else { Some((pm, psz)) }
+            }).collect();
+            for (qi, u) in pending_updates.clone().iter().enumerate() {
                 if u.caught_at_nonce.is_none() {
-                    if let Some(&psz) = parent_sizes.get(&u.maze_id.to_ascii_lowercase()) {
-                        if u.new_size > psz {
-                            warn!("[LIVE13540-5] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (parent-size poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
-                            quarantine.push(u.clone());
-                            continue;
-                        }
+                    let maze_key = u.maze_id.to_ascii_lowercase();
+                    let psz = [
+                        parent_sizes.get(&maze_key).copied(),
+                        seq_priors.get(qi).copied(),
+                        self.db.proven_update_size(&u.maze_id, block_id),
+                        proof_priors.get(&maze_key).copied(),
+                    ].into_iter().flatten().max().unwrap_or(MIN_MAZE_SIZE as i64);
+                    if u.new_size > psz {
+                        warn!("[IMPORT13595] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (deterministic-prior poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
+                        quarantine.push(u.clone());
+                        continue;
                     }
                 }
                 let miner_id = &u.miner_id;
@@ -21652,8 +21747,12 @@ impl P2pManager {
         let now = unix_now_f64();
         {
             let last = *self.snapshot_last_attempt.lock();
-            // Python force cooldown is 15s, normal 60s.
-            let cooldown = if force { 15.0 } else { SNAPSHOT_RETRY_COOLDOWN as f64 };
+            // IMPORT13595: force rescue backoff 15/30/60/120s on
+            // consecutive failures (deterministic reject loop).
+            let cooldown = if force {
+                crate::types::snapshot_force_cooldown(
+                    self.snapshot_consec_failures.load(Ordering::Acquire))
+            } else { SNAPSHOT_RETRY_COOLDOWN as f64 };
             if now - last < cooldown {
                 return false;
             }
@@ -27861,14 +27960,14 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "snap-hist-legacy-repair-13539";
+pub const BUILD_MARKER: &str = "import13595-chainprior-catch";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 12] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 13] = [
     "final-takeover-marker-13530",
     "all-causes-union-swap-takeover-13530-13600",
     "leftovers-preserve25-transition13600-13530",
@@ -27881,6 +27980,7 @@ pub const LEGACY_BUILD_MARKERS: [&str; 12] = [
     "loginput-takeover-relax-13540",
     "seed-update-install-exit75-13540",
     "stuck13540-live-hashroot-sign-13541",
+    "snap-hist-legacy-repair-13539",
 ];
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
@@ -28198,6 +28298,72 @@ pub fn eligible_set_ok(height: u64, sealed: &std::collections::HashMap<String, i
     let extra = sealed.keys().filter(|k| !derived.contains_key(*k)).count();
     sealed.len() == derived.len() && missing + extra <= 2
         && sealed.iter().filter(|(k, _)| derived.contains_key(*k)).all(|(k, v)| env(k, v))
+}
+// IMPORT13595: deterministic prior for a nonce-less maze_update.
+// Producer quarantine used parent derived_eligible size, follower
+// verify used only local row / proven walk / snapshot attestation:
+// block13595 sealed nonce-less 13 (chain prior 13), secondary local
+// prior 12 rejected 12->13 without catch, snapshot rescue looped.
+// Prior must include chain-carried derived size + sequence-chained
+// same-block catches (valid_catch = full root/geometry verify passed;
+// cap base+1, shrink old==cur cumulative base-3, mirroring
+// derived_eligible) + attestation proof bound to sealed candidate size.
+pub fn sequence_priors_before_each(updates: &[Value],
+    chain: &std::collections::HashMap<String, i64>,
+    owners: &std::collections::HashMap<String, String>,
+    valid_catch: &std::collections::HashSet<usize>) -> Vec<i64> {
+    let mut state: std::collections::HashMap<(String, String), (i64, i64)> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(updates.len());
+    for (i, u) in updates.iter().enumerate() {
+        let miner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+        let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
+        let key = (miner.to_string(), mid.to_ascii_lowercase());
+        let base = chain.get(&mid.to_ascii_lowercase()).copied().unwrap_or(MIN_MAZE_SIZE as i64);
+        let (b, cur) = *state.entry(key.clone()).or_insert((base, base));
+        out.push(cur);
+        if miner.is_empty() || mid.is_empty()
+            || u.get("seed").and_then(Value::as_str).unwrap_or("").is_empty()
+            || u.get("mazeroot").and_then(Value::as_str).unwrap_or("").is_empty() { continue; }
+        if let Some(owner) = owners.get(&mid.to_ascii_lowercase()) {
+            if miner != owner { continue; }
+        }
+        let sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+        if u.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+            let psz = u.get("parent_size").map(crate::state::value_as_i64).unwrap_or(0);
+            if valid_catch.contains(&i) && psz == cur && sz == cur + 1 && sz <= b + 1 {
+                state.insert(key, (b, sz));
+            }
+        } else {
+            let osz = u.get("old_size").map(crate::state::value_as_i64).unwrap_or(0);
+            if osz == cur && sz <= cur && sz >= b - 3 && sz >= MIN_MAZE_SIZE as i64 {
+                state.insert(key, (b, sz));
+            }
+        }
+    }
+    out
+}
+pub fn sequence_prior_before_last(updates: &[Value],
+    chain: &std::collections::HashMap<String, i64>,
+    owners: &std::collections::HashMap<String, String>,
+    valid_catch: &std::collections::HashSet<usize>) -> std::collections::HashMap<String, i64> {
+    let each = sequence_priors_before_each(updates, chain, owners, valid_catch);
+    let mut out = std::collections::HashMap::new();
+    for (i, u) in updates.iter().enumerate() {
+        let miner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+        if !miner.is_empty() { out.insert(miner.to_string(), each[i]); }
+    }
+    out
+}
+// IMPORT13595: LOG6 actual size needs catch proof, live row alone
+// seals unprovable size; pending sequence shrink from derived counts.
+pub fn actual_size_proven(derived: i64, actual: i64, catch_proof: bool,
+    pending_shrink_old: Option<i64>) -> bool {
+    actual == derived || catch_proof
+        || (actual < derived && pending_shrink_old == Some(derived))
+}
+// IMPORT13595: force snapshot rescue backoff on deterministic reject.
+pub fn snapshot_force_cooldown(consec_failures: usize) -> f64 {
+    (15.0 * (1usize << consec_failures.min(3)) as f64).min(120.0)
 }
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }

@@ -714,6 +714,69 @@ def _eligible_set_ok(height, sealed, derived, own_final=None, proof_final=None):
     return (len(sealed) == len(derived)
             and len(set(derived) - set(sealed)) + len(set(sealed) - set(derived)) <= 2
             and all(_env(k) for k in common))
+def _sequence_priors_before_each(updates, chain, owners=None, valid_catch=None):
+    """IMPORT13595 mirror of Rust sequence_priors_before_each."""
+    owners = owners or {}
+    valid_catch = valid_catch or set()
+    state = {}
+    out = []
+    for i, u in enumerate(updates or []):
+        if not isinstance(u, dict):
+            out.append(MIN_MAZE_SIZE)
+            continue
+        miner = str(u.get("miner_id") or "")
+        mid = str(u.get("maze_id") or "")
+        key = (miner, mid.lower())
+        base = int((chain or {}).get(mid.lower(), MIN_MAZE_SIZE))
+        b, cur = state.get(key, (base, base))
+        state[key] = (b, cur)
+        out.append(cur)
+        if not miner or not mid or not u.get("seed") or not u.get("mazeroot"):
+            continue
+        if owners.get(mid.lower()) and miner != owners[mid.lower()]:
+            continue
+        try:
+            sz = int(u.get("new_size", 0))
+        except Exception:
+            continue
+        if u.get("caught_at_nonce") is not None:
+            try:
+                psz = int(u.get("parent_size", 0))
+            except Exception:
+                continue
+            if i in valid_catch and psz == cur and sz == cur + 1 and sz <= b + 1:
+                state[key] = (b, sz)
+        else:
+            try:
+                osz = int(u.get("old_size", 0))
+            except Exception:
+                continue
+            if osz == cur and sz <= cur and sz >= b - 3 and sz >= MIN_MAZE_SIZE:
+                state[key] = (b, sz)
+    return out
+def _sequence_prior_before_last(updates, chain, owners=None, valid_catch=None):
+    each = _sequence_priors_before_each(updates, chain, owners, valid_catch)
+    out = {}
+    for i, u in enumerate(updates or []):
+        if isinstance(u, dict) and u.get("miner_id"):
+            out[str(u["miner_id"])] = each[i]
+    return out
+def _attestation_proof_prior(block, sealed):
+    """Proof prior only bound to sealed candidate size (IMPORT13595)."""
+    out = {}
+    for pe in ((block or {}).get("attestation_proof") or []):
+        if not isinstance(pe, dict) or pe.get("caught_at_nonce") is None:
+            continue
+        pm = str(pe.get("maze_id") or pe.get("miner_id") or "").lower()
+        sz = _valid_maze_size(pe.get("new_size"))
+        if pm and sz is not None and int((sealed or {}).get(pm, -1)) == int(sz):
+            out[pm] = int(sz)
+    return out
+def _actual_size_proven(derived, actual, catch_proof, pending_shrink_old=None):
+    return (actual == derived or bool(catch_proof)
+            or (actual < derived and pending_shrink_old == derived))
+def _snapshot_force_cooldown(consec_failures):
+    return min(120.0, 15.0 * (1 << min(3, max(0, int(consec_failures)))))
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
 class _GlobalDerivedSize(Exception):
@@ -941,7 +1004,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "snap-hist-legacy-repair-13539"
+BUILD_MARKER = "import13595-chainprior-catch"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
@@ -957,6 +1020,7 @@ LEGACY_BUILD_MARKERS = [
     "loginput-takeover-relax-13540",
     "seed-update-install-exit75-13540",
     "stuck13540-live-hashroot-sign-13541",
+    "snap-hist-legacy-repair-13539",
 ]
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
@@ -30915,6 +30979,8 @@ class PoSWConsensus:
                     candidate_rows = []
                 if _derived:
                     _local = {str(r.get("maze_id", "")).lower(): r for r in candidate_rows}
+                    _pend_proof_set = {(str(_pu.get("maze_id") or "").lower(), _valid_maze_size(_pu.get("new_size"))) for _pu in (self._pending_maze_updates or []) if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is not None}
+                    _pend_shrink_map = {(str(_pu.get("maze_id") or "").lower(), _valid_maze_size(_pu.get("new_size"))): _valid_maze_size(_pu.get("old_size")) for _pu in (self._pending_maze_updates or []) if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is None}
                     _rows = []
                     for _k, (_mid, _sz) in _derived.items():
                         _row = dict(_local.get(_k) or {})
@@ -30922,10 +30988,29 @@ class PoSWConsensus:
                             _dbrow = await self.maze_repo.get_by_maze_id(_mid)
                             _row = dict(_dbrow or {})
                         _row["maze_id"] = _mid
-                        # LOG6-1 actual authoritative transition:
-                        # local/live row size over derived re-entry 6.
+                        # LOG6-1 actual authoritative transition, but
+                        # IMPORT13595: live row alone is NOT proof.
+                        # Actual size needs pending/store catch proof
+                        # for that size, or pending shrink from derived.
                         _actual_sz = int(_row.get("size", 0) or 0)
+                        _actual_proven = False
                         if block_id < TRANSITION_TOLERANCE_END_HEIGHT and _actual_sz > MIN_MAZE_SIZE and _actual_sz <= 255 and _actual_sz != _sz:
+                            _pend_proof = (_k, _actual_sz) in _pend_proof_set
+                            _shrink_old = _pend_shrink_map.get((_k, _actual_sz))
+                            _db_proof = False
+                            if not _pend_proof:
+                                _mpr_log6 = getattr(self.node, "maze_proof_repo", None)
+                                if _mpr_log6 is not None:
+                                    try:
+                                        _pr_log6 = await _mpr_log6.get_for_size(_mid, _actual_sz)
+                                        _pj_log6 = _pr_log6.get("proof_json", "") if isinstance(_pr_log6, dict) else ""
+                                        _rec_log6 = json.loads(_pj_log6) if isinstance(_pj_log6, str) and _pj_log6 else None
+                                        _db_proof = bool(isinstance(_rec_log6, dict) and _rec_log6.get("caught_at_nonce") is not None)
+                                    except Exception:
+                                        _db_proof = False
+                            _actual_proven = _actual_size_proven(
+                                int(_sz), _actual_sz, _pend_proof or _db_proof, _shrink_old)
+                        if _actual_proven:
                             logger.warning(f"[LOG6-1] block {block_id}: candidate {str(_mid)[:16]} derived size {_sz} -> actual {_actual_sz}")
                             _row["size"] = _actual_sz
                         else:
@@ -37696,7 +37781,7 @@ class P2PNode:
                 f"[Sync] Snapshot sync already in progress ({_age:.0f}s, cap {SNAPSHOT_ATTEMPT_TIMEOUT}s) - waiting for the attempt in progress",
                 level="warning" if _age > SNAPSHOT_ATTEMPT_TIMEOUT else "info")
             return False
-        if now - self._snapshot_last_attempt < (15 if force else SNAPSHOT_RETRY_COOLDOWN):
+        if now - self._snapshot_last_attempt < (_snapshot_force_cooldown(getattr(self, "_snapshot_consec_failures", 0)) if force else SNAPSHOT_RETRY_COOLDOWN):
             self._r66_sync_log(
                 "snapshot-cooldown",
                 f"[Sync] Snapshot sync on cooldown ({int(SNAPSHOT_RETRY_COOLDOWN - (now - self._snapshot_last_attempt))}s left) - block sync proceeds meanwhile")
@@ -39113,7 +39198,8 @@ class MicroCoreNode:
         return False
 
     async def _same_block_proven_prior(self, block, miner_id, maze_key,
-                                       needed_size):
+                                       needed_size, chain_sizes=None,
+                                       sealed_sizes=None):
         """PARENT-ROOT-1b: proven prior size from THIS block.
 
         Live block 11192: PC_1EFD's last sealed update is a
@@ -39131,16 +39217,12 @@ class MicroCoreNode:
         None. Bare old_size claims never count."""
         if not isinstance(block, dict):
             return None
-        for _pe in (block.get("attestation_proof") or []):
-            if not isinstance(_pe, dict) or _pe.get("caught_at_nonce") is None:
-                continue
-            _pm = str(_pe.get("maze_id") or "")
-            _pn = str(_pe.get("miner_id") or "")
-            if (_pm and maze_key and _pm.lower() == str(maze_key).lower()) \
-                    or (_pn and _pn == str(miner_id)):
-                _sz = _valid_maze_size(_pe.get("new_size"))
-                if _sz is not None and _sz >= int(needed_size):
-                    return int(_sz)
+        # IMPORT13595: attestation prior only bound to sealed
+        # candidate size (proof loop below validates it in full).
+        _bound = _attestation_proof_prior(block, sealed_sizes or {})
+        _bsz = _bound.get(str(maze_key or "").lower())
+        if _bsz is not None and int(_bsz) >= int(needed_size):
+            return int(_bsz)
         for _u in (block.get("maze_updates") or []):
             if not isinstance(_u, dict) or _u.get("caught_at_nonce") is None:
                 continue
@@ -39148,8 +39230,12 @@ class MicroCoreNode:
                 continue
             _sz = _valid_maze_size(_u.get("new_size"))
             _psz = _valid_maze_size(_u.get("parent_size"))
+            # IMPORT13595: sequence-chained from chain base only,
+            # cap base+1 (derived_eligible mirror); stacked/bogus
+            # catch claims never legitimise a nonce-less size.
+            _base_sz = int((chain_sizes or {}).get(str(maze_key or "").lower(), MIN_MAZE_SIZE))
             if _sz is None or _psz is None or _sz < int(needed_size) \
-                    or _sz != _psz + 1:
+                    or _sz != _psz + 1 or _psz != _base_sz or _sz > _base_sz + 1:
                 continue
             try:
                 _maze = await self.consensus._ensure_maze_cached(
@@ -40821,6 +40907,9 @@ class MicroCoreNode:
                 logger.warning(f"[Verify] Block {block['id']} lottery_draw rank/winner_index unparseable - rejecting")
                 return False
             _ld_draw_ts = int(block.get("ts", 0))
+            _chain_sizes = {}
+            _chain_owners = {}
+            _sealed_sizes = {}
             if int(block.get("id", 0)) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
                 _gpar = ((_branch or {}).get("blocks") or {}).get(int(block.get("id", 0)) - 1) or await self.block_repo.get_by_id(int(block.get("id", 0)) - 1)
                 if not _gpar:
@@ -40829,7 +40918,10 @@ class MicroCoreNode:
                 _gpts = float(_gpar.get('ts') or 0)
                 _ld_draw_ts = _global_draw_ts(_gpts)
                 _derived = {k: v[1] for k, v in _derived_eligible(_gpar, int(block.get('id', 0))).items()}
+                _chain_sizes = dict(_derived)
+                _chain_owners = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in (_gpar.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
                 _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
+                _sealed_sizes = dict(_sealed)
                 # TRANSITION-13345: mixed-build producers sealed live
                 # sizes (= this block's final maze_updates) and no
                 # eligible_count/commitment. IDs must still equal the
@@ -41052,11 +41144,20 @@ class MicroCoreNode:
                 _sv = _snap_att.get(_maze_key, _snap_att.get(str(_maze_key).lower()))
                 if _valid_maze_size(_sv) is not None:
                     _prior_size = max(_prior_size, int(_sv))
+            # IMPORT13595: chain-derived + sequence-chained same-block
+            # + attestation proof bound to sealed candidate size.
+            _chain_prior = _chain_sizes.get(str(_maze_key).lower())
+            if _valid_maze_size(_chain_prior) is not None:
+                _prior_size = max(_prior_size, int(_chain_prior))
+            _proof_prior = _attestation_proof_prior(block, _sealed_sizes).get(str(_maze_key).lower())
+            if _valid_maze_size(_proof_prior) is not None:
+                _prior_size = max(_prior_size, int(_proof_prior))
             if new_size > _prior_size and update.get("caught_at_nonce") is None:
                 # PARENT-ROOT-1b: same-block catch-proven growth
                 # (live 11192 shrink-last 16->15, sealed prior 14).
                 _sb_prior = await self._same_block_proven_prior(
-                    block, mid, _maze_key, new_size)
+                    block, mid, _maze_key, new_size,
+                    chain_sizes=_chain_sizes, sealed_sizes=_sealed_sizes)
                 if _sb_prior is not None:
                     _prior_size = max(_prior_size, int(_sb_prior))
             if new_size > _prior_size and update.get("caught_at_nonce") is None:
