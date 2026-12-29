@@ -3249,6 +3249,27 @@ impl ConsensusEngine {
         self.verify_maze_proof_entry_snap(block_id, entry, label, None)
     }
 
+    pub fn validate_catch_record(&self, entry: &Value, maze_id: &str, miner_id: &str) -> Result<(), String> {
+        // PROOF-INGRESS-1: gossip/snapshot maze fetch only with
+        // unforgeable-shaped proof: exact maze/miner, nonce,
+        // seed+root+parent fields present, regen/root/parent
+        // checks via verify_maze_proof_entry. No bypass.
+        let cmid = entry.get("maze_id").and_then(Value::as_str).unwrap_or("");
+        let cminer = entry.get("miner_id").and_then(Value::as_str).unwrap_or("");
+        if cmid != maze_id || cminer != miner_id {
+            return Err("catch maze/miner mismatch".to_string());
+        }
+        for f in ["seed", "mazeroot", "parent_seed", "parent_mazeroot", "caught_by_direction"] {
+            if entry.get(f).and_then(Value::as_str).unwrap_or("").is_empty() {
+                return Err(format!("catch missing {f}"));
+            }
+        }
+        if !entry.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+            return Err("catch missing caught_at_nonce".to_string());
+        }
+        self.verify_maze_proof_entry(self.height(), entry, "attestation_proof")
+    }
+
     fn verify_maze_proof_entry_snap(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>) -> Result<(), String> {
         let mid = entry
             .get("maze_id")
@@ -3642,7 +3663,8 @@ impl ConsensusEngine {
             // commitment/count (pre-eligible-fields producer) accepted.
             let mut own_final: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
             if block_id < TRANSITION_TOLERANCE_END_HEIGHT {
-                let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                let base: std::collections::HashMap<String, i64> = out.iter().map(|(k, v)| (k.clone(), v.1)).collect();
+    let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
                 if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                     for e in ms {
                         let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
@@ -7391,9 +7413,12 @@ impl ConsensusEngine {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
                         || candidate_ids.contains(miner_id)
                     {
-                        warn!("[SEAL] block {block_id}: candidate pending update invalid, aborting round: {e}");
-                        *self.next_block_time.write() = unix_now_f64() + 5.0;
-                        return Ok(None);
+                        // STUCK-HEIGHT-1: unproven candidate entry
+                        // is poison, quarantine entry-exact + DB
+                        // delete + retry, never abort forever.
+                        warn!("[STUCK-HEIGHT-1] block {block_id}: quarantining invalid candidate pending update for {miner_id}: {e}");
+                        quarantine.insert(miner_id.clone());
+                        continue;
                     }
                     warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
                     quarantine.insert(miner_id.clone());
@@ -7403,6 +7428,11 @@ impl ConsensusEngine {
                 pending_updates.retain(|u| !quarantine.contains(&u.miner_id));
                 self.pending_maze_updates.lock()
                     .retain(|u| !quarantine.contains(&u.miner_id));
+                for qm in &quarantine {
+                    let _ = self.db.delete_pending_maze_update(qm, block_id as i64 - 1);
+                }
+                *self.next_block_time.write() = unix_now_f64() + 1.0;
+                return Ok(None);
             }
             // Drop invalid attestation proofs; R71 size check below
             // decides whether the round can still seal.
@@ -10996,6 +11026,16 @@ impl Database {
             out.push(r.map_err(|e| format!("get_pending_maze_updates_after row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    pub fn delete_pending_maze_update(&self, miner_id: &str, min_block_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM pending_maze_updates WHERE minerid = ?1 AND block_id > ?2",
+            params![miner_id, min_block_id],
+        )
+        .map_err(|e| format!("delete_pending_maze_update failed: {e}"))?;
+        Ok(())
     }
 
     pub fn prune_pending_maze_updates(&self, max_block_id: i64) -> Result<(), String> {
@@ -21739,9 +21779,10 @@ impl P2pManager {
         mrow.node_id = host_id.to_string();
         mrow.block_signing_pub = Some(bsp.to_string());
         let _ = self.db.upsert_miner(&mrow);
-        // FOREIGN-CAP-1: cap gossip-claimed size at catch-proven size.
+        // FOREIGN-CAP-1: cap gossip-claimed size at catch-proven
+        // size from sealed walk, never poisonable proof store.
         {
-            let proven = self.db.get_maze_proof(maze_id).ok().flatten().map(|p| p.new_size).unwrap_or(0);
+            let proven = self.db.proven_update_size(maze_id, self.consensus.height()).unwrap_or(0);
             let cap = proven.max(MIN_MAZE_SIZE as i64);
             if row.size > cap {
                 info!("[FOREIGN-CAP-1] {} claimed size {} capped to proven {}", &miner_id[..miner_id.len().min(16)], row.size, cap);
@@ -21750,22 +21791,12 @@ impl P2pManager {
         }
         let _ = self.db.upsert_maze(&row);
         if let Some(catch_obj) = obj.get("catch").filter(|v| v.is_object()) {
-            if catch_obj.get("caught_at_nonce").is_some() {
-                let cmid = catch_obj
-                    .get("maze_id")
-                    .or_else(|| catch_obj.get("miner_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(maze_id);
-                let csz = catch_obj
-                    .get("new_size")
-                    .map(crate::state::value_as_i64)
-                    .unwrap_or(0);
-                if !cmid.is_empty() && csz > MIN_MAZE_SIZE as i64 {
-                    if let Ok(pj) = serde_json::to_string(catch_obj) {
-                        let _ = self
-                            .db
-                            .upsert_maze_proof(cmid, csz, &pj, self.consensus.height() as i64);
-                    }
+            let csz = catch_obj.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+            if csz > MIN_MAZE_SIZE as i64
+                && self.consensus.validate_catch_record(catch_obj, maze_id, miner_id).is_ok()
+            {
+                if let Ok(pj) = serde_json::to_string(catch_obj) {
+                    let _ = self.db.upsert_maze_proof(maze_id, csz, &pj, self.consensus.height() as i64);
                 }
             }
         }
@@ -21828,30 +21859,22 @@ impl P2pManager {
                         && snap_row.maze_id == local_row.maze_id
                         && snap_row.minerid == local_row.minerid
                     {
-                        let mut merged = snap_row;
-                        merged.lastactiveheight =
-                            merged.lastactiveheight.max(local_row.lastactiveheight);
+                        // PROOF-INGRESS-1: safe cols only, never
+                        // whole-row overwrite size/seed/root.
+                        let mut merged = local_row.clone();
+                        merged.posx = snap_row.posx; merged.posy = snap_row.posy; merged.posz = snap_row.posz;
+                        merged.goalx = snap_row.goalx; merged.goaly = snap_row.goaly; merged.goalz = snap_row.goalz;
+                        merged.movenonce = snap_row.movenonce;
+                        merged.ghostx = snap_row.ghostx; merged.ghosty = snap_row.ghosty; merged.ghostz = snap_row.ghostz;
+                        merged.lastactiveheight = snap_row.lastactiveheight.min(self.consensus.height() as i64).max(local_row.lastactiveheight);
                         let _ = self.db.upsert_maze(&merged);
                         if let Some(catch_obj) = req.get("catch").filter(|v| v.is_object()) {
-                            if catch_obj.get("caught_at_nonce").is_some() {
-                                let cmid = catch_obj
-                                    .get("maze_id")
-                                    .or_else(|| catch_obj.get("miner_id"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(maze_id);
-                                let csz = catch_obj
-                                    .get("new_size")
-                                    .map(crate::state::value_as_i64)
-                                    .unwrap_or(0);
-                                if !cmid.is_empty() && csz > MIN_MAZE_SIZE as i64 {
-                                    if let Ok(pj) = serde_json::to_string(catch_obj) {
-                                        let _ = self.db.upsert_maze_proof(
-                                            cmid,
-                                            csz,
-                                            &pj,
-                                            self.consensus.height() as i64,
-                                        );
-                                    }
+                            let csz = catch_obj.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+                            if csz > MIN_MAZE_SIZE as i64
+                                && self.consensus.validate_catch_record(catch_obj, maze_id, miner_id).is_ok()
+                            {
+                                if let Ok(pj) = serde_json::to_string(catch_obj) {
+                                    let _ = self.db.upsert_maze_proof(maze_id, csz, &pj, self.consensus.height() as i64);
                                 }
                             }
                         }
@@ -26069,6 +26092,8 @@ pub fn apply_state_snapshot(
             "tokens",
             "contract_v2",
             "maze_attestations",
+            "pending_maze_updates",
+            "maze_proofs",
             "minermazes",
             "svf_profiles",
             "svf_epoch_roots",
@@ -27224,9 +27249,17 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
             if let Some(owner) = owners.get(&mid.to_ascii_lowercase()) {
                 if miner != owner { continue; }
             }
-            let mut sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
-            if let Some(prev) = out.get(&mid.to_ascii_lowercase()) {
-                sz = sz.min(prev.1 + 1).max(prev.1 - 3);
+            let sz = u.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
+            // PROOF-CHAIN-1: sequence-chained only (see node.py).
+            let prev_sz = out.get(&mid.to_ascii_lowercase()).map(|p| p.1).unwrap_or(MIN_MAZE_SIZE as i64);
+            let base_sz = base.get(&mid.to_ascii_lowercase()).copied().unwrap_or(MIN_MAZE_SIZE as i64);
+            if u.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+                let psz = u.get("parent_size").map(crate::state::value_as_i64).unwrap_or(0);
+                if psz != prev_sz || sz != prev_sz + 1 || sz > base_sz + 1 { continue; }
+            } else {
+                if sz > prev_sz { continue; }
+                let osz = u.get("old_size").map(crate::state::value_as_i64).unwrap_or(0);
+                if osz != prev_sz || sz < base_sz - 3 { continue; }
             }
             if sz > MIN_MAZE_SIZE as i64 {
                 out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));

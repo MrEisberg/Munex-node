@@ -584,6 +584,7 @@ def _derived_eligible(parent):
             continue
         if _mid and _sz > MIN_MAZE_SIZE:
             out[_mid.lower()] = (_mid, _sz)
+    _base = {k: v[1] for k, v in out.items()}
     _owners = {}
     for _e in (parent.get("maze_state") or []):
         if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid"):
@@ -606,12 +607,30 @@ def _derived_eligible(parent):
         except Exception:
             continue
         _prev = out.get(_mid.lower())
-        if _prev is not None:
-            # One catch grows +1 (FORGE-HARDEN-1); ghost shrink is
-            # bounded per block so one producer cannot exit/shrink
-            # every competitor in a single block.
-            _sz = min(_sz, _prev[1] + 1)
-            _sz = max(_sz, _prev[1] - 3)
+        _prev_sz = _prev[1] if _prev is not None else MIN_MAZE_SIZE
+        # PROOF-CHAIN-1: sequence-chained only. Catch must name
+        # parent_size == prev and grow exactly +1 (unknown maze
+        # 5->6 max, never enters at claimed size); nonce-less
+        # growth never moves size; shrink old_size == prev,
+        # cumulative -3/block from base. Stacked entries cannot
+        # compound beyond base+1 / base-3.
+        _base_sz = _base.get(_mid.lower(), MIN_MAZE_SIZE)
+        if _u.get("caught_at_nonce") is not None:
+            try:
+                _psz = int(_u.get("parent_size", 0))
+            except Exception:
+                continue
+            if _psz != _prev_sz or _sz != _prev_sz + 1 or _sz > _base_sz + 1:
+                continue
+        else:
+            if _sz > _prev_sz:
+                continue
+            try:
+                _osz = int(_u.get("old_size", 0))
+            except Exception:
+                continue
+            if _osz != _prev_sz or _sz < _base_sz - 3:
+                continue
         if _sz > MIN_MAZE_SIZE:
             out[_mid.lower()] = (_mid, _sz)
         else:
@@ -30029,7 +30048,7 @@ class PoSWConsensus:
                 _seed, _sz, int(row.get("walldensityppm", 0) or 0),
                 int(row.get("turbulenceppm", 0) or 0))
             _root = self._calculate_maze_root(_maze)
-            if str(row.get("mazeroot", "") or "") and str(row.get("mazeroot")) != _root:
+            if not str(row.get("mazeroot", "") or "") or str(row.get("mazeroot")) != _root:
                 return False
             _pos = (int(row.get("posx", 0) or 0), int(row.get("posy", 0) or 0), int(row.get("posz", 0) or 0))
             _goal = (int(row.get("goalx", 0) or 0), int(row.get("goaly", 0) or 0), int(row.get("goalz", 0) or 0))
@@ -30063,6 +30082,10 @@ class PoSWConsensus:
             if rec.get("caught_at_nonce") is None:
                 return False
             _seed = str(rec.get("seed", "") or "")
+            if not _seed or not str(rec.get("mazeroot", "") or "") or not str(rec.get("parent_mazeroot", "") or ""):
+                return False
+            if str(rec.get("miner_id", "") or "") != str(miner_id):
+                return False
             if _seed:
                 _maze = await self._ensure_maze_cached(
                     _seed, _new_size, int(rec.get("new_density", 0) or 0),
@@ -31141,14 +31164,37 @@ class PoSWConsensus:
                             if not _r69_superseded:
                                 _r69_pruned_last_shrink = True
                             continue
+                        # STUCK-HEIGHT-1: unproven growth entry is
+                        # poison, never a seal blocker forever.
+                        # Drop it (list+pending+DB), retry round so
+                        # sizes re-resolve from proven state. Verify
+                        # unchanged: unprovable growth never seals.
+                        for _r69_j, _r69_e in enumerate(_r70_pend_snap):
+                            if _r69_e is _u:
+                                del _r70_pend_snap[_r69_j]
+                                break
+                        for _r69_j, _r69_e in enumerate(self._pending_maze_updates or []):
+                            if _r69_e is _u:
+                                del self._pending_maze_updates[_r69_j]
+                                break
+                        try:
+                            await self.node.db.execute_dml(
+                                "DELETE FROM pending_maze_updates WHERE minerid = ? AND block_id > ?",
+                                str(_u.get("miner_id") or _umid), int(block_id) - 1)
+                        except Exception:
+                            try:
+                                await self.node.db.execute_dml(
+                                    "DELETE FROM pending_maze_updates WHERE minerid = $1 AND block_id > $2",
+                                    str(_u.get("miner_id") or _umid), int(block_id) - 1)
+                            except Exception:
+                                pass
                         logger.warning(
-                            f"[BLOCKED-CONSENSUS] block {block_id} growth for maze {_umid[:16]} "
-                            f"to size {_ns} has no catch record in maze_proofs — "
-                            f"cannot carry the proof; seal skipped"
+                            f"[STUCK-HEIGHT-1] block {block_id} dropped unproven "
+                            f"growth for maze {_umid[:16]} to size {_ns} "
+                            f"(no catch record) -- retrying round"
                         )
-                        self._heal_note_failure(block_id, None, "growth proof missing")
-                        self.node._next_block_time = time.time() + 5.0
-                        return False
+                        _r69_pruned_last_shrink = True
+                        continue
                     for _fk in ("caught_at_nonce", "caught_by_direction",
                                 "parent_seed", "parent_size", "parent_density",
                                 "parent_turbulence", "parent_mazeroot",
@@ -36489,6 +36535,8 @@ class P2PNode:
                 for addr, c in convs.items():
                     await db.execute_dml(_ins("contract_v2", ["address", "owner", "bytecode", "abi", "created_at", "tx_hash", "storage_root", "code_hash"]), addr, c.get("owner", ""), "", "{}", now, "", "", c.get("code_hash", ""))
                 await db.execute_dml("DELETE FROM maze_attestations")
+                await db.execute_dml("DELETE FROM pending_maze_updates")
+                await db.execute_dml("DELETE FROM maze_proofs")
                 for mid, a in mazeatts.items():
                     await db.execute_dml(_ins("maze_attestations", ["maze_id", "last_size", "last_block", "last_block_hash", "pubkey"]), mid, int(a.get("last_size", 5)), int(a.get("last_block", 0)), a.get("last_block_hash", ""), a.get("pubkey", ""))
                 # SYNC-SLOW-1: snapshot maze rows carry no
