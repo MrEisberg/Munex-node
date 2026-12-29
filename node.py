@@ -30564,10 +30564,21 @@ class PoSWConsensus:
             _r50_foreign_winner = bool(
                 _r50_host_peer is not None and winner_miner_id
                 and winner_miner_id not in self.node.miner_websockets)
+            _log_relook_broadcast = False
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
-                logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
-                self.node._next_block_time = time.time() + 5.0
-                return False
+                # LOG-RELOOK-1: Python missed the Rust STALE-TIP-FIX2
+                # stale-parent exception and deferred forever when the
+                # winner's host REG never arrived. Parent >600s: stage
+                # and broadcast MSG_SIGN_REQ to all peers; only the
+                # host can return the winner signature. Verify
+                # unchanged, no takeover.
+                if winner_miner_id and (now - prev_ts) > 600:
+                    _log_relook_broadcast = True
+                    logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
+                else:
+                    logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
+                    self.node._next_block_time = time.time() + 5.0
+                    return False
             if (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # R48-FIX5-1: resolve every candidate's miner once, then
                 # read the recent-winner window (last 20 blocks) a single
@@ -30762,7 +30773,13 @@ class PoSWConsensus:
                     _r70_pend_snap = [
                         _ss4_u for _ss4_u in _r70_pend_snap
                         if not (isinstance(_ss4_u, dict)
-                                and str(_ss4_u.get("maze_id") or _ss4_u.get("miner_id") or "") in _ss4_defer)]
+                                and str(_ss4_u.get("maze_id") or _ss4_u.get("miner_id") or "") in _ss4_defer)
+                        # LOG-RELOOK-2: never defer the sequence-chained
+                        # 5->6 derived-entry step (see node.rs).
+                        or (isinstance(_ss4_u, dict)
+                            and _ss4_u.get("caught_at_nonce") is not None
+                            and int(_ss4_u.get("parent_size", _ss4_u.get("old_size", 0)) or 0) == MIN_MAZE_SIZE
+                            and int(_ss4_u.get("new_size", 0) or 0) == MIN_MAZE_SIZE + 1)]
                     logger.warning(
                         f"[SEAL-STALL-4] block {block_id}: deferred "
                         f"{_ss4_before - len(_r70_pend_snap)} pending update(s) for "
@@ -31089,7 +31106,7 @@ class PoSWConsensus:
                     and _valid_maze_size(_e.get("new_size")) == _r51_win_sz
                     and _e.get("caught_at_nonce") is not None
                     for _e in (_att_proof or [])))
-            if _r50_foreign_winner and int(maze_attestation.get("size", 0) or 0) > MIN_MAZE_SIZE and not _r51_win_proof:
+            if (_r50_foreign_winner or _log_relook_broadcast) and int(maze_attestation.get("size", 0) or 0) > MIN_MAZE_SIZE and not _r51_win_proof:
                 logger.warning(
                     f"[R50-SEAL-GUARD-1] block {block_id} foreign winner {winner_miner_id[:16]} size {maze_attestation.get('size')} has no catch proof on this node -- deferring seal"
                 )
@@ -31444,7 +31461,7 @@ class PoSWConsensus:
                 # _R50RelayTimeoutError). A failed enqueue is a
                 # delivery failure, exactly like a dead local
                 # socket: no slash, redraw.
-                if _r50_foreign_winner:
+                if _r50_foreign_winner or _log_relook_broadcast:
                     _r48_delivered = await self.node._r50_send_sign_req(
                         _r50_host_peer, winner_miner_id, unsigned_block,
                         [tx['tx_hash'] for tx in executed_txs],
@@ -31503,7 +31520,7 @@ class PoSWConsensus:
                         signed_block = await asyncio.wait_for(asyncio.shield(future), timeout=min(2.0, _ss3_left))
                         break
                     except asyncio.TimeoutError:
-                        if _r50_foreign_winner:
+                        if _r50_foreign_winner or _log_relook_broadcast:
                             continue
                         _ss3_cur_ws = self.node.miner_websockets.get(winner_miner_id)
                         if _ss3_cur_ws is not None and _ss3_cur_ws is not _r49_send_ws:
@@ -31545,7 +31562,7 @@ class PoSWConsensus:
                 # of these probes -- that case can still slash (known
                 # fix-6 limitation), exactly as before.
                 _r49_dead_reason = ""
-                if _r50_foreign_winner:
+                if _r50_foreign_winner or _log_relook_broadcast:
                     # R50-LOTTERY-1: a relayed delivery has no local
                     # socket, so the dead-socket probes below would
                     # always fire. The host's assessment decides: a
@@ -44273,15 +44290,22 @@ class MicroCoreNode:
         its absence at the 60 s timeout, decides delivery). False
         only when the peer is gone/banned before the send."""
         try:
-            if peer is None or getattr(peer, "banned", False):
-                return False
-            if getattr(peer, "address", None) not in self.p2p.peers:
-                return False
-            await self.p2p._send_message(peer, MSG_SIGN_REQ, json.dumps({
+            _payload = json.dumps({
                 "miner_id": miner_id, "block_id": block_id,
                 "block": block, "pending_txs": pending_txs,
                 "prev_hash": prev_hash,
-            }, default=str).encode())
+            }, default=str).encode()
+            if peer is None:
+                # LOG-RELOOK-1 broadcast: host unknown, ask all peers.
+                if not self.p2p.peers:
+                    return False
+                await self.p2p.broadcast_message(MSG_SIGN_REQ, _payload)
+                return True
+            if getattr(peer, "banned", False):
+                return False
+            if getattr(peer, "address", None) not in self.p2p.peers:
+                return False
+            await self.p2p._send_message(peer, MSG_SIGN_REQ, _payload)
             return True
         except Exception:
             return False
@@ -44430,6 +44454,10 @@ class MicroCoreNode:
                     logger.info(f"[WS] Late relayed block_signed from {_mid[:16]} forgave pending signing_refusal slash (block {_bid})")
             return
         _err = str(resp.get("error") or "relay failed")
+        if _err == "miner not connected here":
+            # LOG-RELOOK-1: broadcast relay - non-host peers reply
+            # this; only the host's signed_block/error decides.
+            return
         _dfail = bool(resp.get("delivery_failed"))
         if _fut is not None and not _fut.done():
             if _dfail:

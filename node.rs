@@ -7396,6 +7396,19 @@ impl ConsensusEngine {
             }
             all.into_iter().enumerate()
                 .filter(|(i, u)| {
+                    // LOG-RELOOK-2: derived re-entry. A non-candidate
+                    // maze enters derived_eligible only via a sealed
+                    // sequence-chained 5->6 catch in the parent block.
+                    // Keeping only its last pending step (parent_size
+                    // >>5 after hours stuck) or deferring it as an
+                    // offline giant >30 destroys that entry forever:
+                    // derived set collapses to the parent sealed set
+                    // and 69 live miners never re-enter. Always seal
+                    // the 5->6 entry step; derived caps it at 6.
+                    let psz = u.extra.get("parent_size").map(|v| crate::state::value_as_i64(v)).unwrap_or(u.old_size);
+                    if u.caught_at_nonce.is_some() && psz == MIN_MAZE_SIZE as i64 && u.new_size == MIN_MAZE_SIZE as i64 + 1 {
+                        return true;
+                    }
                     let k = if !u.maze_id.is_empty() { &u.maze_id } else { &u.miner_id };
                     if defer.contains(k) { return false; }
                     candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
@@ -7494,8 +7507,16 @@ impl ConsensusEngine {
                     .retain(|u| !quarantine.contains(u));
                 let mut qminers: HashSet<String> = HashSet::new();
                 for qu in &quarantine { qminers.insert(qu.miner_id.clone()); }
+                // LOG-RELOOK-3: DB pending PK is (block_id,minerid),
+                // one row per miner; deleting by miner wiped the
+                // valid last entry's only restart copy too. Only
+                // delete when no valid queued entry for that miner
+                // remains.
                 for qm in &qminers {
-                    let _ = self.db.delete_pending_maze_update(qm, block_id as i64 - 1);
+                    let remains = self.pending_maze_updates.lock().iter().any(|u| &u.miner_id == qm);
+                    if !remains {
+                        let _ = self.db.delete_pending_maze_update(qm, block_id as i64 - 1);
+                    }
                 }
                 warn!("[STALE-TIP-FIX3] block {block_id}: quarantined {} invalid pending entries, continuing seal round", quarantine.len());
             }
@@ -18960,14 +18981,26 @@ impl P2pManager {
     }
 
     pub fn send_foreign_sign_req(&self, miner_id: &str, payload: Vec<u8>) -> bool {
-        let Some(host) = self.foreign_miners.read().get(miner_id).map(|r| r.host_node_id.clone()) else {
+        // LOG-RELOOK-1: derived winner may be hosted on a connected
+        // peer whose MSG_MAZE_REG never reached us (dedup/cap/restart),
+        // so foreign_miners has no host and the old code returned
+        // false forever at the rank cap. Broadcast the sign request:
+        // only the host has the miner connected and replies with a
+        // signed block; handle_sign_resp ignores error replies.
+        // Verify unchanged (winner signature still required).
+        let host = self.foreign_miners.read().get(miner_id).map(|r| r.host_node_id.clone());
+        if let Some(host) = host {
+            let peers = self.peers.read();
+            if let Some(peer) = peers.values().find(|p| p.node_id.eq_ignore_ascii_case(&host)) {
+                return self.send_message(peer, MSG_SIGN_REQ, payload);
+            }
+        }
+        if self.peer_count() == 0 {
             return false;
-        };
-        let peers = self.peers.read();
-        let Some(peer) = peers.values().find(|p| p.node_id.eq_ignore_ascii_case(&host)) else {
-            return false;
-        };
-        self.send_message(peer, MSG_SIGN_REQ, payload)
+        }
+        warn!("[LOG-RELOOK-1] sign relay host unknown for {miner_id} - broadcasting MSG_SIGN_REQ to {} peers", self.peer_count());
+        self.broadcast_message(MSG_SIGN_REQ, payload, None);
+        true
     }
 
     /// Highest known peer height (real reported height across connected peers,
@@ -34245,6 +34278,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if !sent {
                         prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
+                        // LOG-RELOOK-4: no backoff here reprepared the
+                        // same rank-cap candidate every 500ms (full
+                        // pending validation + snapshot) forever.
+                        warn!("[LOG-RELOOK-4] block #{} winner {} unreachable local+relay - backing off 5s", cand.block_id, cand.winner_miner_id);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
                     }
 
