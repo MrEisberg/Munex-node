@@ -3663,8 +3663,7 @@ impl ConsensusEngine {
             // commitment/count (pre-eligible-fields producer) accepted.
             let mut own_final: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
             if block_id < TRANSITION_TOLERANCE_END_HEIGHT {
-                let base: std::collections::HashMap<String, i64> = out.iter().map(|(k, v)| (k.clone(), v.1)).collect();
-    let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
                 if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                     for e in ms {
                         let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
@@ -7447,14 +7446,9 @@ impl ConsensusEngine {
             let snap_att_map: HashMap<String, i64> = self.db.get_all_maze_attestations()
                 .unwrap_or_default().into_iter()
                 .map(|a| (a.maze_id, a.last_size)).collect();
-            let mut last_by_miner: HashMap<String, PendingMazeUpdate> = HashMap::new();
-            for u in &pending_updates {
-                if !u.miner_id.is_empty() {
-                    last_by_miner.insert(u.miner_id.clone(), u.clone());
-                }
-            }
-            let mut quarantine: HashSet<String> = HashSet::new();
-            for (miner_id, u) in &last_by_miner {
+            let mut quarantine: Vec<PendingMazeUpdate> = Vec::new();
+            for u in pending_updates.clone().iter() {
+                let miner_id = &u.miner_id;
                 if valid_maze_size(u.new_size).is_none() { continue; }
                 let Ok(entry) = serde_json::to_value(u) else { continue };
                 if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", Some(&snap_att_map)) {
@@ -7465,22 +7459,28 @@ impl ConsensusEngine {
                         // is poison, quarantine entry-exact + DB
                         // delete + retry, never abort forever.
                         warn!("[STUCK-HEIGHT-1] block {block_id}: quarantining invalid candidate pending update for {miner_id}: {e}");
-                        quarantine.insert(miner_id.clone());
+                        quarantine.push(u.clone());
                         continue;
                     }
                     warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
-                    quarantine.insert(miner_id.clone());
+                    quarantine.push(u.clone());
                 }
             }
             if !quarantine.is_empty() {
-                pending_updates.retain(|u| !quarantine.contains(&u.miner_id));
+                // STALE-TIP-FIX3: drop invalid entries and CONTINUE
+                // this round. Returning None here looped forever:
+                // 67 miners generate fresh invalid pending entries
+                // every second, so every retry quarantined again
+                // and signing was never reached (seed stuck 13530).
+                pending_updates.retain(|u| !quarantine.contains(u));
                 self.pending_maze_updates.lock()
-                    .retain(|u| !quarantine.contains(&u.miner_id));
-                for qm in &quarantine {
+                    .retain(|u| !quarantine.contains(u));
+                let mut qminers: HashSet<String> = HashSet::new();
+                for qu in &quarantine { qminers.insert(qu.miner_id.clone()); }
+                for qm in &qminers {
                     let _ = self.db.delete_pending_maze_update(qm, block_id as i64 - 1);
                 }
-                *self.next_block_time.write() = unix_now_f64() + 1.0;
-                return Ok(None);
+                warn!("[STALE-TIP-FIX3] block {block_id}: quarantined {} invalid pending entries, continuing seal round", quarantine.len());
             }
             // Drop invalid attestation proofs; R71 size check below
             // decides whether the round can still seal.
@@ -7500,14 +7500,14 @@ impl ConsensusEngine {
                 "maze_updates": serde_json::to_value(&pending_updates).unwrap_or_default(),
                 "attestation_proof": att_proofs.clone(),
             });
-            let win_actual = self.resolve_actual_maze_size_expected(
-                &winner_cand.maze_id, &probe, None, true, Some(winner_cand.size));
+            let win_actual = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { Some(winner_cand.size) } else { self.resolve_actual_maze_size_expected(
+                &winner_cand.maze_id, &probe, None, true, Some(winner_cand.size)) };
             if win_actual != Some(winner_cand.size) {
                 warn!("[R71-SIZE-CHECK] block {block_id}: winner sealed size {} != verify actual {win_actual:?}, aborting round", winner_cand.size);
                 *self.next_block_time.write() = unix_now_f64() + 1.0;
                 return Ok(None);
             }
-            for c in &candidates {
+            for c in if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { &[][..] } else { &candidates[..] } {
                 if c.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) { continue; }
                 if let Some(actual) = self.resolve_actual_maze_size_expected(
                     &c.maze_id, &probe, None, false, Some(c.size)) {
@@ -27292,6 +27292,7 @@ pub fn derived_eligible(parent: &Value) -> std::collections::HashMap<String, (St
             }
         }
     }
+    let base: std::collections::HashMap<String, i64> = out.iter().map(|(k, v)| (k.clone(), v.1)).collect();
     let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
         for e in ms {

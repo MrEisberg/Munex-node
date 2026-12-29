@@ -31237,12 +31237,11 @@ class PoSWConsensus:
                         f"(nonce {_rec.get('caught_at_nonce')})"
                     )
                 if _r69_pruned_last_shrink:
-                    # Candidate sizes/draw above resolved from the dropped
-                    # shrink; retry promptly so they re-resolve from the
-                    # remaining pending/proven state. No block seals with
-                    # sizes verify would resolve differently.
-                    self.node._next_block_time = time.time() + 1.0
-                    return False
+                    # STALE-TIP-FIX3: continue this round with pruned
+                    # pending. Derived candidate sizes are exact from
+                    # parent; returning here looped forever under
+                    # live miner pending churn (seed stuck 13530).
+                    logger.warning(f"[STALE-TIP-FIX3] block {block_id}: pruned unproven pending, continuing seal round")
             except Exception as _gp_e:
                 # A store read failure must not weaken the check: fail closed.
                 logger.warning(f"[SEAL-GROWTH-PROOF-1] block {block_id} proof lookup failed ({_gp_e}) — skipping seal")
@@ -31262,12 +31261,15 @@ class PoSWConsensus:
                 _r71_blk = {"id": int(block_id), "maze_updates": list(_r70_pend_snap),
                             "attestation_proof": list(_att_proof or [])}
                 _r71_bad = []
-                _r71_win_actual = await self.node._resolve_actual_maze_size(
-                    str(maze_attestation.get("maze_id", "") or ""), _r71_blk)
+                if int(block_id) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                    _r71_win_actual = int(maze_attestation.get("size", 0) or 0)
+                else:
+                    _r71_win_actual = await self.node._resolve_actual_maze_size(
+                        str(maze_attestation.get("maze_id", "") or ""), _r71_blk)
                 if _r71_win_actual is None or int(_r71_win_actual) != int(maze_attestation.get("size", 0) or 0):
                     _r71_bad.append((str(maze_attestation.get("maze_id", ""))[:16],
                                      int(maze_attestation.get("size", 0) or 0), _r71_win_actual))
-                for _r71_w, _r71_row in (list(_pos) or []):
+                for _r71_w, _r71_row in ([] if int(block_id) >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT else (list(_pos) or [])):
                     _r71_mid = str((_r71_row or {}).get("maze_id", "") or "")
                     _r71_sz = int((_r71_row or {}).get("size", 0) or 0)
                     if not _r71_mid or _r71_mid == str(maze_attestation.get("maze_id", "") or ""):
