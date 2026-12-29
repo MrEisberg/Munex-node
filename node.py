@@ -603,6 +603,13 @@ GLOBAL_RANK_SLOT_SEC = 300
 # rank slots; takeover cannot invent a candidate or inflate size.
 STALE_TAKEOVER_ACTIVATION_HEIGHT = 13530
 STALE_TAKEOVER_SEC = 3600
+# CANDIDATE13540 signing takeover (see node.rs): activation
+# >=13540 takeover winner_index!=rank at ts>=parent+900;
+# 13530..13539 keep 3600 exact. All update, mixed fork.
+SIGNING_TAKEOVER_ACTIVATION_HEIGHT = 13540
+SIGNING_TAKEOVER_SEC = 900
+def _stale_takeover_threshold(height):
+    return SIGNING_TAKEOVER_SEC if int(height) >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT else STALE_TAKEOVER_SEC
 # HEIGHT13539-FUTURE-PARENT (consensus, coordinated activation
 # height>=13540, all update, mixed builds fork): tip 13539 gate
 # waiting_next_block_time for 22min+. Root: takeover/issue5 stamps
@@ -674,7 +681,7 @@ def _global_rank(ts, parent_ts, n, height=0):
         return _raw % n
     return min(n - 1, _raw)
 def _stale_takeover_ok(height, ts, parent_ts):
-    return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + STALE_TAKEOVER_SEC
+    return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + _stale_takeover_threshold(height)
 def _stale_takeover_ts_ok(height, ts, parent_ts):
     # ALL-CAUSES-3: median clamp M+7200 can sit below parent+3600
     # (median far behind a stale parent), making a takeover ts
@@ -935,7 +942,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "stuck13540-build-enforce-13541"
+BUILD_MARKER = "candidate-prepared-signing-13540"
 # STUCK13540 build identity (see header): commit stamped by the
 # auto-update script via MUNEX_BUILD_COMMIT; age from this file's
 # mtime so an old node.py restarted by auto-update looks old in
@@ -30972,8 +30979,8 @@ class PoSWConsensus:
                     return (False, f"live_size_{_lsz}_over_255", None)
                 return (True, "ok", _live)
             _ac_stale = (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
-                         and (now - prev_ts) > STALE_TAKEOVER_SEC
-                         and float(_stamped_ts) >= float(prev_ts) + STALE_TAKEOVER_SEC)
+                         and (now - prev_ts) > _stale_takeover_threshold(block_id)
+                         and float(_stamped_ts) >= float(prev_ts) + _stale_takeover_threshold(block_id))
             _ac_winner_dead = False
             if _ac_stale and not _r50_foreign_winner:
                 if winner_miner_id and winner_miner_id in self.node.miner_websockets:
@@ -31070,6 +31077,18 @@ class PoSWConsensus:
                 if not _ac_taken:
                     self._set_gate(f"no_hosted_derived_{block_id}")
                     logger.warning(f"[ALL-CAUSES-1] block {block_id}: stale parent age {now-prev_ts:.0f}s, no valid hosted derived/swap candidate (hosted={len(self.node.miner_websockets)} derived={len(passing)}) - deferring/broadcast path")
+            # CANDIDATE13540 cooldown wait (see node.rs): winner in
+            # signing-failure cooldown, takeover not yet allowed:
+            # bounded 30s wait, no reprepare loop.
+            if block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
+                _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
+                _tk_left = (float(prev_ts) + _stale_takeover_threshold(block_id)) - now
+                if _cd_left > 0 and _tk_left > 0:
+                    _wait = max(1.0, min(_cd_left, _tk_left, 30.0))
+                    logger.warning(f"[CANDIDATE13540] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, takeover in {_tk_left:.0f}s - waiting {_wait:.0f}s")
+                    self._set_gate(f"signing_cooldown_{block_id}_wait{_wait:.0f}s_takeover_in{_tk_left:.0f}s")
+                    self.node._next_block_time = time.time() + _wait
+                    return False
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # LOG-RELOOK-1: Python missed the Rust STALE-TIP-FIX2
                 # stale-parent exception and deferred forever when the
@@ -31945,6 +31964,8 @@ class PoSWConsensus:
             self._seal_priority_on(winner_miner_id)
             self._produce_stage = "signing"
             self._produce_stage_at = time.monotonic()
+            if "takeover" not in str(getattr(self.node, "_producer_gate", "")) and "swap" not in str(getattr(self.node, "_producer_gate", "")):
+                self._set_gate(f"candidate_prepared_{block_id}_winner{winner_miner_id[:16]}_rank{rank}")
             logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
             try:
                 future = asyncio.get_event_loop().create_future()
@@ -32016,7 +32037,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + (5 if (_lottery_draw or {}).get("takeover") else (10 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 20))  # LOG6-4 no 30/60s stall, next hosted same round via cooldown redraw
+                _ss3_deadline = time.monotonic() + 5  # CANDIDATE13540 5s every candidate, cooldown redraw -> takeover at parent+900
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -32106,6 +32127,7 @@ class PoSWConsensus:
                     logger.warning(f"[R49-FIX4B] Miner {winner_miner_id[:16]} timed out producing block {block_id} -- delivery channel died during the wait ({_r49_dead_reason}); holding for a late signature, no refusal slash at redraw")
                 else:
                     logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
+                self._set_gate(f"signing_timeout_{block_id}_winner{winner_miner_id[:16]}")
                 self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
                 # LOG6-4: redraw immediately, next hosted candidate.

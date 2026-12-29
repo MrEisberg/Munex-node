@@ -709,7 +709,7 @@ pub fn is_loopback_bind_value(value: &str) -> bool {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ctn_rust",
-    version = "64.3-PoSW+stuck13540-build-enforce-13541",
+    version = "64.3-PoSW+candidate-prepared-signing-13540",
     about = "Chlamydomonas The Node - Full-Rust Munex 64.3-PoSW Full Node and Seed Node"
 )]
 
@@ -2197,7 +2197,7 @@ use crate::types::{
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
-    stale_takeover_ok, stale_takeover_ts_ok, eligible_set_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC,
+    stale_takeover_ok, stale_takeover_ts_ok, eligible_set_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC, SIGNING_TAKEOVER_ACTIVATION_HEIGHT,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -7524,8 +7524,8 @@ impl ConsensusEngine {
         // trigger, transition swap construction <13600.
         {
             let ac_stale = block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
-                && now - parent_ts0 > STALE_TAKEOVER_SEC
-                && stamped_ts >= parent_ts + STALE_TAKEOVER_SEC;
+                && now - parent_ts0 > crate::types::stale_takeover_threshold(block_id)
+                && stamped_ts >= parent_ts + crate::types::stale_takeover_threshold(block_id);
             let winner_minerid0 = rows_by_maze.get(&winner_cand.maze_id).map(|r| r.minerid.clone())
                 .or_else(|| self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
                     .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
@@ -7623,6 +7623,23 @@ impl ConsensusEngine {
                     self.note_producer_gate(&format!("no_hosted_derived_{block_id}"));
                     warn!("[ALL-CAUSES-1] block {block_id}: stale parent age {:.0}s, no valid hosted derived/swap candidate (hosted={} derived={})", now - parent_ts0, active_miner_ids.len(), order.len());
                 }
+            }
+        }
+        // CANDIDATE13540: draw winner in signing-failure cooldown
+        // and takeover not yet allowed (<parent+900): do not
+        // reprepare the same candidate every 10s. Wait bounded
+        // 30s (rank slot / cooldown expiry / takeover threshold
+        // rechecked next round), gate names the wait.
+        if block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT {
+            let _cd_mid = rows_by_maze.get(&winner_cand.maze_id).map(|r| r.minerid.clone()).unwrap_or_default();
+            let _cd_left = if _cd_mid.is_empty() { 0.0 } else { self.takeover_cooldown_left(&_cd_mid, now) };
+            let _tk_left = (parent_ts0 + crate::types::stale_takeover_threshold(block_id)) - now;
+            if _cd_left > 0.0 && _tk_left > 0.0 && winner_index == rank {
+                let _wait = _cd_left.min(_tk_left).min(30.0).max(1.0);
+                warn!("[CANDIDATE13540] block {block_id}: winner {} signing cooldown {:.0}s, takeover in {:.0}s - waiting {:.0}s, no reprepare loop", &_cd_mid[.._cd_mid.len().min(16)], _cd_left, _tk_left, _wait);
+                self.note_producer_gate(&format!("signing_cooldown_{block_id}_wait{_wait:.0}s_takeover_in{_tk_left:.0}s"));
+                *self.next_block_time.write() = now + _wait;
+                return Ok(None);
             }
         }
         // STALE-TIP-FIX2: no-local-row winner: resolve minerid from
@@ -8143,7 +8160,7 @@ impl ConsensusEngine {
 
         *self.seal_priority_until.write() = now + 30.0;
         if !self.producer_gate().contains("takeover") && !self.producer_gate().contains("swap") {
-            self.note_producer_gate(&format!("candidate_prepared_{block_id}"));
+            self.note_producer_gate(&format!("candidate_prepared_{block_id}_winner{}_rank{rank}_idx{winner_index}", &winner_miner.miner_id[..winner_miner.miner_id.len().min(16)]));
         }
         Ok(Some(SealCandidate {
             block_id,
@@ -27641,7 +27658,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "stuck13540-build-enforce-13541";
+pub const BUILD_MARKER: &str = "candidate-prepared-signing-13540";
 // STUCK13540 build identity: commit/time are stamped by the exact
 // auto-update script in the file header (MUNEX_BUILD_COMMIT /
 // MUNEX_BUILD_TIME at cargo build time). Without them build_age
@@ -27833,6 +27850,19 @@ pub const GLOBAL_RANK_SLOT_SEC: f64 = 300.0;
 // then, winner in exact all-eligible derived set, proof unchanged.
 pub const STALE_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13530;
 pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
+// CANDIDATE13540 signing takeover: live 13540 gate cycled
+// candidate_prepared_13540 -> signing_timeout (parent13539 age
+// ~1720s, rank5): draw winner hosted but never signs, cooldown
+// only applied inside stale takeover, takeover banned until
+// parent+3600, same winner reprepared every 10s for a whole
+// 300s rank slot. Activation >=13540: takeover winner_index!=rank
+// allowed at ts>=parent+900 (3 rank slots); 13530..13539 keep
+// 3600 exact. All update, mixed builds fork on takeover blocks.
+pub const SIGNING_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13540;
+pub const SIGNING_TAKEOVER_SEC: f64 = 900.0;
+pub fn stale_takeover_threshold(height: u64) -> f64 {
+    if height >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT { SIGNING_TAKEOVER_SEC } else { STALE_TAKEOVER_SEC }
+}
 // HEIGHT13539-FUTURE-PARENT (see node.py): activation >=13540,
 // parent_ts > now+555 (spacing minimum beyond now+600 skew) only,
 // verify accepts clock-reset median-7200<=T<=now+600, T<parent_ts;
@@ -27859,7 +27889,7 @@ pub fn clamp_next_block_time(now: f64, candidate: f64) -> f64 {
     candidate.max(now).min(now + BLOCK_TIME as f64)
 }
 pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
-    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + STALE_TAKEOVER_SEC
+    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + stale_takeover_threshold(height)
 }
 pub fn stale_takeover_ts_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
     // ALL-CAUSES-3 + LOG5: peer chain 13530-13536 sealed hours after
@@ -34904,7 +34934,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if !sent {
                         prod_consensus.note_takeover_failure(&cand.winner_miner_id);
-                        prod_consensus.note_producer_gate("winner_unreachable");
+                        prod_consensus.note_producer_gate(&format!("winner_unreachable_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
                         prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
                         // LOG-RELOOK-4: no backoff here reprepared the
                         // same rank-cap candidate every 500ms (full
@@ -34918,15 +34948,17 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     // same round, no 30s stall (mcx__6: 5x30s).
                     // Takeover candidate 5s, normal 10s; cooldown
                     // excludes timed-out winner, reprepare picks next.
-                    let _sign_secs = if cand.unsigned_block.get("lottery_draw")
-                        .and_then(|l| l.get("takeover")).and_then(|v| v.as_bool()).unwrap_or(false) { 5 } else { 10 };
+                    // CANDIDATE13540: 5s every candidate (was 10s
+                    // normal); timeout -> cooldown -> takeover
+                    // next hosted at parent+900, redraw same round.
+                    let _sign_secs = 5;
                     let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
                     let signed_block = match signed_msg {
                         Ok(Ok(v)) => v,
                         _ => {
                             prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
                             prod_consensus.note_takeover_failure(&cand.winner_miner_id);
-                            prod_consensus.note_producer_gate("signing_timeout");
+                            prod_consensus.note_producer_gate(&format!("signing_timeout_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
                             prod_health.record_sign_timeout();
                             warn!(
                                 "[SEAL] signing timed out for block #{} winner={}",
