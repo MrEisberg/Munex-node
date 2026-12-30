@@ -601,50 +601,107 @@ STALE_TAKEOVER_SEC = 3600
 # 13530..13539 keep 3600 exact. All update, mixed fork.
 SIGNING_TAKEOVER_ACTIVATION_HEIGHT = 13540
 SIGNING_TAKEOVER_SEC = 900
-# ISSUE6 (see node.rs): consensus timing, activation 13700:
-# rank slot 300->60s, takeover parent+900 -> parent+240.
-# Before activation exact old timing. All update before 13700.
-ISSUE6_ACTIVATION_HEIGHT = 13700
-ISSUE6_RANK_SLOT_SEC = 60
-ISSUE6_TAKEOVER_SEC = 240
-# NO-ISOLATED-1 (see node.rs): deterministic chain-carried liveness.
-# Candidate la/wp/mn, signed-move refresh sealed in maze_refresh,
-# expiry 128 blocks from activation 14000, takeover abolished from
-# activation (winner_index == rank). Weight/draw unchanged.
-# EXPIRY-IMMEDIATE (Xaver 2026-12-30 16:39 SGT placeholder:
-# push expiry now, do not draw/count offline tickets, before
-# multi-node sealing fixes): activation 13712 (immediate on
-# install; live ~13702 at order), expiry 16 blocks, rank slot
-# 15s from activation, takeover abolished, outdated peer build
-# kicked at handshake (rejoin after update; miners unaffected).
-# Transition: la floor = activation, live refresh window
-# activation..activation+16, dead drop at activation+17.
-NO_ISOLATED_ACTIVATION_HEIGHT = 13712
-LIVE_EXPIRY_BLOCKS = 16
-EXPIRY_RANK_SLOT_SEC = 15
-MAX_MAZE_REFRESH = 128
-# URGENT-STALL13758 sign fail-fast (ported from combined-14000):
-# broadcast/host-unknown relay 5s, host-known relay 10s, local
-# hosted 10s. Producer policy only; verify/rank unchanged. (Base
-# was a flat 5s for every candidate.)
+# IMMEDIATE-ON-INSTALL, HISTORICAL GATE 13712 (Xaver
+# 2026-12-30: "why must u always have activation heights, I WANT
+# IMMEDIATE" + "i want 50s"). Gate/expiry match the pushed
+# expiry-immediate-rank15 placeholder (main c126e3b0, activation
+# 13712, expiry 16, dead drop 13729) this build stacks on;
+# mutation is immediate on install, marker differs so seed
+# updates and build gate kicks placeholder peers. Install
+# now, rules bite at the next blocks. The 13712 gate exists ONLY
+# so fresh-history import still verifies pre-change blocks:
+# <13712 exact old rank (300s slot, cap/wrap at takeover
+# threshold), old takeover (>=13530, ts>=parent+900 from 13540),
+# old derived set (no expiry, sealed-proof re-entry
+# unconditional), old commitment, la/wp/mn unchecked. >=13712:
+# rank=floor((ts-parent_ts)/15) mod n (Xaver rank fallback
+# ~15s: rank0 age0-14, rank1 15-29, rank2 30-44, rank3 45-59
+# -- spacing parent+45 unchanged, so sealable winner at target
+# parent+50 is rank3, prepared during prep; rank0 signer had
+# the full 45s before any seal was possible; a dead rank3
+# burns only to parent+60, then rank4 every 15s), takeover
+# abolished, expiry 16, refresh
+# re-entry only, live commitment, exact la/wp/mn, future ts cap
+# now+120. Mixed builds fork/reject >=13712, all update now.
+# If any block >=13712 seals on OLD code before install, fresh
+# history import on new code rejects it (snapshot joiners do
+# not re-verify old lottery). Slot 15 per Xaver (prep ~4s +
+# relay sign 15s can cross a slot boundary; sealed ts fixes
+# rank, so a late signature still seals its stamped rank --
+# next-rank producers may race it, fork choice resolves).
+ISSUE6_ACTIVATION_HEIGHT = 13712
+ISSUE6_RANK_SLOT_SEC = 15
+# FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
+# candidates489, host unknown, broadcast to 1 peer, 15s timeout
+# each -- a dead rank burned a whole 15s slot and could span a
+# live winner's slot). Broadcast/host-unknown relay: 5s (host
+# either has the miner and answers fast, or never; rank is
+# age//15 at seal ts, producer attempts ~3x per slot so a live
+# rank is not missed). Host-known relay 15s, local hosted 30s.
+# Producer policy only; verify/rank unchanged.
 SIGN_BROADCAST_WINDOW_SEC = 5
 SIGN_RELAY_WINDOW_SEC = 10
 SIGN_LOCAL_WINDOW_SEC = 10
-# REFRESH-STARVE-1 (ported from combined-14000): refresh cache
-# TTL is WALL-CLOCK from receipt (~2 blocks), not height.
-# Selection no longer evicts; only a sealed block evicts its
-# proofs (see _evict_sealed_refresh), so a failed signing/reprep
-# round re-selects the same proofs. A hoarded proof still cannot
-# drip-feed la after death: it expires REFRESH_CACHE_TTL_SEC
-# after receipt and mn_floor blocks replay.
+ISSUE6_TAKEOVER_SEC = 240
+# NO-ISOLATED-1 (see node.rs): deterministic chain-carried
+# liveness from the same 13712 gate. Candidate la/wp/mn (sealed
+# as transition fields before 13712, exact-checked from 13712),
+# signed-move refresh sealed in maze_refresh from 13712, expiry
+# 16 blocks (dead drop ~16 blocks, matching the pushed
+# expiry-immediate-rank15 placeholder consensus this stacks on;
+# refresh cap 128/block vs ~90 live, oldest-la first, any
+# producer seals gossip, so live miners refresh well inside 16).
+# Takeover abolished >=13712. Weight/draw
+# unchanged. Expiry/rank/takeover verify only inside the
+# GLOBAL-ELIGIBLE >=13320 branch, so genesis/bootstrap
+# candidate construction is unchanged.
+NO_ISOLATED_ACTIVATION_HEIGHT = 13712
+LIVE_EXPIRY_BLOCKS = 16
+MAX_MAZE_REFRESH = 128
+# REFRESH-STARVE-1: cache TTL is WALL-CLOCK from receipt
+# (~2 blocks), not height: height TTL + evict-on-prep starved
+# foreign/old miners (closed-test2: m3/m4 dropped live h44,
+# m2 refresh 0). Selection no longer evicts; only a sealed
+# block evicts its proofs (see _evict_sealed_refresh), so a
+# failed signing/reprep round re-selects the same proofs.
 REFRESH_CACHE_TTL_SEC = 2 * BLOCK_TIME
-# RANK-WRAP-13712 (ported from combined-14000): signing-failure
-# heal cooldown post-gate is 10s (< one 15s rank slot, was 60s =
-# 4 slots), so a live winner that failed once is eligible again
-# by its next rank cycle. Producer policy only; <13712 keeps 60s.
-HEAL_COOLDOWN_POST_GATE_SEC = 10.0
+# CADENCE-1: producer prep (scan+stage+sign+self-verify) used
+# to start only after a full BLOCK_TIME wait, so interval =
+# BLOCK_TIME + cycle (closed-test2 median 11.1s at BLOCK_TIME=8,
+# scaled 69s; self-verify median 1.3s, scan 0.13s, stage x2
+# 0.2s). Start prep this long before tip+BLOCK_TIME so the
+# seal lands on target; sealed ts/rank rules unchanged
+# (stamp max(now,parent+45), rank from sealed ts).
+PRODUCE_PREP_LEAD_SEC = min(15.0, BLOCK_TIME * 0.3)
+def _refresh_mn(proof):
+    """Composite refresh nonce (growthcount<<32)|move_nonce.
+    Old miners restart move_nonce per maze version (apply_block
+    resets row movenonce=0 on a sealed maze_update; old miner
+    adopts it), so a plain move_nonce can never again exceed
+    the sealed mn floor (closed-test2 m2 mn=443 frozen,
+    refresh 0; m4 mn=1059 then dropped live). growthcount is
+    signed in both V1/V2 move auth and monotonic per maze, so
+    the composite is the replay order: same proof replay is
+    <= floor, earlier-version proof is < floor, next move in
+    a new version is > floor. Legacy sealed mn (<2**32, plain
+    nonce) compares below any gc>=1 composite. Consensus:
+    candidate mn/mn_floor carry the composite from 13712;
+    Rust must mirror exactly (mixed builds fork, all update)."""
+    try:
+        _gc = int((proof or {}).get("growthcount", 0) or 0)
+        _nonce = int((proof or {}).get("move_nonce", 0) or 0)
+    except Exception:
+        return 0
+    if _gc < 0 or _gc > 0xFFFFFFFF or _nonce < 0 or _nonce > 0xFFFFFFFF:
+        return 0
+    return (_gc << 32) | _nonce
 def _live_effective_la(la):
-    return max(int(la or 0), NO_ISOLATED_ACTIVATION_HEIGHT - (LIVE_EXPIRY_BLOCKS - 16))
+    # No grace floor; eff la = la. From 13712 candidates with
+    # la absent/0 drop unless a valid refresh proof is sealed in
+    # that block (derived_eligible current-refresh) or they are
+    # the parent winner. Pre-13712 transition blocks seal la for
+    # refreshed/winner candidates, so live la is recent at 13712.
+    return int(la or 0)
 def _candidate_live_fields(parent):
     out = {}
     if isinstance(parent, dict):
@@ -655,7 +712,28 @@ def _candidate_live_fields(parent):
                 except Exception:
                     pass
     return out
-def _valid_refresh_proofs(block, live, owners):
+def _valid_refresh_proofs(block, live, owners, bound=None):
+    # IMMEDIATE wp first-bind: stock PC miners sign moves with the
+    # wallet key, maze_id is the separate maze/block-signing pub,
+    # so proof pub != maze_id for live PC miners. First-bind is
+    # allowed only for (a) pub == maze_id (owner pub), or (b) pub
+    # in bound[maze] = pubs bound to the owner miner_id in the
+    # checking node's miner row (wallet pub + block_signing_pub).
+    # An attacker key in neither is rejected wherever the bound
+    # set is known. bound=None / maze absent from bound means the
+    # checker has no miner row for the owner: the producer's
+    # sealed candidate wp + this signed proof is its assertion of
+    # the miner-row binding (honest producers only seal proofs
+    # whose pub is bound in their own miner row or == maze_id);
+    # once bound in a sealed candidate wp is immutable. A lone
+    # attacker cannot bind: the proof must be sealed in a
+    # winner-signed block for a pre-existing candidate/maze_state
+    # maze, owner must match maze_state, nonce monotonic vs mn
+    # (effective live includes parent-proof mn, so replaying a
+    # sealed proof never refreshes twice). Colluding producer+
+    # winner could bind an attacker key once to a dead candidate
+    # and keep it in the draw; it still cannot sign blocks for
+    # that maze (maze key) and rank cycles every 15s.
     out = {}
     if not isinstance(block, dict):
         return out
@@ -677,37 +755,55 @@ def _valid_refresh_proofs(block, live, owners):
             continue
         if owners.get(_k) and _miner != owners[_k]:
             continue
-        _ent = live.get(_k)
-        if not _ent or (_ent[1] and _ent[1].lower() != _pub.lower()) or _nonce <= _ent[2]:
+        _ent = live.get(_k) or (0, "", 0)
+        _mn = _refresh_mn(_pr)
+        if not _mn or _mn <= _ent[2]:
             continue
-        _msg = canonical_json_bytes({"domain": "MCXPOGMOVEV1", "chainid": CHAIN_ID,
-            "minerid": _miner, "mazeid": _mid, "mazeversion": _gc,
-            "movenonce": _nonce, "direction": _dir})
+        if _ent[1]:
+            if _ent[1].lower() != _pub.lower():
+                continue
+        elif _pub.lower() != _k and bound is not None and _k in bound:
+            if _pub.lower() not in bound[_k]:
+                continue
+        _signed_mid = str(_pr.get("signed_maze_id", "") or _mid)
+        if _signed_mid.lower() not in (_k, _pub.lower()):
+            continue
+        _mut_ep = _pr.get("mut_epoch")
+        if _mut_ep is not None and int(_mut_ep) != (_nonce - 1) // MUT_EPOCH_MOVES:
+            # Parity with Rust valid_refresh_proofs: epoch must be
+            # the signed move's epoch. A stale-epoch proof cached
+            # from a rejected boundary move must never seal
+            # (Python sealed it, Rust rejected the block).
+            continue
+        if _mut_ep is not None:
+            try:
+                _msg = canonical_json_bytes({"domain": "MCXPOGMOVEV2", "chainid": CHAIN_ID,
+                    "minerid": _miner, "mazeid": _signed_mid, "mazeversion": _gc,
+                    "movenonce": _nonce, "direction": _dir,
+                    "mut_epoch": int(_mut_ep),
+                    "mut_entropy_height": int(_pr.get("mut_entropy_height", 0) or 0)})
+            except Exception:
+                continue
+        else:
+            _msg = canonical_json_bytes({"domain": "MCXPOGMOVEV1", "chainid": CHAIN_ID,
+                "minerid": _miner, "mazeid": _signed_mid, "mazeversion": _gc,
+                "movenonce": _nonce, "direction": _dir})
         if not verify_signature_bytes(_pub, _msg, _sig):
             continue
-        out[_k] = (_nonce, _pub)
+        out[_k] = (_mn, _pub)
     return out
 def _effective_live_fields(parent, owners=None):
-    """Parent candidate la/wp/mn plus parent mn_floor and
-    parent-block refresh proofs for mazes dropped from the
-    parent candidate set: a dropped candidate's last sealed mn
-    stays its replay floor, and a proof sealed in the parent
-    becomes its mn/wp floor so it cannot refresh twice.
-    URGENT-STALL13758: mn is the PLAIN move_nonce exactly as
-    base expiry-immediate sealed it. The combined-14000
-    composite (growthcount<<32)|move_nonce is deliberately NOT
-    ported: verify would expect composite mn and reject every
-    already-sealed >=13712 block carrying plain mn (and any
-    refresh proof in it). On a base-sealed parent (no mn_floor,
-    refresh proofs only for parent candidates) this returns
-    exactly _candidate_live_fields(parent), so historical
-    >=13712 verification is unchanged. Returns (live, proofs)."""
+    """Parent candidate la/wp/mn plus parent-block refresh proofs
+    for mazes dropped from the parent candidate set: a dropped
+    candidate re-enters via its sealed proof, and that proof's
+    nonce/pub become its mn/wp floor so the same proof cannot be
+    replayed to refresh again. Returns (live, parent_proofs)."""
     live = _candidate_live_fields(parent)
     # MN-FLOOR: dropped candidates' last sealed mn, chain-carried
     # in parent lottery_draw.mn_floor. Without it a cached proof
     # replayed after expiry drop (mn floor vanished with the
-    # candidate) and resurrected the dead maze every expiry+1
-    # blocks (combined closed test: dead la 25->43->61).
+    # candidate) and resurrected the dead maze size6 every
+    # expiry+1 blocks (closed test: dead la 25->43->61).
     if isinstance(parent, dict):
         _floor = ((parent.get("lottery_draw") or {}).get("mn_floor") or {})
         if isinstance(_floor, dict):
@@ -738,13 +834,15 @@ def _effective_live_fields(parent, owners=None):
         _la, _wp, _mn = live.get(_k, (0, "", 0))
         live[_k] = (max(_la, _pid), _wp or _pub, max(_mn, _nonce))
     return live, proofs
+def _eligible_commitment_live(cands):
+    lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}:{int(c.get('la',0) or 0)}:{str(c.get('wp','') or '').lower()}:{int(c.get('mn',0) or 0)}" for c in cands)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _mn_floor_for(parent, current_cand_keys):
     """Chain-carried mn floor for dropped candidates: max of
     parent mn_floor and parent candidate mn, for mazes not in
     the current candidate set but still in parent maze_state
     (only those can re-enter). Deterministic from parent +
-    current candidate keys; verify recomputes exact when the
-    field is present (absent = legacy base-sealed block)."""
+    current candidate keys; verify recomputes exact."""
     out = {}
     if not isinstance(parent, dict):
         return out
@@ -766,12 +864,7 @@ def _mn_floor_for(parent, current_cand_keys):
         if _k not in current_cand_keys and _k in _keep and _v > 0:
             out[_k] = _v
     return out
-def _eligible_commitment_live(cands):
-    lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}:{int(c.get('la',0) or 0)}:{str(c.get('wp','') or '').lower()}:{int(c.get('mn',0) or 0)}" for c in cands)
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _rank_slot_sec(height):
-    if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
-        return EXPIRY_RANK_SLOT_SEC
     return ISSUE6_RANK_SLOT_SEC if int(height) >= ISSUE6_ACTIVATION_HEIGHT else GLOBAL_RANK_SLOT_SEC
 def _stale_takeover_threshold(height):
     if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
@@ -824,7 +917,8 @@ def _next_block_time_for_tip(now_ts, tip_ts):
         _ts = 0.0
     if not _ts or _now - _ts > 600 or _ts > _now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN:
         return _now
-    return min(max(_now, _ts + BLOCK_TIME), _now + BLOCK_TIME)
+    # CADENCE-1: prep lead (see PRODUCE_PREP_LEAD_SEC).
+    return min(max(_now, _ts + BLOCK_TIME - PRODUCE_PREP_LEAD_SEC), _now + BLOCK_TIME)
 def _clamp_next_block_time(now_ts, candidate):
     """Any deferral: at most BLOCK_TIME ahead of wall clock."""
     _now = float(now_ts)
@@ -841,37 +935,36 @@ def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _global_rank(ts, parent_ts, n, height=0):
-    # RANK-WRAP-13712 (ported from combined-14000): >=13712 rank
-    # is a pure function of parent age at the sealed ts,
-    # floor((ts-parent_ts)/15) mod n, never capped at n-1.
-    # Spacing parent+45 unchanged: sealable ages 45-59 are rank
-    # 3 mod n (target parent+50), 60-74 rank 4 mod n, then +1
-    # per 15s, so a dead winner burns at most one 15s slot past
-    # target instead of capping at n-1 until the parent+240
-    # takeover wrap (mini-test run3: ~240s live stalls while the
-    # capped-rank winner was offline). Takeover abolished
-    # >=13712: winner_index == rank, verify-enforced below.
-    # <13712: exact prior formula (300s slot, 60s from 13700,
-    # cap n-1, wrap only at the takeover threshold) so
-    # historical blocks verify unchanged.
+    # >=13712 IMMEDIATE anti-race: rank is a pure function of
+    # parent age at the sealed ts, floor((ts-parent_ts)/15) mod
+    # n, never producer attempt count or local hosting. Spacing
+    # parent+45 unchanged: sealable ages 45-59 are rank3 (target
+    # parent+50), 60-74 rank4, then +1 per 15s, so a dead
+    # winner burns at most ~10s past target, then 15s/rank.
+    # Rank0/1/2 winners can never seal (spacing; rank0 signer
+    # had 45s), so no parallel relay prep is needed: producer
+    # stamp max(now,parent+45) names the sealable rank in
+    # advance. Verify caps future ts at now+120 >=13712,
+    # bounding stamp-ahead rank choice to <=8 slots; honest
+    # stamp is max(now,parent+45).
+    # <13712: exact old formula for historical import (300s
+    # slot, cap n-1, wrap only at takeover threshold).
     if n <= 1:
         return 0
-    if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
+    if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
         if ts <= parent_ts:
             return 0
-        return int((ts - parent_ts) // EXPIRY_RANK_SLOT_SEC) % n
+        return int((ts - parent_ts) // ISSUE6_RANK_SLOT_SEC) % n
     _slot = _rank_slot_sec(height)
     if ts <= parent_ts + _slot:
         return 0
     _raw = 1 + int((ts - parent_ts - _slot) // _slot)
-    # ISSUE6: wrap at the height's takeover threshold (was
-    # hardcoded 3600 in Python vs 900 in Rust - divergence).
     if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + _stale_takeover_threshold(height):
         return _raw % n
     return min(n - 1, _raw)
 def _stale_takeover_ok(height, ts, parent_ts):
-    # RANK-WRAP-13712: takeover abolished >=13712; <13712 exact
-    # old rule so historical takeover blocks still import.
+    # Takeover abolished >=13712; <13712 exact old rule so
+    # historical takeover blocks still import.
     if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
         return False
     return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + _stale_takeover_threshold(height)
@@ -981,7 +1074,7 @@ def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
 class _GlobalDerivedSize(Exception):
     pass
-def _derived_eligible(parent, height=0):
+def _derived_eligible(parent, height=0, current_block=None):
     # GLOBAL-ELIGIBLE-2: eligible set is chain-carried, never local DB
     # rows (nodes hold different gossip/snapshot rows: sealed=53 vs
     # derived=77 live 2026-12-29). Base = parent sealed candidates,
@@ -1065,11 +1158,23 @@ def _derived_eligible(parent, height=0):
     # carrying maze_id+minerid+seed). A maze shrunk to <=5 by a
     # valid parent update does not re-enter the same height.
     # Proof-chained 5->6 maze_updates entry above is unchanged.
-    # NO-ISOLATED-1: parent refresh/winner activity + expiry.
-    _live = _candidate_live_fields(parent)
-    _refreshed = _valid_refresh_proofs(parent, _live, _owners)
+    # NO-ISOLATED-1 from 13712: expiry 16, eff la = la. A
+    # candidate survives if refreshed in the parent block,
+    # refreshed by a valid proof sealed in the CURRENT block
+    # (la absent/0 live candidates survive at actual size
+    # instead of collapsing to the parent winner alone), is the
+    # parent winner, entered via parent maze_update, or la is
+    # within 16 blocks. Dropped candidates re-enter at size 6 via
+    # maze_state sealed proof + valid refresh in parent/current.
+    # <13712 exact old derived (no expiry, sealed-proof re-entry
+    # unconditional) for historical import.
+    _live, _parent_proofs = _effective_live_fields(parent, _owners)
+    _refreshed = dict(_parent_proofs)
+    if isinstance(current_block, dict):
+        for _k, _v in _valid_refresh_proofs(current_block, _live, _owners).items():
+            _refreshed[_k] = _v
     _winner_mid = str(((parent.get("maze_attestation") or {}).get("maze_id", "")) or "").lower()
-    if height > NO_ISOLATED_ACTIVATION_HEIGHT:
+    if height >= NO_ISOLATED_ACTIVATION_HEIGHT:
         for _k in list(out.keys()):
             if _k in _refreshed or _k == _winner_mid or _k not in _live:
                 continue
@@ -1077,9 +1182,14 @@ def _derived_eligible(parent, height=0):
                 out.pop(_k, None)
     if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT:
         for _k, _mid in _sealed_proof.items():
-            if _k not in out and _k not in _shrunk_out and (height <= NO_ISOLATED_ACTIVATION_HEIGHT or _k in _refreshed):
+            if _k not in out and _k not in _shrunk_out and (
+                    height < NO_ISOLATED_ACTIVATION_HEIGHT or _k in _refreshed):
                 out[_k] = (_mid, MIN_MAZE_SIZE + 1)
-    if not out and height > NO_ISOLATED_ACTIVATION_HEIGHT:
+    if not out and height >= NO_ISOLATED_ACTIVATION_HEIGHT:
+        # Winner-only bootstrap >=13712: never resurrect the dead
+        # parent set. If the parent winner also shrank <=5, out
+        # stays empty and the chain waits for a live refresh
+        # re-entry (producer seals gossip refresh, size 6).
         for _c in (_ld.get("candidates") or []):
             try:
                 _mid = str(_c.get("maze_id", "") or ""); _sz = int(_c.get("size", 0))
@@ -1087,6 +1197,7 @@ def _derived_eligible(parent, height=0):
                 continue
             if _mid.lower() == _winner_mid and _sz > MIN_MAZE_SIZE:
                 out[_mid.lower()] = (_mid, _sz)
+        return out
     if not out:
         # Empty-derived bootstrap: all candidates shrank <=5 in parent
         # updates; without a fallback no block can ever seal again.
@@ -1222,11 +1333,26 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "urgent-stall13758"
+BUILD_MARKER = "no-isolated-mutation-immediate"
+# BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
+# handshake hello must carry build_marker == BUILD_MARKER exact,
+# else disconnect (no ban; outbound dial backoff applies, peer
+# rejoins after update+sync). Miner WS connections are NOT
+# gated: old miners keep working. The marker is only a claim;
+# consensus verify is the real enforcement, and a rejected
+# block whose build_marker != BUILD_MARKER disconnects the
+# sending peer (spoofed-marker old node). Seed isolation: if
+# every peer is old, seed seals with hosted miners + expiry
+# alone; gate rejections are counted/logged. A fresh updated
+# node bootstraps from an updated seed; an old seed is rejected
+# by new nodes until it auto-updates.
+_BUILD_GATE_REJECTIONS = 0
+def _build_gate_ok(marker):
+    return isinstance(marker, str) and marker == BUILD_MARKER
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
-    "expiry-immediate-rank15",
+    "no-isolated-mutation-13800",
     "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
@@ -3229,6 +3355,17 @@ def verify_signature_bytes(pub_hex: str, message: bytes, sig_hex: str) -> bool:
         return False
     if not isinstance(pub_hex, str) or not re.fullmatch(r"04[0-9a-fA-F]{128}", pub_hex):
         return False
+    # CADENCE-1: bounded result cache. ECDSA verify is a pure
+    # function of (pub,message,sig); the same refresh proof was
+    # re-verified ~6x per block (selection, derived, lottery,
+    # self-verify, follower verify) and every move auth twice.
+    _vcache = getattr(verify_signature_bytes, "_cache", None)
+    if _vcache is None:
+        _vcache = verify_signature_bytes._cache = {}
+    _vkey = (pub_hex.lower(), hashlib.sha256(message).hexdigest(), sig_hex.lower())
+    _vhit = _vcache.get(_vkey)
+    if _vhit is not None:
+        return _vhit
     try:
         if len(pub_hex) != 130 or not pub_hex.startswith("04"):
             return False
@@ -3241,6 +3378,9 @@ def verify_signature_bytes(pub_hex: str, message: bytes, sig_hex: str) -> bool:
         if s > SECP256K1_N // 2:
             return False
         pub.verify(encode_dss_signature(r, s), message, ec.ECDSA(hashes.SHA256()))
+        if len(_vcache) > 8192:
+            _vcache.clear()
+        _vcache[_vkey] = True
         return True
     except Exception:
         return False
@@ -12408,6 +12548,172 @@ def sparse_to_dense(sparse: SparseMaze) -> list:
     for x, y, z in sparse.walls:
         maze[z][y][x] = True
     return maze
+
+# MUTATION-IMMEDIATE: frozen epoch maze. From MUTATION_ACTIVATION_HEIGHT=0 (new code)
+# the host validates moves/ghost against a deterministic mutated
+# copy of the base maze, frozen for MUT_EPOCH_MOVES accepted moves
+# (epoch = movenonce // MUT_EPOCH_MOVES). The miner's z level at
+# epoch start (mut_protected_z) never mutates; every other level
+# toggles by a seeded xorshift64* stream keyed by maze seed, a
+# recent block hash (entropy, lag MUT_ENTROPY_LAG), epoch,
+# growthcount and protected_z, so a verifier/miner rebuilds the
+# exact frozen maze from the attested fields and nobody can
+# precompute it before the entropy block seals. Closures are
+# articulation-guarded and all closures revert if start->goal
+# (corner) becomes unreachable, so the frozen maze is always
+# solvable from the epoch-start position. Old miners keep working:
+# V1 move auth is unchanged and a wall hit returns the frozen maze
+# in wall_hit_solved for adoption/replan. Before activation the
+# static base maze is used exactly as before. All nodes update
+# on old code; mixed builds disagree on wall validity. Epoch
+# state starts at the first move on new code; old miners V1
+# degraded (wall_hit_solved adoption/replan).
+MUTATION_ACTIVATION_HEIGHT = 0
+MUT_EPOCH_MOVES = 16
+MUT_P_OPEN_PPM = 20000
+MUT_P_CLOSE_PPM = 36000
+MUT_ENTROPY_LAG = 2
+_MUT_FROZEN_CACHE = OrderedDict()
+_MUT_FROZEN_CACHE_MAX = 512
+_MUT_FROZEN_LOCK = threading.Lock()
+
+def _mut_hex32(value):
+    """Normalize a 32-byte hex string (optional 0x) or return None."""
+    try:
+        h = str(value or "").strip().lower()
+        if h.startswith("0x"):
+            h = h[2:]
+        if len(h) != 64:
+            return None
+        bytes.fromhex(h)
+        return h
+    except Exception:
+        return None
+
+def _mut_local_keeps_connected(walls, size, x, y, z):
+    """True iff the open neighbours of (x,y,z) stay connected within
+    2 steps avoiding (x,y,z) itself (sim_mutation.py exact)."""
+    nbrs = []
+    for dx, dy, dz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+        n = (x+dx, y+dy, z+dz)
+        if 0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size and n not in walls:
+            nbrs.append(n)
+    if len(nbrs) <= 1:
+        return True
+    seen = {nbrs[0]}
+    q = deque([(nbrs[0], 0)])
+    while q:
+        (cx, cy, cz), d = q.popleft()
+        if d >= 2:
+            continue
+        for dx, dy, dz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+            n = (cx+dx, cy+dy, cz+dz)
+            if n == (x, y, z) or n in seen:
+                continue
+            if 0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size and n not in walls:
+                seen.add(n)
+                q.append((n, d+1))
+    return all(n in seen for n in nbrs)
+
+def _mut_bfs_reachable(walls, size, start, goal):
+    if start == goal:
+        return True
+    seen = {start}
+    q = deque([start])
+    while q:
+        cx, cy, cz = q.popleft()
+        for dx, dy, dz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+            n = (cx+dx, cy+dy, cz+dz)
+            if n == goal:
+                return True
+            if 0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size and n not in seen and n not in walls:
+                seen.add(n)
+                q.append(n)
+    return False
+
+def _mut_frozen_maze(base_maze, size, seed_hex, epoch, growthcount,
+                     protected_z, start_pos, entropy_hash,
+                     density_ppm=0, turbulence_ppm=0):
+    """Frozen epoch maze as a SparseMaze; base_maze is a SparseMaze
+    or dense bool[z][y][x]. Deterministic formula (shared with
+    node.rs/miners, do not change without a new activation):
+    seed64 = u64be(keccak(b"MCXMUTV1" + seed + entropy_hash +
+    epoch u64be + growthcount u64be + protected_z u32be)[:8]),
+    xorshift64* stream, rand_ppm = out % 1000000, cells iterated
+    z,y,x skipping protected_z/start/goal with no draw for skipped
+    cells; wall & rand<MUT_P_OPEN_PPM opens, open &
+    rand<MUT_P_CLOSE_PPM & local-keeps-connected closes; closures
+    all revert if start->goal corner is unreachable. Cached,
+    bounded; callers must not mutate the returned walls set."""
+    size = int(size)
+    epoch = int(epoch) & 0xFFFFFFFFFFFFFFFF
+    growthcount = int(growthcount) & 0xFFFFFFFFFFFFFFFF
+    protected_z = int(protected_z) & 0xFFFFFFFF
+    start = (int(start_pos[0]), int(start_pos[1]), int(start_pos[2]))
+    seed_h = _mut_hex32(seed_hex) or ("00" * 32)
+    entropy_h = _mut_hex32(entropy_hash) or ("00" * 32)
+    key = (seed_h, size, int(density_ppm or 0), int(turbulence_ppm or 0),
+           epoch, growthcount, protected_z, start, entropy_h)
+    with _MUT_FROZEN_LOCK:
+        hit = _MUT_FROZEN_CACHE.get(key)
+        if hit is not None:
+            _MUT_FROZEN_CACHE.move_to_end(key)
+            return hit
+    if isinstance(base_maze, SparseMaze):
+        walls = set(base_maze.walls)
+    else:
+        walls = {(x, y, z) for z in range(size) for y in range(size)
+                 for x in range(size) if base_maze[z][y][x]}
+    goal = (size - 1, size - 1, size - 1)
+    state = int.from_bytes(eth_keccak(
+        b"MCXMUTV1" + bytes.fromhex(seed_h) + bytes.fromhex(entropy_h)
+        + epoch.to_bytes(8, "big") + growthcount.to_bytes(8, "big")
+        + protected_z.to_bytes(4, "big"))[:8], "big")
+    if state == 0:
+        state = 0x9e3779b97f4a7c15
+    mask = 0xFFFFFFFFFFFFFFFF
+    closures = []
+    for z in range(size):
+        if z == protected_z:
+            continue
+        for y in range(size):
+            for x in range(size):
+                cell = (x, y, z)
+                if cell == start or cell == goal:
+                    continue
+                state ^= state >> 12
+                state = (state ^ ((state << 25) & mask)) & mask
+                state ^= state >> 27
+                rand_ppm = ((state * 2685821657736338717) & mask) % 1000000
+                if cell in walls:
+                    if rand_ppm < MUT_P_OPEN_PPM:
+                        walls.discard(cell)
+                elif rand_ppm < MUT_P_CLOSE_PPM and _mut_local_keeps_connected(walls, size, x, y, z):
+                    walls.add(cell)
+                    closures.append(cell)
+    if closures and not _mut_bfs_reachable(walls, size, start, goal):
+        for cell in closures:
+            walls.discard(cell)
+    frozen = SparseMaze(walls, size)
+    with _MUT_FROZEN_LOCK:
+        _MUT_FROZEN_CACHE[key] = frozen
+        _MUT_FROZEN_CACHE.move_to_end(key)
+        while len(_MUT_FROZEN_CACHE) > _MUT_FROZEN_CACHE_MAX:
+            _MUT_FROZEN_CACHE.popitem(last=False)
+    return frozen
+
+def _mut_fields(state):
+    """Public additive mut_* fields for acks/attestations."""
+    if not isinstance(state, dict):
+        return {}
+    return {
+        "mut_epoch": int(state["mut_epoch"]),
+        "mut_entropy_height": int(state["mut_entropy_height"]),
+        "mut_entropy_hash": str(state["mut_entropy_hash"]),
+        "mut_protected_z": int(state["mut_protected_z"]),
+        "mut_epoch_len": MUT_EPOCH_MOVES,
+        "mut_start_pos": [int(v) for v in state["mut_start_pos"]],
+    }
 
 def dense_to_open_list(maze) -> list:
     """R54 (SPARSE-WIRE-1): compact wire form of a dense maze - the open
@@ -27579,6 +27885,11 @@ class PoSWConsensus:
         self.epoch_length = EPOCH_LENGTH
 
         self._pending_pow: Dict[str, Tuple[str, int, float]] = {}
+        # MUTATION-13800: per-maze epoch state (in-memory; the DB
+        # row has no mut columns and upsert whitelists columns, so
+        # state is rebuilt on restart/first move of an epoch and
+        # carried to miners/followers in ack/attestation fields).
+        self._mut_epoch_state: Dict[str, dict] = {}
 
         self._pending_maze_updates: List[Dict] = []
 
@@ -27797,6 +28108,17 @@ class PoSWConsensus:
                     "goalz": int(_e.get("goalz") or 0),
                 }
                 order.append(_mid)
+        # FOREIGN-INGRESS-6: seal maze_state entry for selected
+        # refresh ingress rows so derived entry next block.
+        for _pr in (getattr(self, "_live_refresh_proofs", []) or []):
+            if not isinstance(_pr, dict):
+                continue
+            _mid = str(_pr.get("maze_id") or "")
+            if not _mid or _mid in by_id:
+                continue
+            _row = await self.maze_repo.get_by_maze_id(_mid)
+            if _row and int(_row.get("size") or 0) > MIN_MAZE_SIZE and _row.get("seed"):
+                by_id[_mid] = dict(_row); order.append(_mid)
         return [by_id[_m] for _m in order]
 
     async def _ancestor_timestamps(self, block_id: int) -> list:
@@ -28042,10 +28364,25 @@ class PoSWConsensus:
             d['ghostz'] = int(ghost[2])
 
     @staticmethod
-    def _move_auth_bytes(miner_id: str, maze_id_val: str, growthcount, move_nonce, direction: str) -> bytes:
+    def _move_auth_bytes(miner_id: str, maze_id_val: str, growthcount, move_nonce, direction: str, mut_epoch=None, mut_entropy_height=None) -> bytes:
         """MOVE-AUTH canonical bytes: shared by live process_move and
         MSG_NEW_MOVE gossip verification so both sides sign/verify the
-        exact same payload."""
+        exact same payload. MUTATION-13800: a payload carrying
+        mut_epoch signs domain MCXPOGMOVEV2 with mut_epoch +
+        mut_entropy_height bound; absent mut_epoch is exact V1
+        (old miners accepted unchanged)."""
+        if mut_epoch is not None:
+            return canonical_json_bytes({
+                "domain": "MCXPOGMOVEV2",
+                "chainid": CHAIN_ID,
+                "minerid": miner_id,
+                "mazeid": maze_id_val,
+                "mazeversion": int(growthcount),
+                "movenonce": int(move_nonce),
+                "direction": direction,
+                "mut_epoch": int(mut_epoch),
+                "mut_entropy_height": int(mut_entropy_height or 0),
+            })
         return canonical_json_bytes({
             "domain": "MCXPOGMOVEV1",
             "chainid": CHAIN_ID,
@@ -28056,7 +28393,180 @@ class PoSWConsensus:
             "direction": direction,
         })
 
-    async def process_move(self, miner_id: str, maze_id: str, direction: str, signature: str, move_nonce: int = None) -> Tuple[bool, str, dict]:
+    def _mut_key(self, row, maze_id=None) -> str:
+        return str((row or {}).get("maze_id") or maze_id or "")
+
+    def _mut_state_valid(self, state, row) -> bool:
+        """Epoch state still describes this row/epoch (seed, size,
+        growthcount and epoch all match; a catch/shrink/restart
+        changes seed or growthcount and forces a fresh epoch)."""
+        try:
+            return bool(state) and row is not None and \
+                int(state["mut_epoch"]) == int(row["movenonce"]) // MUT_EPOCH_MOVES and \
+                state.get("_seed") == str(row.get("seed", "")) and \
+                int(state.get("_size", 0)) == int(row["size"]) and \
+                int(state.get("_growthcount", -1)) == int(row["growthcount"])
+        except Exception:
+            return False
+
+    def _mut_current_state(self, row, maze_id=None):
+        state = self._mut_epoch_state.get(self._mut_key(row, maze_id))
+        return state if self._mut_state_valid(state, row) else None
+
+    async def _mut_entropy_hash(self, entropy_height: int) -> str:
+        """Hash of the block at entropy_height from the local chain
+        (in-memory cache, then DB); fallback parent/latest hash,
+        then zeros. A fallback hash will not match a follower's
+        chain at that height, so catch attestation fails closed
+        there instead of forging entropy."""
+        try:
+            for _b in (getattr(self.node, "blocks", None) or []):
+                if isinstance(_b, dict) and int(_b.get("id", -1)) == int(entropy_height):
+                    _h = _mut_hex32(_b.get("hash"))
+                    if _h:
+                        return _h
+        except Exception:
+            pass
+        try:
+            _blk = await self.block_repo.get_by_id(int(entropy_height))
+            _h = _mut_hex32((_blk or {}).get("hash"))
+            if _h:
+                return _h
+        except Exception:
+            pass
+        try:
+            _blocks = getattr(self.node, "blocks", None) or []
+            _h = _mut_hex32(_blocks[-1].get("hash")) if _blocks else None
+            if _h:
+                return _h
+            _h = _mut_hex32(getattr(self.node, "last_hash", ""))
+            if _h and _h != "00" * 32:
+                return _h
+        except Exception:
+            pass
+        return "00" * 32
+
+    async def _mut_ensure_state(self, row, maze_id=None):
+        """Epoch state for this row, creating it at epoch rollover
+        or the first move at/after activation: protected_z and
+        start_pos are the miner's current position, entropy is the
+        block hash at height-MUT_ENTROPY_LAG. None before
+        activation (static maze, exact old behaviour)."""
+        try:
+            height = int(getattr(self.node, "height", 0) or 0)
+        except Exception:
+            height = 0
+        if height < MUTATION_ACTIVATION_HEIGHT or not row:
+            return None
+        state = self._mut_current_state(row, maze_id)
+        if state is not None:
+            return state
+        entropy_height = max(0, height - MUT_ENTROPY_LAG)
+        state = {
+            "mut_epoch": int(row["movenonce"]) // MUT_EPOCH_MOVES,
+            "mut_protected_z": int(row["posz"]),
+            "mut_start_pos": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
+            "mut_entropy_height": entropy_height,
+            "mut_entropy_hash": await self._mut_entropy_hash(entropy_height),
+            "_seed": str(row.get("seed", "")),
+            "_size": int(row["size"]),
+            "_growthcount": int(row["growthcount"]),
+        }
+        if len(self._mut_epoch_state) > 8192:
+            self._mut_epoch_state.clear()
+        self._mut_epoch_state[self._mut_key(row, maze_id)] = state
+        return state
+
+    async def _mut_frozen_for(self, row, state, base_maze):
+        """Frozen maze for a row+epoch state (executor for large
+        mazes so construction never blocks the event loop)."""
+        args = (base_maze, int(row["size"]), str(row.get("seed", "")),
+                int(state["mut_epoch"]), int(row["growthcount"]),
+                int(state["mut_protected_z"]), tuple(state["mut_start_pos"]),
+                str(state["mut_entropy_hash"]),
+                int(row.get("walldensityppm", 0) or 0),
+                int(row.get("turbulenceppm", 0) or 0))
+        if int(row["size"]) > 20:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._move_executor, _mut_frozen_maze, *args)
+        return _mut_frozen_maze(*args)
+
+    async def _mut_check_catch_record(self, rec, block_id=None, branch=None, strict_absent=False, allow_absent=False) -> bool:
+        """Follower check of a catch record's mut_* attestation:
+        entropy hash must match the local/branch chain at
+        mut_entropy_height when that block is known, and
+        parent_pos/parent_goal must be open in the frozen maze of
+        the catch epoch. IMMEDIATE mutation: absent mut_* on a
+        maze_update catch is rejected unless allow_absent (block
+        or parent sealed by a pre-immediate build: historical
+        block, or first immediate block sealing pending static
+        catches). Attestation-proof/local callers pass
+        strict_absent=False: a historical size proof without
+        mut_* stays valid static proof, it is not new growth."""
+        try:
+            if not isinstance(rec, dict):
+                return False
+            if rec.get("mut_epoch") is None:
+                return bool(allow_absent or not strict_absent)
+            epoch = int(rec["mut_epoch"])
+            entropy_height = int(rec["mut_entropy_height"])
+            entropy_hash = _mut_hex32(rec.get("mut_entropy_hash"))
+            protected_z = int(rec["mut_protected_z"])
+            start_pos = rec.get("mut_start_pos") or []
+            parent_size = _valid_maze_size(rec.get("parent_size"))
+            parent_seed = str(rec.get("parent_seed", "") or "")
+            parent_pos = rec.get("parent_pos") or []
+            parent_goal = rec.get("parent_goal") or []
+            if entropy_hash is None or parent_size is None or not parent_seed \
+                    or len(start_pos) != 3 or len(parent_pos) != 3 or len(parent_goal) != 3 \
+                    or epoch < 0 or entropy_height < 0 \
+                    or not (0 <= protected_z < parent_size):
+                return False
+            if block_id is not None and entropy_height >= int(block_id):
+                return False
+            if rec.get("parent_movenonce") is not None and \
+                    epoch != int(rec["parent_movenonce"]) // MUT_EPOCH_MOVES:
+                return False
+            for _p in (start_pos, parent_pos, parent_goal):
+                if not all(0 <= int(v) < parent_size for v in _p):
+                    return False
+            # Entropy must be the real chain hash when known; the
+            # producer cannot grind a favourable frozen maze.
+            _known = None
+            _branch_blocks = (branch or {}).get("blocks") if isinstance(branch, dict) else None
+            if isinstance(_branch_blocks, dict) and entropy_height in _branch_blocks:
+                _known = _mut_hex32((_branch_blocks[entropy_height] or {}).get("hash"))
+            if _known is None:
+                for _b in (getattr(self.node, "blocks", None) or []):
+                    if isinstance(_b, dict) and int(_b.get("id", -1)) == entropy_height:
+                        _known = _mut_hex32(_b.get("hash"))
+                        break
+            if _known is None:
+                try:
+                    _blk = await self.block_repo.get_by_id(entropy_height)
+                    _known = _mut_hex32((_blk or {}).get("hash"))
+                except Exception:
+                    _known = None
+            if _known is not None and _known != entropy_hash:
+                return False
+            base = await self._ensure_maze_cached(
+                parent_seed, parent_size,
+                int(rec.get("parent_density", 0) or 0),
+                int(rec.get("parent_turbulence", 0) or 0))
+            _row = {"size": parent_size, "seed": parent_seed,
+                    "growthcount": int(rec.get("old_growthcount", 0) or 0),
+                    "walldensityppm": int(rec.get("parent_density", 0) or 0),
+                    "turbulenceppm": int(rec.get("parent_turbulence", 0) or 0)}
+            _state = {"mut_epoch": epoch, "mut_protected_z": protected_z,
+                      "mut_start_pos": [int(v) for v in start_pos],
+                      "mut_entropy_hash": entropy_hash}
+            frozen = await self._mut_frozen_for(_row, _state, base)
+            return (not frozen[int(parent_pos[2])][int(parent_pos[1])][int(parent_pos[0])]) and \
+                   (not frozen[int(parent_goal[2])][int(parent_goal[1])][int(parent_goal[0])])
+        except Exception:
+            return False
+
+    async def process_move(self, miner_id: str, maze_id: str, direction: str, signature: str, move_nonce: int = None, mut_epoch=None, mut_entropy_height=None) -> Tuple[bool, str, dict]:
         async with self._lock_for(maze_id):
             if direction not in self.DIRS:
                 return False, "Invalid direction", {}
@@ -28087,7 +28597,8 @@ class PoSWConsensus:
                     if _dn - _dl.get(miner_id, 0.0) >= 60.0:
                         _dl[miner_id] = _dn
                         logger.warning(f"[DESYNC] -1 nonce mismatch: miner {miner_id[:16]} expected {expected_nonce}, got {move_nonce} (repeats suppressed 60s)")
-                return False, f"Nonce mismatch: expected {expected_nonce}, got {move_nonce}", {}
+                _mut_st = self._mut_current_state(row, maze_id)
+                return False, f"Nonce mismatch: expected {expected_nonce}, got {move_nonce}", _mut_fields(_mut_st) if _mut_st else {}
             move_nonce = expected_nonce
 
             # R14: the miner signs with the maze id it sent (its
@@ -28095,7 +28606,8 @@ class PoSWConsensus:
             # authenticate against the sent id.
             auth_msg = self._move_auth_bytes(
                 miner_id, maze_id,
-                row["growthcount"], move_nonce, direction)
+                row["growthcount"], move_nonce, direction,
+                mut_epoch=mut_epoch, mut_entropy_height=mut_entropy_height)
             # SIG-FLOOD-1: stock PC miner signs moves with the wallet
             # key; multi-worker miners sign with their per-worker maze
             # key (block_signing_pub == maze_id pub, bound at register
@@ -28107,8 +28619,9 @@ class PoSWConsensus:
                         row.get('maze_id'), maze_id):
                 if _pk and str(_pk) not in _auth_pubs:
                     _auth_pubs.append(str(_pk))
-            if not any(verify_signature_bytes(_pk, auth_msg, signature)
-                       for _pk in _auth_pubs):
+            _used_pub = next((_pk for _pk in _auth_pubs
+                              if verify_signature_bytes(_pk, auth_msg, signature)), "")
+            if not _used_pub:
                 _now = time.monotonic()
                 _sf = getattr(self, '_sig_fail_log', None)
                 if _sf is None:
@@ -28124,6 +28637,7 @@ class PoSWConsensus:
                 if len(_sf) > 512:
                     for _k in [k for k, v in _sf.items() if _now - v[0] >= 60.0]:
                         del _sf[_k]
+                _mut_st = self._mut_current_state(row, maze_id)
                 return False, "Invalid signature", {
                     "code": "sig_fail_resync",
                     "position": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
@@ -28131,38 +28645,58 @@ class PoSWConsensus:
                     "goal": [int(row["goalx"]), int(row["goaly"]), int(row["goalz"])],
                     "movenonce": int(row["movenonce"]),
                     "growthcount": int(row["growthcount"]),
+                    **(_mut_fields(_mut_st) if _mut_st else {}),
                 }
 
             # NO-ISOLATED-1: cache signed move as liveness refresh.
             try:
-                _used_pub = next((_pk for _pk in _auth_pubs if verify_signature_bytes(_pk, auth_msg, signature)), "")
                 if _used_pub:
                     _lr = getattr(self, "_live_refresh", None)
                     if _lr is None:
                         _lr = self._live_refresh = {}
-                    _lrk = str(row.get("maze_id") or maze_id).lower()
-                    _old = int((_lr.get(_lrk) or {}).get("move_nonce", 0) or 0)
-                    if int(move_nonce) > _old:
-                        _lra = getattr(self, "_live_refresh_at", None)
-                        if _lra is None:
-                            _lra = self._live_refresh_at = {}
+                    _old = _refresh_mn(_lr.get(str(row.get("maze_id") or maze_id).lower()))
+                    if _refresh_mn({"growthcount": int(row["growthcount"]), "move_nonce": int(move_nonce)}) > _old:
                         if len(_lr) > 8192:
-                            _lr.clear(); _lra.clear()
-                        _lr[_lrk] = {
-                            "maze_id": str(row.get("maze_id") or maze_id), "miner_id": miner_id,
+                            _lr.clear()
+                        _lr_ent = {
+                            "maze_id": str(row.get("maze_id") or maze_id), "signed_maze_id": str(maze_id), "miner_id": miner_id,
                             "pub": _used_pub, "growthcount": int(row["growthcount"]),
                             "move_nonce": int(move_nonce), "direction": direction,
                             "signature": signature}
-                        # REFRESH-STARVE-1: wall-clock receipt for TTL.
-                        _lra[_lrk] = time.time()
+                        if mut_epoch is not None:
+                            _lr_ent["mut_epoch"] = int(mut_epoch)
+                            _lr_ent["mut_entropy_height"] = int(mut_entropy_height or 0)
+                        _lr[str(row.get("maze_id") or maze_id).lower()] = _lr_ent
+                        _lra = getattr(self, "_live_refresh_at", None)
+                        if _lra is None:
+                            _lra = self._live_refresh_at = {}
+                        _lra[str(row.get("maze_id") or maze_id).lower()] = time.time()
             except Exception:
                 pass
+            # MUTATION-13800: epoch state for this move (None before
+            # activation). A V2 proof must name this exact epoch +
+            # entropy height; mismatch is rejected with the current
+            # fields so the miner resyncs and retries the same nonce.
+            _mut_state = await self._mut_ensure_state(row, maze_id)
+            if mut_epoch is not None and _mut_state is not None and (
+                    int(mut_epoch) != int(_mut_state["mut_epoch"]) or
+                    int(mut_entropy_height or 0) != int(_mut_state["mut_entropy_height"])):
+                return False, "Mutation epoch mismatch", {
+                    "code": "mut_epoch_mismatch",
+                    "position": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
+                    "size": int(row["size"]),
+                    "goal": [int(row["goalx"]), int(row["goaly"]), int(row["goalz"])],
+                    "movenonce": int(row["movenonce"]),
+                    "growthcount": int(row["growthcount"]),
+                    **_mut_fields(_mut_state),
+                }
             if maze_id in self._pending_pow:
                 seed, difficulty, ts = self._pending_pow[maze_id]
                 if time.time() - ts > 60:
                     self._pending_pow.pop(maze_id, None)
                 else:
-                    return False, "Wall hit", {"type": "wall_hit", "seed": seed, "difficulty": difficulty}
+                    return False, "Wall hit", {"type": "wall_hit", "seed": seed, "difficulty": difficulty,
+                        **(_mut_fields(_mut_state) if _mut_state else {})}
 
             size = int(row["size"])
             sx, sy, sz = int(row["posx"]), int(row["posy"]), int(row["posz"])
@@ -28197,6 +28731,11 @@ class PoSWConsensus:
             _r34_dt = time.monotonic() - _r34_t0
             if _r34_dt > 1.0:
                 logger.info(f"[R34] per-move gen size={size} hit={_r34_hit} took {_r34_dt:.1f}s")
+            # MUTATION-13800: wall check, ghost BFS, goal flee and
+            # advisory sealing below all run on the frozen epoch
+            # maze; the base maze is only the formula input.
+            if _mut_state is not None:
+                maze = await self._mut_frozen_for(row, _mut_state, maze)
 
             if not (0 <= nx < size and 0 <= ny < size and 0 <= nz < size):
                 # OOB-SHRINK-1: tick ghost shrink relocates silently;
@@ -28207,6 +28746,7 @@ class PoSWConsensus:
                     "goal": [int(row["goalx"]), int(row["goaly"]), int(row["goalz"])],
                     "movenonce": int(row["movenonce"]),
                     "growthcount": int(row["growthcount"]),
+                    **(_mut_fields(_mut_state) if _mut_state else {}),
                 }
             if maze[nz][ny][nx]:
                 wall_seed = eth_keccak(
@@ -28243,6 +28783,8 @@ class PoSWConsensus:
                             else:
                                 restart_ev = await self._restart_position(dict(row), maze_id, miner_id, size)
                             if restart_ev:
+                                self._mut_epoch_state.pop(self._mut_key(row, maze_id), None)
+                                _mut_state = None
                                 self._set_ghost(row, self._ghost_tuple(restart_ev))
                                 await self.maze_repo.upsert({**dict(row), **restart_ev})
                                 # Propagate ghost-catch shrink to block (consensus sync)
@@ -28267,7 +28809,8 @@ class PoSWConsensus:
                 return False, "Wall hit", {"type": "wall_hit", "seed": wall_seed, "difficulty": difficulty,
                     "ghost": list(resp_ghost) if resp_ghost else None,
                     "position": [sx, sy, sz], "size": size, "movenonce": move_nonce,
-                    "growthcount": int(row["growthcount"])}
+                    "growthcount": int(row["growthcount"]),
+                    **(_mut_fields(_mut_state) if _mut_state else {})}
 
             gx, gy, gz = int(row["goalx"]), int(row["goaly"]), int(row["goalz"])
 
@@ -28312,6 +28855,7 @@ class PoSWConsensus:
                 "caught": caught,
                 "size": size,
                 "growthcount": int(row["growthcount"]),
+                **(_mut_fields(_mut_state) if _mut_state and not caught else {}),
             }
             if caught:
                 new_params = self._compute_new_maze_params(dict(row), self.node.height, eth_keccak(direction.encode() + move_nonce.to_bytes(8, "big")))
@@ -28373,6 +28917,7 @@ class PoSWConsensus:
                     "parent_turbulence": int(row["turbulenceppm"]),
                     "parent_pos_attested": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
                     "parent_movenonce": int(row["movenonce"]),
+                    **(_mut_fields(_mut_state) if _mut_state else {}),
                 }
                 _r30_catch_update = maze_update_event
                 new_maze_id = row.get("maze_id") or miner_id
@@ -28393,6 +28938,8 @@ class PoSWConsensus:
                 self._set_ghost(updated, _new_ghost)
                 self._set_ghost(row, _new_ghost)
                 self._sealed_walls.pop(new_maze_id, None)
+                # MUTATION-13800: new maze/growthcount resets epoch state.
+                self._mut_epoch_state.pop(self._mut_key(row, maze_id), None)
                 try:
                     cur_block = self.node.height + 1
                     await self.node.db.execute_dml(
@@ -28428,6 +28975,9 @@ class PoSWConsensus:
                         else:
                             restart_ev = await self._restart_position(dict(row), maze_id, miner_id, size)
                         if restart_ev:
+                            self._mut_epoch_state.pop(self._mut_key(row, maze_id), None)
+                            for _mk in [k for k in state_info if k.startswith("mut_")]:
+                                state_info.pop(_mk, None)
                             updated.update(restart_ev)
                             state_info["caught"] = True
                             ghost_update = {
@@ -28462,6 +29012,9 @@ class PoSWConsensus:
                                 if (nx, ny, nz) in _adv:
                                     restart_ev = await self._restart_position(dict(row), maze_id, miner_id, size)
                                     if restart_ev:
+                                        self._mut_epoch_state.pop(self._mut_key(row, maze_id), None)
+                                        for _mk in [k for k in state_info if k.startswith("mut_")]:
+                                            state_info.pop(_mk, None)
                                         updated.update(restart_ev)
                                         state_info["caught"] = True
                                         _r30_ghost_update = {
@@ -28548,6 +29101,14 @@ class PoSWConsensus:
                 self._pending_maze_updates.append(_r30_catch_update)
             if _r30_ghost_update is not None:
                 self._pending_maze_updates.append(_r30_ghost_update)
+            if not caught:
+                # Ack carries the NEXT move's epoch state (Rust
+                # ensure_mut_epoch_for_row parity): at an epoch
+                # boundary the pre-move fields made the miner sign
+                # the next move with a stale epoch and get rejected.
+                _next_mut = await self._mut_ensure_state(updated, maze_id)
+                if _next_mut:
+                    state_info.update(_mut_fields(_next_mut))
             return True, "Move accepted", state_info
 
     def _maybe_flee_goal(self, maze, miner_pos, goal_pos, maze_id, size, move_nonce) -> Optional[Tuple[int, int, int]]:
@@ -28867,13 +29428,12 @@ class PoSWConsensus:
     def _heal_note_failure(self, block_id, miner_id=None, reason=""):
         self._heal_reset_if_moved(block_id)
         self._heal_failures += 1
-        _cd_sec = HEAL_COOLDOWN_POST_GATE_SEC if int(block_id) >= NO_ISOLATED_ACTIVATION_HEIGHT else 60.0
         if miner_id:
-            self._heal_cooldown[str(miner_id)] = time.monotonic() + _cd_sec  # RANK-WRAP-13712: 10s post-gate, 60s before (was 180)
+            self._heal_cooldown[str(miner_id)] = time.monotonic() + 10.0  # IMMEDIATE: was 60
         logger.warning(
             f"[AUTO-HEAL] block {block_id} failure "
             f"#{self._heal_failures} ({reason})"
-            + (f" winner {str(miner_id)[:16]} cooldown {_cd_sec:.0f}s" if miner_id else ""))
+            + (f" winner {str(miner_id)[:16]} cooldown 10s" if miner_id else ""))
 
     def _heal_filter_candidates(self, block_id, rows):
         now = time.monotonic()
@@ -29921,6 +30481,7 @@ class PoSWConsensus:
             self._set_ghost(row, ghost_start)
         await self.maze_repo.upsert(row)
         self._sealed_walls[maze_id] = set()
+        self._mut_epoch_state.pop(maze_id, None)
         return row
 
     def _svf_prepare_pending_certificate(self, block_id: int) -> None:
@@ -30645,11 +31206,20 @@ class PoSWConsensus:
         self.node.blocks.append(block)
         self.node.height = block_id + 1
         self.node.last_hash = block["hash"]
-        # REFRESH-STARVE-1: evict only on seal (see
-        # _evict_sealed_refresh); a newer proof received during
-        # signing stays cached for the next block.
+        # REFRESH-STARVE-1: evict only on seal, and only proofs
+        # at/below the sealed composite (a newer proof received
+        # during signing stays for the next block).
         self._evict_sealed_refresh(block)
-        self.node._next_block_time = time.time() + BLOCK_TIME
+        # CADENCE-1: next prep starts a lead before tip+BLOCK_TIME
+        # (adaptive: measured produce cycle, capped), so interval
+        # ~= BLOCK_TIME instead of BLOCK_TIME + cycle.
+        _lead = getattr(self, "_produce_cycle_ema", None) or PRODUCE_PREP_LEAD_SEC
+        _lead = max(1.0, min(float(_lead), min(15.0, BLOCK_TIME * 0.4)))
+        try:
+            _bts = float(block.get("ts", 0) or 0)
+        except Exception:
+            _bts = 0.0
+        self.node._next_block_time = max(time.time() + 0.5, _bts + BLOCK_TIME - _lead) if _bts else time.time() + BLOCK_TIME - _lead
         self._height_last_advanced = time.time()
         if winner_miner_id:
             self.node.total_minted += producer_base_reward
@@ -30893,6 +31463,8 @@ class PoSWConsensus:
             _gx, _gy, _gz = (int(v) for v in _pgoal)
             if (_px + _dx, _py + _dy, _pz + _dz) != (_gx, _gy, _gz):
                 return False
+            if not await self._mut_check_catch_record(rec):
+                return False
             _db_row = await self.maze_repo.get_by_maze_id(_mid)
             if _db_row:
                 _db_pos = [int(_db_row["posx"]), int(_db_row["posy"]), int(_db_row["posz"])]
@@ -30983,7 +31555,7 @@ class PoSWConsensus:
     def _evict_sealed_refresh(self, block):
         """REFRESH-STARVE-1: evict cached refresh proofs only
         when a block sealing them lands (own seal or import),
-        and only at/below the sealed plain move_nonce -- a newer
+        and only at/below the sealed composite mn -- a newer
         proof received during signing stays cached. Selection
         and failed reprep never evict."""
         try:
@@ -30995,36 +31567,10 @@ class PoSWConsensus:
                 if not isinstance(_pr, dict):
                     continue
                 _k = str(_pr.get("maze_id", "") or "").lower()
-                if _k in _lr and int((_lr.get(_k) or {}).get("move_nonce", 0) or 0) <= int(_pr.get("move_nonce", 0) or 0):
+                if _k in _lr and _refresh_mn(_lr.get(_k)) <= _refresh_mn(_pr):
                     _lr.pop(_k, None)
                     if _lra is not None:
                         _lra.pop(_k, None)
-        except Exception:
-            pass
-
-    def _recache_selected_refresh(self):
-        """REFRESH-STARVE-1 re-cache on reprep/signing failure:
-        selection never evicts, so selected proofs normally stay
-        cached for the next round; if one was evicted meanwhile
-        (e.g. a competing block sealed it), put it back with its
-        ORIGINAL receipt time -- TTL is not extended, so a dead
-        miner's proof still expires REFRESH_CACHE_TTL_SEC after
-        receipt and mn_floor/nonce checks block replay."""
-        try:
-            _lr = getattr(self, "_live_refresh", None)
-            if _lr is None:
-                _lr = self._live_refresh = {}
-            _lra = getattr(self, "_live_refresh_at", None)
-            if _lra is None:
-                _lra = self._live_refresh_at = {}
-            _sel_at = getattr(self, "_live_refresh_selected_at", {}) or {}
-            for _pr in (getattr(self, "_live_refresh_proofs", []) or []):
-                if not isinstance(_pr, dict):
-                    continue
-                _k = str(_pr.get("maze_id", "") or "").lower()
-                if _k and _k not in _lr:
-                    _lr[_k] = _pr
-                    _lra[_k] = float(_sel_at.get(_k, 0) or 0) or time.time()
         except Exception:
             pass
 
@@ -31035,8 +31581,16 @@ class PoSWConsensus:
 
     async def produce_block(self) -> bool:
         _gate_at0 = getattr(self.node, "_producer_gate_at", 0.0)
+        _cycle_t0 = time.monotonic()
         try:
             _ok = await self._produce_block_inner()
+            if _ok:
+                # CADENCE-1: measured prep->seal cycle for the
+                # next block's prep lead (bounded at seal).
+                _cycle = time.monotonic() - _cycle_t0
+                if 0 < _cycle < BLOCK_TIME:
+                    _ema = getattr(self, "_produce_cycle_ema", None)
+                    self._produce_cycle_ema = _cycle if not _ema else 0.5 * _ema + 0.5 * _cycle
         except Exception:
             self._set_gate(f"produce_error_{getattr(self.node, 'height', '?')}")
             raise
@@ -31313,11 +31867,105 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
+            _selected_refresh = []
+            _selected_refresh_map = {}
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
                 if not latest or int(latest.get("id", -1)) != block_id - 1:
                     candidate_rows = []
                     latest = None
-                _derived = _derived_eligible(latest, block_id) if latest else {}
+                if latest:
+                    # IMMEDIATE refresh selection BEFORE derived:
+                    # proofs sealed in this block keep live
+                    # candidates (la absent/0 on first new-code
+                    # block) and re-enter dropped maze_state
+                    # mazes at size 6. Oldest la first, cap 128,
+                    # scan bounded. Only proofs whose pub is the
+                    # bound wp, == maze_id, or bound to the owner
+                    # in this node's miner row are sealed.
+                    _owners_sel = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in (latest.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
+                    _sealed_sel = {str(_e["maze_id"]).lower() for _e in (latest.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("seed")}
+                    _parent_cand_sel = {str(_c.get("maze_id", "")).lower() for _c in ((latest.get("lottery_draw") or {}).get("candidates") or []) if isinstance(_c, dict)}
+                    _eff_live_sel, _parent_proofs_sel = _effective_live_fields(latest, _owners_sel)
+                    # REFRESH-STARVE-1: wall-clock TTL ~2 blocks
+                    # from receipt; selection does NOT evict (only
+                    # sealing does, _evict_sealed_refresh). A failed
+                    # signing/reprep round re-selects the same
+                    # proofs instead of losing foreign/old proofs
+                    # whose gossip refill is slower than one round.
+                    # A hoarded proof still cannot drip-feed la
+                    # after death: it expires REFRESH_CACHE_TTL_SEC
+                    # after receipt and mn_floor blocks replay.
+                    _now_sel = time.time()
+                    _at_sel = dict(getattr(self, "_live_refresh_at", {}) or {})
+                    _cache_sel = {_k: _v for _k, _v in dict(getattr(self, "_live_refresh", {}) or {}).items()
+                                  if _now_sel - float(_at_sel.get(_k, 0) or 0) <= REFRESH_CACHE_TTL_SEC}
+                    for _k in list(getattr(self, "_live_refresh", {}) or {}):
+                        if _k not in _cache_sel:
+                            self._live_refresh.pop(_k, None)
+                            if hasattr(self, "_live_refresh_at"):
+                                self._live_refresh_at.pop(_k, None)
+                    _bound_sel = {}
+                    _ingress_sel = {str(_pu.get("maze_id") or "").lower() for _pu in (self._pending_maze_updates or [])
+                                    if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is not None and _pu.get("maze_id")}
+                    _scan_sel = sorted(_cache_sel.items(), key=lambda kv: (_eff_live_sel.get(kv[0], (0, "", 0))[0], kv[0]))[:1024]
+                    for _k, _proof in _scan_sel:
+                        if len(_selected_refresh) >= MAX_MAZE_REFRESH * 4:
+                            break
+                        if _k not in _parent_cand_sel and _k not in _sealed_sel and _k not in _ingress_sel:
+                            # FOREIGN-INGRESS-6: REG-validated local
+                            # row (size>5, seed) + signed refresh is
+                            # ingress proof; catch record often null
+                            # (proof overwritten by shrink) so catch-
+                            # gated entry never happened for m4.
+                            _irow = await self.maze_repo.get_by_maze_id(str(_proof.get("maze_id") or ""))
+                            if not _irow or int(_irow.get("size") or 0) <= MIN_MAZE_SIZE or not _irow.get("seed") or str(_irow.get("minerid") or "") != str(_proof.get("miner_id") or ""):
+                                continue
+                            _ingress_sel.add(_k)
+                        _owner = _owners_sel.get(_k) or str(_proof.get("miner_id", "") or "")
+                        if _owners_sel.get(_k) and str(_proof.get("miner_id", "")) != _owners_sel[_k]:
+                            continue
+                        _pla, _pwp, _pmn = _eff_live_sel.get(_k, (0, "", 0))
+                        if _refresh_mn(_proof) <= _pmn:
+                            continue
+                        _pub = str(_proof.get("pub", "") or "")
+                        if _pwp:
+                            if _pwp.lower() != _pub.lower():
+                                continue
+                        elif _pub.lower() != _k:
+                            _mrow = await self.miner_repo.get(_owner) if _owner else None
+                            _bound = {str((_mrow or {}).get(_f, "") or "").lower() for _f in ("pub", "block_signing_pub")} - {""}
+                            if _pub.lower() not in _bound:
+                                continue
+                            _bound_sel[_k] = _bound
+                        _selected_refresh.append(_proof)
+                    # REFRESH-POISON-1: sanitize exactly as verify
+                    # will judge -- dedupe by proof maze_id (cache
+                    # key may differ), bound from miner row for
+                    # every proof, parent-cand/sealed required.
+                    # Invalid proof is dropped here, never seals
+                    # and poisons self-verify (live 13758).
+                    _dedup_sel = {}
+                    for _pr in _selected_refresh:
+                        _pk = str(_pr.get("maze_id", "") or "").lower()
+                        if _pk and _pk not in _dedup_sel and (_pk in _parent_cand_sel or _pk in _sealed_sel or _pk in _ingress_sel):
+                            _dedup_sel[_pk] = _pr
+                    _bound_all = dict(_bound_sel)
+                    for _pk, _pr in _dedup_sel.items():
+                        # bound only consulted on first-bind (wp
+                        # empty); skip the miner-row DB get otherwise.
+                        if _pk not in _bound_all and not _eff_live_sel.get(_pk, (0, "", 0))[1]:
+                            _own = _owners_sel.get(_pk) or str(_pr.get("miner_id", "") or "")
+                            _mr = await self.miner_repo.get(_own) if _own else None
+                            if _mr:
+                                _bound_all[_pk] = {str(_mr.get(_f, "") or "").lower() for _f in ("pub", "block_signing_pub")} - {""}
+                    _valid_sel = _valid_refresh_proofs({"maze_refresh": list(_dedup_sel.values())}, _eff_live_sel, _owners_sel, _bound_all)
+                    _selected_refresh = [_pr for _pk, _pr in _dedup_sel.items() if _pk in _valid_sel][:MAX_MAZE_REFRESH]
+                    _selected_refresh_map = {str(_pr.get("maze_id", "")).lower(): _pr for _pr in _selected_refresh}
+                    # REFRESH-STARVE-1: no evict here. Proofs stay
+                    # cached until a block sealing them lands
+                    # (_evict_sealed_refresh) or wall TTL expires,
+                    # so reprep after signing failure reuses them.
+                _derived = _derived_eligible(latest, block_id, {"maze_refresh": _selected_refresh}) if latest else {}
                 if not _derived:
                     candidate_rows = []
                 if _derived:
@@ -31325,6 +31973,9 @@ class PoSWConsensus:
                     _pend_proof_set = {(str(_pu.get("maze_id") or "").lower(), _valid_maze_size(_pu.get("new_size"))) for _pu in (self._pending_maze_updates or []) if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is not None}
                     _pend_shrink_map = {(str(_pu.get("maze_id") or "").lower(), _valid_maze_size(_pu.get("new_size"))): _valid_maze_size(_pu.get("old_size")) for _pu in (self._pending_maze_updates or []) if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is None}
                     _rows = []
+                    _state_owner = {str(_e.get("maze_id", "")).lower(): str(_e.get("minerid")) for _e in ((latest or {}).get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
+                    _upd_owner = {str(_u.get("maze_id", "")).lower(): str(_u.get("miner_id")) for _u in ((latest or {}).get("maze_updates") or []) if isinstance(_u, dict) and _u.get("maze_id") and _u.get("miner_id")}
+                    _conn_sign = None
                     for _k, (_mid, _sz) in _derived.items():
                         _row = dict(_local.get(_k) or {})
                         if not _row:
@@ -31374,28 +32025,21 @@ class PoSWConsensus:
                         else:
                             _row["size"] = _sz
                         if not _row.get("minerid"):
-                            # STALE-TIP-FIX4: chain-carried owner from
-                            # parent maze_state, sign relay reachable
-                            # without local maze row. Verify unchanged.
-                            for _e in ((latest or {}).get("maze_state") or []):
-                                if str(_e.get("maze_id", "")).lower() == _k and _e.get("minerid"):
-                                    _row["minerid"] = str(_e.get("minerid"))
-                                    break
+                            # STALE-TIP-FIX4 / ISSUE6-1 owner
+                            # fallbacks via precomputed maps
+                            # (identical result, no per-candidate
+                            # rescan / repeated miner-row gets).
+                            _row["minerid"] = _state_owner.get(_k) or _upd_owner.get(_k) or ""
                         if not _row.get("minerid"):
-                            # ISSUE6-1: parent maze_updates owner,
-                            # then connected miner whose signing
-                            # pub == maze_id (hosted here).
-                            for _u in ((latest or {}).get("maze_updates") or []):
-                                if str(_u.get("maze_id", "")).lower() == _k and _u.get("miner_id"):
-                                    _row["minerid"] = str(_u.get("miner_id"))
-                                    break
-                        if not _row.get("minerid"):
-                            for _cmid in list(self.node.miner_websockets.keys()):
-                                _cmrow = await self.miner_repo.get(_cmid)
-                                _csign = str((_cmrow or {}).get("block_signing_pub") or (_cmrow or {}).get("pub") or "")
-                                if _csign.lower() == _k:
-                                    _row["minerid"] = str(_cmid)
-                                    break
+                            if _conn_sign is None:
+                                _conn_sign = {}
+                                for _cmid in list(self.node.miner_websockets.keys()):
+                                    _cmrow = await self.miner_repo.get(_cmid)
+                                    _csign = str((_cmrow or {}).get("block_signing_pub") or (_cmrow or {}).get("pub") or "")
+                                    if _csign:
+                                        _conn_sign.setdefault(_csign.lower(), str(_cmid))
+                            if _k in _conn_sign:
+                                _row["minerid"] = _conn_sign[_k]
                         _rows.append(_row)
                     candidate_rows = _rows
             self._produce_stage = "candidates"
@@ -31447,8 +32091,8 @@ class PoSWConsensus:
                 _remaining = sorted(_pos, key=lambda p: str(p[1].get("maze_id", "")))
                 _rem_w = _total_w
                 _k = 0
+                _draw_ts = _global_draw_ts(float(latest.get('ts', _stamped_ts - BLOCK_TIME))) if (block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest) else _stamped_ts
                 while _remaining:
-                    _draw_ts = _global_draw_ts(float(latest.get('ts', _stamped_ts - BLOCK_TIME))) if (block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and latest) else _stamped_ts
                     _draw = _maze_ticket(prev_hash, block_id, f"__draw__{_k}", _draw_ts) % _rem_w
                     _acc = 0
                     _pick = len(_remaining) - 1
@@ -31665,31 +32309,20 @@ class PoSWConsensus:
                 if not _ac_taken:
                     self._set_gate(f"no_hosted_derived_{block_id}")
                     logger.warning(f"[ALL-CAUSES-1] block {block_id}: stale parent age {now-prev_ts:.0f}s, no valid hosted derived/swap candidate (hosted={len(self.node.miner_websockets)} derived={len(passing)}) - deferring/broadcast path")
-            # RANK-WRAP-13712 cooldown wait (ported from
-            # combined-14000): post-gate wait at most until the
-            # next 15s rank boundary by parent age, never toward
-            # a takeover threshold that no longer exists; rank
-            # then advances by age and a live candidate seals.
-            if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
+            # Cooldown wait: winner in 10s signing-failure
+            # cooldown, wait at most until the next rank boundary
+            # by wall age (>=13712 every 15s from parent_ts, so
+            # producer advances rank by age, never waits a slot
+            # after block time; <13712 old 300s boundary).
+            if winner_miner_id and not _r50_foreign_winner:
                 _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
                 _age = max(0.0, now - float(prev_ts))
-                _slot_left = (float(prev_ts) + (int(_age // EXPIRY_RANK_SLOT_SEC) + 1) * EXPIRY_RANK_SLOT_SEC) - now
+                _slot = ISSUE6_RANK_SLOT_SEC if block_id >= ISSUE6_ACTIVATION_HEIGHT else GLOBAL_RANK_SLOT_SEC
+                _slot_left = (float(prev_ts) + (int(_age // _slot) + 1) * _slot) - now
                 if _cd_left > 0 and _slot_left > 0:
                     _wait = max(1.0, min(_cd_left, _slot_left, 10.0))
-                    logger.warning(f"[RANK-WRAP-13712] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, next rank slot in {_slot_left:.0f}s - waiting {_wait:.0f}s")
+                    logger.warning(f"[IMMEDIATE] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, next rank slot in {_slot_left:.0f}s - waiting {_wait:.0f}s")
                     self._set_gate(f"signing_cooldown_{block_id}_wait{_wait:.0f}s_next_rank_in{_slot_left:.0f}s")
-                    self.node._next_block_time = time.time() + _wait
-                    return False
-            # CANDIDATE13540 cooldown wait (see node.rs): winner in
-            # signing-failure cooldown, takeover not yet allowed:
-            # bounded 30s wait, no reprepare loop. <13712 only now.
-            elif block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
-                _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
-                _tk_left = (float(prev_ts) + _stale_takeover_threshold(block_id)) - now
-                if _cd_left > 0 and _tk_left > 0:
-                    _wait = max(1.0, min(_cd_left, _tk_left, 30.0))
-                    logger.warning(f"[CANDIDATE13540] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, takeover in {_tk_left:.0f}s - waiting {_wait:.0f}s")
-                    self._set_gate(f"signing_cooldown_{block_id}_wait{_wait:.0f}s_takeover_in{_tk_left:.0f}s")
                     self.node._next_block_time = time.time() + _wait
                     return False
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
@@ -31704,12 +32337,11 @@ class PoSWConsensus:
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
-                    _tk_suffix = "" if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else f"_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}"
-                    self._set_gate(f"winner_no_minerid_rank{rank}_age{int(now-prev_ts)}{_tk_suffix}")
-                    logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, candidates {len(passing)})")
+                    self._set_gate(f"winner_no_minerid_rank{rank}_age{int(now-prev_ts)}")
+                    logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
-            if block_id < NO_ISOLATED_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
+            if block_id < GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # R48-FIX5-1: resolve every candidate's miner once, then
                 # read the recent-winner window (last 20 blocks) a single
                 # time. _r48_recent maps miner_id -> height of its most
@@ -31861,6 +32493,28 @@ class PoSWConsensus:
                     isinstance(_u, dict) and _u.get("caught_at_nonce") is None
                     and (str(_u.get("maze_id") or _u.get("miner_id") or "").lower(),
                          _valid_maze_size(_u.get("new_size"))) in _gq)]
+            # IMMEDIATE mutation quarantine: pending static catches
+            # (no mut_*) seal only in the first immediate block
+            # (parent pre-immediate). After that verify rejects
+            # them, so drop entry-exact here instead of aborting
+            # every seal round; log once per (height,miner,reason).
+            if str((latest or {}).get("build_marker") or (latest or {}).get("build") or "") == BUILD_MARKER:
+                _mut_bad = [_u for _u in _r70_pend_snap if isinstance(_u, dict)
+                            and _u.get("caught_at_nonce") is not None and _u.get("mut_epoch") is None]
+                if _mut_bad:
+                    _bad_ids = {id(_u) for _u in _mut_bad}
+                    _r70_pend_snap = [_u for _u in _r70_pend_snap if id(_u) not in _bad_ids]
+                    self._pending_maze_updates = [_u for _u in (self._pending_maze_updates or []) if id(_u) not in _bad_ids]
+                    _lo = getattr(self, "_immediate_log_once", None)
+                    if _lo is None:
+                        _lo = self._immediate_log_once = set()
+                    if len(_lo) > 8192:
+                        _lo.clear()
+                    for _u in _mut_bad:
+                        _lk = (block_id, str(_u.get("miner_id") or _u.get("maze_id") or ""), "mut_absent")
+                        if _lk not in _lo:
+                            _lo.add(_lk)
+                            logger.warning(f"[IMMEDIATE-MUT] block {block_id}: quarantining pending static catch for {_lk[1][:16]} (no mut_epoch, parent already immediate)")
             # SEAL-STALL-4 (log 2026-12-21 __11, seed stuck 2369 on
             # 2df08fe5): pending also carries updates for ~63 OFFLINE
             # miners whose last maze ballooned to size 49-67 before
@@ -32245,7 +32899,17 @@ class PoSWConsensus:
                     and _valid_maze_size(_e.get("new_size")) == _r51_win_sz
                     and _e.get("caught_at_nonce") is not None
                     for _e in (_att_proof or [])))
-            if (_r50_foreign_winner or _log_relook_broadcast) and int(maze_attestation.get("size", 0) or 0) > MIN_MAZE_SIZE and not _r51_win_proof:
+            # FOREIGN-INGRESS-2: derived candidate size proven by
+            # parent chain (refresh+sealed maze_state entry size6,
+            # +1/block updates); no catch record new_size==derived
+            # for first-entry foreign miner. Guard stalled v4 h44.
+            _derived_win = False
+            try:
+                _dw = (_derived or {}).get(_r51_win_mid.lower())
+                _derived_win = bool(_dw and int(_dw[1]) == int(maze_attestation.get("size", 0) or 0))
+            except Exception:
+                _derived_win = False
+            if (_r50_foreign_winner or _log_relook_broadcast) and int(maze_attestation.get("size", 0) or 0) > MIN_MAZE_SIZE and not _r51_win_proof and not _derived_win:
                 logger.warning(
                     f"[R50-SEAL-GUARD-1] block {block_id} foreign winner {winner_miner_id[:16]} size {maze_attestation.get('size')} has no catch proof on this node -- deferring seal"
                 )
@@ -32289,6 +32953,16 @@ class PoSWConsensus:
                     if _r69_k and _valid_maze_size(_r69_u.get("new_size")) is not None:
                         _r69_last_idx[_r69_k] = _r69_i
                 _r69_pruned_last_shrink = False
+                # O(n) proof index + identity-drop set (was nested
+                # pending scans + per-entry list deletion scans).
+                _r69_proof_idx = {}
+                for _pu in _r69_pend:
+                    if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is not None:
+                        _puk = (str(_pu.get("maze_id") or _pu.get("miner_id") or ""),
+                                _valid_maze_size(_pu.get("new_size")))
+                        if _puk[0] and _puk[1] is not None and _puk not in _r69_proof_idx:
+                            _r69_proof_idx[_puk] = dict(_pu)
+                _r69_drop_ids = set()
                 for _r69_idx, _u in enumerate(_r69_pend):
                     if not isinstance(_u, dict):
                         continue
@@ -32311,19 +32985,7 @@ class PoSWConsensus:
                     # list, but maze_proofs only holds sizes sealed in
                     # earlier blocks — searching only the store blocked the
                     # seal at height 2.)
-                    for _pu in (_r70_pend_snap or []):
-                        if not isinstance(_pu, dict):
-                            continue
-                        if _pu is _u:
-                            continue
-                        _pum = str(_pu.get("maze_id") or _pu.get("miner_id") or "")
-                        if _pum != _umid:
-                            continue
-                        if _valid_maze_size(_pu.get("new_size")) != _ns:
-                            continue
-                        if _pu.get("caught_at_nonce") is not None:
-                            _rec = dict(_pu)
-                            break
+                    _rec = _r69_proof_idx.get((_umid, _ns))
                     if _rec is None and _mpr2 is not None:
                         try:
                             _pr2 = await _mpr2.get_for_size(_umid, _ns)
@@ -32340,14 +33002,7 @@ class PoSWConsensus:
                             # R69: drop only this stale entry from pending;
                             # every other update seals unchanged. Identity
                             # removal so an equal dict elsewhere stays.
-                            for _r69_j, _r69_e in enumerate(_r70_pend_snap):
-                                if _r69_e is _u:
-                                    del _r70_pend_snap[_r69_j]
-                                    break
-                            for _r69_j, _r69_e in enumerate(self._pending_maze_updates or []):
-                                if _r69_e is _u:
-                                    del self._pending_maze_updates[_r69_j]
-                                    break
+                            _r69_drop_ids.add(id(_u))
                             logger.warning(
                                 f"[R69-PRUNE] block {block_id} dropped stale nonce-less "
                                 f"{'shrink' if _r69_shrink else 'update'} for maze {_umid[:16]} "
@@ -32362,17 +33017,7 @@ class PoSWConsensus:
                         # Drop it (list+pending+DB), retry round so
                         # sizes re-resolve from proven state. Verify
                         # unchanged: unprovable growth never seals.
-                        for _r69_j, _r69_e in enumerate(_r70_pend_snap):
-                            if _r69_e is _u:
-                                del _r70_pend_snap[_r69_j]
-                                break
-                        for _r69_j, _r69_e in enumerate(self._pending_maze_updates or []):
-                            if _r69_e is _u:
-                                del self._pending_maze_updates[_r69_j]
-                                break
-                        # GROWTH-QUARANTINE-1: remember the drop so
-                        # a re-queued copy is filtered before the
-                        # next seal round instead of re-poisoning it.
+                        _r69_drop_ids.add(id(_u))
                         _gq = getattr(self, "_growth_quarantine", None)
                         if _gq is None:
                             _gq = self._growth_quarantine = set()
@@ -32390,18 +33035,29 @@ class PoSWConsensus:
                                     str(_u.get("miner_id") or _umid), int(block_id) - 1)
                             except Exception:
                                 pass
-                        logger.warning(
-                            f"[STUCK-HEIGHT-1] block {block_id} dropped unproven "
-                            f"growth for maze {_umid[:16]} to size {_ns} "
-                            f"(no catch record) -- retrying round"
-                        )
+                        _lo = getattr(self, "_immediate_log_once", None)
+                        if _lo is None:
+                            _lo = self._immediate_log_once = set()
+                        if len(_lo) > 8192:
+                            _lo.clear()
+                        _lk = (block_id, _umid, "stuck_height_1")
+                        if _lk not in _lo:
+                            _lo.add(_lk)
+                            logger.warning(
+                                f"[STUCK-HEIGHT-1] block {block_id} dropped unproven "
+                                f"growth for maze {_umid[:16]} to size {_ns} "
+                                f"(no catch record) -- retrying round"
+                            )
                         _r69_pruned_last_shrink = True
                         continue
                     for _fk in ("caught_at_nonce", "caught_by_direction",
                                 "parent_seed", "parent_size", "parent_density",
                                 "parent_turbulence", "parent_mazeroot",
                                 "parent_pos", "parent_goal",
-                                "parent_pos_attested", "parent_movenonce"):
+                                "parent_pos_attested", "parent_movenonce",
+                                "mut_epoch", "mut_entropy_height",
+                                "mut_entropy_hash", "mut_protected_z",
+                                "mut_epoch_len", "mut_start_pos"):
                         if _u.get(_fk) is None and _rec.get(_fk) is not None:
                             _u[_fk] = _rec.get(_fk)
                     logger.info(
@@ -32409,6 +33065,9 @@ class PoSWConsensus:
                         f"size {_ns} proof attached from maze_proofs "
                         f"(nonce {_rec.get('caught_at_nonce')})"
                     )
+                if _r69_drop_ids:
+                    _r70_pend_snap = [_e for _e in _r70_pend_snap if id(_e) not in _r69_drop_ids]
+                    self._pending_maze_updates = [_e for _e in (self._pending_maze_updates or []) if id(_e) not in _r69_drop_ids]
                 if _r69_pruned_last_shrink:
                     # STALE-TIP-FIX3: continue this round with pruned
                     # pending. Derived candidate sizes are exact from
@@ -32489,96 +33148,47 @@ class PoSWConsensus:
                 _ld_cands = []
                 _owners_map = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in ((latest or {}).get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
                 _parent_live, _parent_proofs = _effective_live_fields(latest, _owners_map) if latest else ({}, {})
-                _parent_cand_keys = {str(_c.get("maze_id", "")).lower() for _c in ((latest or {}).get("lottery_draw") or {}).get("candidates") or [] if isinstance(_c, dict)}
-                # REFRESH-STARVE-1: wall-clock TTL ~2 blocks from
-                # receipt; selection does NOT evict live proofs
-                # (only sealing does, _evict_sealed_refresh), it
-                # only prunes TTL-expired ones. A failed
-                # signing/reprep round re-selects the same proofs.
-                _now_sel = time.time()
-                _at_sel = dict(getattr(self, "_live_refresh_at", {}) or {})
-                _refresh_cache = {_k: _v for _k, _v in dict(getattr(self, "_live_refresh", {}) or {}).items()
-                                  if _now_sel - float(_at_sel.get(_k, 0) or 0) <= REFRESH_CACHE_TTL_SEC}
-                for _k in list(getattr(self, "_live_refresh", {}) or {}):
-                    if _k not in _refresh_cache:
-                        self._live_refresh.pop(_k, None)
-                        if hasattr(self, "_live_refresh_at"):
-                            self._live_refresh_at.pop(_k, None)
-                _cand_proofs = []
                 _sorted_pos = sorted(_pos, key=lambda p: str(p[1].get("maze_id", "")))
-                for (_lw, _lrow) in sorted(_sorted_pos, key=lambda p: _parent_live.get(str(p[1].get("maze_id", "")).lower(), (0, "", 0))[0]):
-                    if len(_cand_proofs) >= MAX_MAZE_REFRESH * 4:
-                        break
-                    _k = str(_lrow.get("maze_id", "")).lower()
-                    _proof = _refresh_cache.get(_k)
-                    if not _proof:
-                        continue
-                    _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
-                    if int(_proof.get("move_nonce", 0) or 0) <= _pmn:
-                        continue
-                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and _pwp and _pwp.lower() != str(_proof.get("pub", "")).lower():
-                        continue
-                    _owner = _owners_map.get(_k) or str(_lrow.get("minerid", "") or "")
-                    if _owner and str(_proof.get("miner_id", "")) != _owner:
-                        continue
-                    _cand_proofs.append(_proof)
-                # REFRESH-POISON-1: sanitize exactly as verify
-                # will judge -- dedupe by proof maze_id (cache key
-                # may differ), proof maze must be a parent
-                # candidate (base verify requires its live entry),
-                # then _valid_refresh_proofs checks signature over
-                # the proof's own maze_id, plain nonce > mn floor,
-                # bound wp and owner. An invalid proof is dropped
-                # here, never seals and poisons self-verify every
-                # round (live 13758). Producer policy only; verify
-                # itself is unchanged for sealed blocks.
-                _dedup_sel = {}
-                for _pr in _cand_proofs:
-                    _pk = str(_pr.get("maze_id", "") or "").lower()
-                    if _pk and _pk not in _dedup_sel and _pk in _parent_cand_keys:
-                        _dedup_sel[_pk] = _pr
-                # First-bind (wp empty) producer guard: only seal a
-                # proof whose pub is the maze_id or bound to the
-                # owner in this node's miner row, when that row is
-                # known. Unknown row (foreign miner) is not a
-                # rejection -- verify's first-bind rule applies.
-                for _pk, _pr in list(_dedup_sel.items()):
-                    if _parent_live.get(_pk, (0, "", 0))[1]:
-                        continue
-                    _pub_sel = str(_pr.get("pub", "") or "")
-                    if _pub_sel.lower() == _pk:
-                        continue
-                    _own_sel = _owners_map.get(_pk) or str(_pr.get("miner_id", "") or "")
-                    _mr_sel = None
-                    if _own_sel:
-                        try:
-                            _mr_sel = await self.miner_repo.get(_own_sel)
-                        except Exception:
-                            _mr_sel = None
-                    if _mr_sel:
-                        _bound_sel = {str(_mr_sel.get(_f, "") or "").lower() for _f in ("pub", "block_signing_pub")} - {""}
-                        if _pub_sel.lower() not in _bound_sel:
-                            del _dedup_sel[_pk]
-                _valid_sel = _valid_refresh_proofs({"maze_refresh": list(_dedup_sel.values())}, _parent_live, _owners_map)
-                _selected_refresh = [_pr for _pk, _pr in _dedup_sel.items() if _pk in _valid_sel][:MAX_MAZE_REFRESH]
-                _refresh_map = {str(_pr.get("maze_id", "")).lower(): _pr for _pr in _selected_refresh}
-                _refreshed_keys = set(_refresh_map.keys())
-                self._live_refresh_proofs = list(_selected_refresh) if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else []
-                self._live_refresh_selected_at = {_k: float(_at_sel.get(_k, 0) or 0) or _now_sel for _k in _refreshed_keys}
-                # REFRESH-STARVE-1: no evict here. Proofs stay
-                # cached until a block sealing them lands
-                # (_evict_sealed_refresh) or wall TTL expires, so
-                # reprep after signing failure reuses them
-                # (_recache_selected_refresh on the failure paths).
-                for (_lw, _lrow) in _sorted_pos:
-                    _mid = str(_lrow.get("maze_id", "")); _k = _mid.lower()
-                    _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
-                    _proof = _refresh_map.get(_k) or {}
-                    _is_ref = _k in _refreshed_keys
-                    _la = int(block_id) if (_is_ref or _mid == str(winner)) else (_pla if _pla else (NO_ISOLATED_ACTIVATION_HEIGHT if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else int(block_id)))
-                    _wp = _pwp or (str(_proof.get("pub", "") or "") if (_is_ref or block_id < NO_ISOLATED_ACTIVATION_HEIGHT) else "")
-                    _mn = max(_pmn, int(_proof.get("move_nonce", 0) or 0)) if _is_ref else _pmn
-                    _ld_cands.append({"maze_id": _mid, "size": int(_lrow.get("size", 0)), "weight": int(_lw), "la": int(_la), "wp": _wp, "mn": int(_mn)})
+                if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
+                    # Seal exactly the refresh set derived() used.
+                    _refreshed_keys = set(_selected_refresh_map.keys())
+                    self._live_refresh_proofs = list(_selected_refresh)
+                    for (_lw, _lrow) in _sorted_pos:
+                        _mid = str(_lrow.get("maze_id", "")); _k = _mid.lower()
+                        _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
+                        _proof = _selected_refresh_map.get(_k) or {}
+                        _is_ref = _k in _refreshed_keys
+                        _la = int(block_id) if (_is_ref or _mid == str(winner)) else (int(_pla) if _k in _parent_live else int(block_id) - 1)
+                        _wp = _pwp or str(_proof.get("pub", "") or "") or (_mid if _mid == str(winner) else "")
+                        _mn = max(_pmn, _refresh_mn(_proof)) if _is_ref else _pmn
+                        _ld_cands.append({"maze_id": _mid, "size": int(_lrow.get("size", 0)), "weight": int(_lw), "la": int(_la), "wp": _wp, "mn": int(_mn)})
+                else:
+                    _refresh_cache = dict(getattr(self, "_live_refresh", {}) or {})
+                    _refreshed_keys = set()
+                    for (_lw, _lrow) in sorted(_sorted_pos, key=lambda p: _parent_live.get(str(p[1].get("maze_id", "")).lower(), (0, "", 0))[0]):
+                        if len(_refreshed_keys) >= MAX_MAZE_REFRESH:
+                            break
+                        _k = str(_lrow.get("maze_id", "")).lower()
+                        _proof = _refresh_cache.get(_k)
+                        if not _proof:
+                            continue
+                        _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
+                        if _refresh_mn(_proof) <= _pmn:
+                            continue
+                        _owner = _owners_map.get(_k) or str(_lrow.get("minerid", "") or "")
+                        if _owner and str(_proof.get("miner_id", "")) != _owner:
+                            continue
+                        _refreshed_keys.add(_k)
+                    self._live_refresh_proofs = [_refresh_cache[_k] for _k in _refreshed_keys]
+                    for (_lw, _lrow) in _sorted_pos:
+                        _mid = str(_lrow.get("maze_id", "")); _k = _mid.lower()
+                        _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
+                        _proof = _refresh_cache.get(_k) or {}
+                        _is_ref = _k in _refreshed_keys
+                        _la = int(block_id) if (_is_ref or _mid == str(winner)) else int(_pla or block_id)
+                        _wp = _pwp or str(_proof.get("pub", "") or "")
+                        _mn = max(_pmn, _refresh_mn(_proof)) if _is_ref else _pmn
+                        _ld_cands.append({"maze_id": _mid, "size": int(_lrow.get("size", 0)), "weight": int(_lw), "la": int(_la), "wp": _wp, "mn": int(_mn)})
                 _ld_widx = None
                 for _li, (_lt, _lrow) in enumerate(passing):
                     if str(_lrow.get("maze_id", "")) == str(winner):
@@ -32586,15 +33196,11 @@ class PoSWConsensus:
                         break
                 if _ld_widx is None:
                     logger.warning(f"[PoSW] Lottery winner {str(winner)[:16]} not in passing for block {block_id} - skipping seal")
-                    self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                     self._heal_note_failure(block_id, winner_miner_id, "winner not in passing")
                     self.node._next_block_time = time.time() + 5.0
                     return False
                 _lottery_draw = {"candidates": _ld_cands, "rank": int(rank), "winner_index": int(_ld_widx), "takeover": bool(int(_ld_widx) != int(rank)), "eligible_commitment": (_eligible_commitment_live(_ld_cands) if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else _eligible_commitment(_ld_cands)), "eligible_count": len(_ld_cands)}
                 if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
-                    # MN-FLOOR (plain mn): carry dropped
-                    # candidates' last sealed mn so a cached proof
-                    # cannot replay-resurrect them after expiry.
                     _lottery_draw["mn_floor"] = _mn_floor_for(latest, {str(_c.get("maze_id", "")).lower() for _c in _ld_cands})
             # TX-LOCK-RELEASE-1 Stage 1: stage the candidate inside a transaction,
             # then roll it back. The staged data (unsigned block, state root, txs)
@@ -32730,7 +33336,6 @@ class PoSWConsensus:
                     self.node._block_sign_futures.pop(winner_miner_id, None)
                     self.node._late_sign_hold.pop(block_id, None)
                     logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
-                    self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                     self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
                     await _rollback_producer_credit()
                     self.node._next_block_time = time.time() + 5.0
@@ -32757,7 +33362,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)  # URGENT-STALL13758 fail-fast broadcast5/relay10/local10
+                _ss3_deadline = time.monotonic() + (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)  # FAST-FAIL broadcast5/relay15/local30 (rs parity)
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -32848,7 +33453,6 @@ class PoSWConsensus:
                 else:
                     logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
                 self._set_gate(f"signing_timeout_{block_id}_winner{winner_miner_id[:16]}")
-                self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                 self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
                 # LOG6-4: redraw immediately, next hosted candidate.
@@ -32858,7 +33462,6 @@ class PoSWConsensus:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._late_sign_hold.pop(block_id, None)
                 logger.error(f"[PoSW] Error receiving signed block from {winner_miner_id[:16]}: {e} — skipping block {block_id}")
-                self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                 # MINER-MEDIUM-3: a transport/transient error is not a
                 # refusal - no slash. A delivered timeout is slashed
                 # at redraw (R48-FIX4-TIMEOUT-1), not here either.
@@ -32919,6 +33522,15 @@ class PoSWConsensus:
         retried on a later tick."""
         mid = mz["maze_id"]
         sz = int(mz["size"])
+        # MUTATION-13800: tick ghost paths on the same frozen maze
+        # the miner moves in (existing epoch state only; the tick
+        # never creates epoch state or changes entropy timing).
+        _mut_st = self._mut_current_state(mz, mid)
+        if _mut_st is not None and int(getattr(self.node, "height", 0) or 0) >= MUTATION_ACTIVATION_HEIGHT:
+            try:
+                maze_arr = await self._mut_frozen_for(mz, _mut_st, maze_arr)
+            except Exception:
+                pass
         gpos = self._ghost_tuple(mz)
         mx, my, mz_pos = int(mz["posx"]), int(mz["posy"]), int(mz["posz"])
         miner_pos = (mx, my, mz_pos)
@@ -33985,7 +34597,7 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
                             my_priv_key: str, my_pub_key: str,
                             allow_genesis_learn: bool = False) -> Optional[EncryptedPeer]:
     """Perform a Noise-like handshake over a raw TCP connection."""
-    global _node_genesis_hash, _node_genesis_data, FORK_ID
+    global _node_genesis_hash, _node_genesis_data, FORK_ID, _BUILD_GATE_REJECTIONS
     try:
         writer.write(P2P_MAGIC)
         await writer.drain()
@@ -34057,13 +34669,14 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         "node_id": my_node_id,
         "height": my_height,
         "version": my_version,
+        "build": BUILD_MARKER,
+        "build_marker": BUILD_MARKER,
         "session_id": session_id.hex(),
         "pub_key": my_pub_key,
         "auth_sig": auth_sig,
         "p2p_port": P2P_PORT,
         "genesis_hash": _node_genesis_hash,
         "fork_id": FORK_ID,
-        "build_marker": BUILD_MARKER,
     }
     if not _node_genesis_hash:
         hello_dict["want_genesis"] = True
@@ -34099,11 +34712,6 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
 
     if remote_hello.get("session_id") != session_id.hex():
         return None
-    # EXPIRY-IMMEDIATE build gate: outdated peer nodes kicked
-    # (rejoin after update); miner connections unaffected.
-    if str(remote_hello.get("build_marker", "") or "") != BUILD_MARKER:
-        logger.warning(f"[P2P] Peer build gate: remote marker={remote_hello.get('build_marker')!r} != {BUILD_MARKER!r} - disconnecting outdated node")
-        return None
 
     # Peer address for logging (must be before genesis check)
     peername = writer.get_extra_info('peername')
@@ -34114,6 +34722,12 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
     else:
         addr_str = str(peername)
 
+    # BUILD-GATE before genesis learn: outdated peer never
+    # teaches genesis, never registers. Disconnect, no ban.
+    if not _build_gate_ok(remote_hello.get("build_marker")):
+        _BUILD_GATE_REJECTIONS += 1
+        logger.warning(f"[BUILD-GATE] rejected peer {addr_str}: build_marker={remote_hello.get('build_marker')!r} required={BUILD_MARKER!r} rejections={_BUILD_GATE_REJECTIONS} (disconnect, no ban; update and rejoin)")
+        return None
     remote_genesis = remote_hello.get("genesis_hash", "")
     remote_genesis_body = remote_hello.get("genesis_body")
     remote_want_genesis = remote_hello.get("want_genesis", False)
@@ -35302,6 +35916,19 @@ class P2PNode:
                         # before); invalid payloads must not
                         # be re-relayed.
                         self._update_reputation(peer, "invalid_block")
+                        # BUILD-GATE spoof: rejected block not
+                        # sealed by current build -> disconnect
+                        # sender (no ban record; rejoin after
+                        # update). Marker claim is only a gate;
+                        # consensus verify just enforced it.
+                        if not _build_gate_ok(block_data.get("build_marker") or block_data.get("build")):
+                            logger.warning(f"[BUILD-GATE] disconnecting peer {peer.address}: rejected block {block_data.get('id')} build_marker={block_data.get('build_marker')!r} required={BUILD_MARKER!r}")
+                            self.peers.pop(peer.address, None)
+                            try:
+                                peer.writer.close()
+                            except Exception:
+                                pass
+                            return
                         # R24 (F11): remember the rejection for 60 s.
                         self._rejected_block_hashes[str(block_data.get("hash", ""))] = time.time() + 60.0
                         self._unmark_seen_block(str(block_data.get("hash", "")))
@@ -35540,6 +36167,51 @@ class P2PNode:
                         # skip line below; "" when the snapshot applied or
                         # was never attempted.
                         _g_snap_note = ""
+                        # NO-ISOLATED refresh ingress: cache a
+                        # verified signed gossip move even when this
+                        # node has no local maze row / snapshot merge
+                        # fails, so any producer can seal refresh for
+                        # non-hosted live miners within expiry.
+                        # Selection still gates owner + bound pub.
+                        try:
+                            if req.get("move_nonce") is not None and req.get("growthcount") is not None:
+                                _rf_row = await self.node.maze_repo.get_by_maze_id(g_maze)
+                                if not _rf_row:
+                                    _rf_row = await self.node.maze_repo.get_for_miner(g_miner, g_maze)
+                                _rf_mrow = await self.node.miner_repo.get(g_miner)
+                                _rf_pubs = []
+                                for _pk in ((_rf_mrow or {}).get("pub"), (_rf_mrow or {}).get("block_signing_pub"), req.get("pub"), g_maze):
+                                    if _pk and str(_pk) not in _rf_pubs:
+                                        _rf_pubs.append(str(_pk))
+                                _rf_auth = self.node.consensus._move_auth_bytes(
+                                    g_miner, g_maze, int(req["growthcount"]),
+                                    int(req["move_nonce"]), g_dir,
+                                    mut_epoch=req.get("mut_epoch"),
+                                    mut_entropy_height=req.get("mut_entropy_height"))
+                                _rf_pub = next((_pk for _pk in _rf_pubs if verify_signature_bytes(_pk, _rf_auth, g_sig)), "")
+                                if _rf_pub and (not _rf_row or str(_rf_row.get("minerid") or "") == str(g_miner)):
+                                    _lr = getattr(self.node.consensus, "_live_refresh", None)
+                                    if _lr is None:
+                                        _lr = self.node.consensus._live_refresh = {}
+                                    _rf_key = str((_rf_row or {}).get("maze_id") or g_maze).lower()
+                                    if _refresh_mn({"growthcount": int(req["growthcount"]), "move_nonce": int(req["move_nonce"])}) > _refresh_mn(_lr.get(_rf_key)):
+                                        _rf_ent = {"maze_id": str((_rf_row or {}).get("maze_id") or g_maze),
+                                            "signed_maze_id": str(g_maze), "miner_id": g_miner,
+                                            "pub": _rf_pub, "growthcount": int(req["growthcount"]),
+                                            "move_nonce": int(req["move_nonce"]),
+                                            "direction": g_dir, "signature": g_sig}
+                                        if req.get("mut_epoch") is not None:
+                                            _rf_ent["mut_epoch"] = int(req["mut_epoch"])
+                                            _rf_ent["mut_entropy_height"] = int(req.get("mut_entropy_height") or 0)
+                                        if len(_lr) > 8192:
+                                            _lr.clear()
+                                        _lr[_rf_key] = _rf_ent
+                                        _lra = getattr(self.node.consensus, "_live_refresh_at", None)
+                                        if _lra is None:
+                                            _lra = self.node.consensus._live_refresh_at = {}
+                                        _lra[_rf_key] = time.time()
+                        except Exception:
+                            pass
                         if g_snap and req.get("move_nonce") is not None:
                             g_local = await self.node.maze_repo.get_by_maze_id(g_maze)
                             g_mrow = await self.node.miner_repo.get(g_miner) if g_miner else None
@@ -35586,7 +36258,9 @@ class P2PNode:
                                 g_auth = self.node.consensus._move_auth_bytes(
                                     g_miner, g_local.get("maze_id") or g_miner,
                                     int(req.get("growthcount", g_local.get("growthcount", 0))),
-                                    int(req["move_nonce"]), g_dir)
+                                    int(req["move_nonce"]), g_dir,
+                                    mut_epoch=req.get("mut_epoch"),
+                                    mut_entropy_height=req.get("mut_entropy_height"))
                                 if verify_signature_bytes(g_pub, g_auth, g_sig) or (
                                         str(g_local.get("maze_id") or "").startswith("04")
                                         and verify_signature_bytes(str(g_local["maze_id"]), g_auth, g_sig)):
@@ -35595,13 +36269,17 @@ class P2PNode:
                                         if _lr is None:
                                             _lr = self.node.consensus._live_refresh = {}
                                         _gk = str(g_local.get("maze_id") or g_maze).lower()
-                                        if int(req["move_nonce"]) > int((_lr.get(_gk) or {}).get("move_nonce", 0) or 0):
-                                            _lr[_gk] = {"maze_id": str(g_local.get("maze_id") or g_maze),
+                                        if _refresh_mn({"growthcount": int(req.get("growthcount", g_local.get("growthcount", 0))), "move_nonce": int(req["move_nonce"])}) > _refresh_mn(_lr.get(_gk)):
+                                            _lr_ent = {"maze_id": str(g_local.get("maze_id") or g_maze),
+                                                "signed_maze_id": str(g_maze),
                                                 "miner_id": g_miner, "pub": g_pub,
                                                 "growthcount": int(req.get("growthcount", g_local.get("growthcount", 0))),
                                                 "move_nonce": int(req["move_nonce"]),
                                                 "direction": g_dir, "signature": g_sig}
-                                            # REFRESH-STARVE-1: wall-clock receipt for TTL.
+                                            if req.get("mut_epoch") is not None:
+                                                _lr_ent["mut_epoch"] = int(req["mut_epoch"])
+                                                _lr_ent["mut_entropy_height"] = int(req.get("mut_entropy_height") or 0)
+                                            _lr[_gk] = _lr_ent
                                             _lra = getattr(self.node.consensus, "_live_refresh_at", None)
                                             if _lra is None:
                                                 _lra = self.node.consensus._live_refresh_at = {}
@@ -35646,7 +36324,9 @@ class P2PNode:
                         if not g_applied:
                             before_n = len(self.node.consensus._pending_maze_updates)
                             g_ok, g_msg, _g_state = await self.node.consensus.process_move(
-                                g_miner, g_maze, g_dir, g_sig, None)
+                                g_miner, g_maze, g_dir, g_sig, None,
+                                mut_epoch=req.get("mut_epoch"),
+                                mut_entropy_height=req.get("mut_entropy_height"))
                             if g_ok:
                                 if _is_foreign:
                                     # R50-LOTTERY-1: a foreign catch
@@ -35783,12 +36463,14 @@ class P2PNode:
         peer._send_counter += 1
         try:
             peer.send_queue.put_nowait((prio, peer._send_counter, msg_type, payload))
+            return True
         except asyncio.QueueFull:
             # R24 (F10): a full local send queue is OUR
             # slowness, not the peer's fault — do not charge
             # the peer's reputation for it (3 drops used to
             # ban the victim).
             logger.debug(f"[P2P] Send queue full for {peer.address}, dropping type={msg_type}")
+            return False
 
     async def broadcast_message(self, msg_type: int, payload: bytes, exclude: Set[str] = None):
         if exclude is None:
@@ -35797,13 +36479,18 @@ class P2PNode:
             peers_list = list(self.peers.values())
         peers_list = [p for p in peers_list if p.address not in exclude and not p.banned]
         if not peers_list:
-            return
+            return 0
+        # IMMEDIATE relay: MSG_SIGN_REQ exempt from gossip fanout,
+        # sign request goes to ALL peers (host unknown case).
         if len(peers_list) <= self.gossip_fanout or msg_type in (MSG_NEW_BLOCK, MSG_MAZE_REG, MSG_SIGN_REQ):
             selected = peers_list
         else:
             selected = random.sample(peers_list, self.gossip_fanout)
+        _delivered = 0
         for peer in selected:
-            self._track_task(asyncio.create_task(self._send_message(peer, msg_type, payload)))
+            if await self._send_message(peer, msg_type, payload):
+                _delivered += 1
+        return _delivered
 
     def _check_rate_limit(self, peer: EncryptedPeer, msg_type: int) -> bool:
         """Check if peer has exceeded rate limit for message type. Returns True if allowed."""
@@ -37908,6 +38595,13 @@ class P2PNode:
                     _pv = _prev_mazes.get(str(mid)) or {}
                     _same = str(_pv.get("minerid") or "") == str(m.get("minerid", ""))
                     await db.execute_dml(_ins("minermazes", maze_cols), mid, m.get("minerid", ""), size, int(m.get("walldensityppm", 0)), str(m.get("seed", "")), int(_pv.get("posx", 0) or 0) if _same else 0, int(_pv.get("posy", 0) or 0) if _same else 0, int(_pv.get("posz", 0) or 0) if _same else 0, int(m.get("goalx", 0)), int(m.get("goaly", 0)), int(m.get("goalz", 0)), int(_pv.get("movenonce", 0) or 0) if _same else 0, int(_pv.get("consecutivewallhits", 0) or 0) if _same else 0, int(_pv.get("turbulenceppm", 0) or 0) if _same else 0, int(_pv.get("growthcount", 0) or 0) if _same else 0, int(_pv.get("knowledge", 0) or 0) if _same else 0, int(_pv.get("lastgoalheight", 0) or 0) if _same else 0, height, str(_pv.get("mazeroot", "") or "") if _same else "", None, 0, int(_pv.get("lastknowledgeheight", 0) or 0) if _same else 0, now, now, int(_pv.get("ghostx", 0) or 0) if _same else 0, int(_pv.get("ghosty", 0) or 0) if _same else 0, int(_pv.get("ghostz", 0) or 0) if _same else 0)
+                # FOREIGN-INGRESS-7: snapshot mazes are attested
+                # only; deleting local non-attested rows reset
+                # hosted miners to size5/gc0 on rejoin, refresh mn
+                # floor then rejected every later proof forever.
+                for _mid, _pv in _prev_mazes.items():
+                    if _mid not in mazes and _pv.get("seed"):
+                        await db.execute_dml(_ins("minermazes", maze_cols), *[_pv.get(_c) for _c in maze_cols])
                 await db.execute_dml("DELETE FROM svf_profiles")
                 for tok, reg in svfregs.items():
                     profile = {"schema_version": SVF_PROFILE_SCHEMA_VERSION, "family_id": SVF_PROFILE_FAMILY_ID, "sample_blocks": int(reg.get("sample_blocks", 0)), "min_distinct_winners": int(reg.get("min_distinct_winners", 0)), "min_growth_blocks": int(reg.get("min_growth_blocks", 0)), "min_total_attestation_weight": int(reg.get("min_total_attestation_weight", 0))}
@@ -41464,7 +42158,7 @@ class MicroCoreNode:
                     return False
                 _gpts = float(_gpar.get('ts') or 0)
                 _ld_draw_ts = _global_draw_ts(_gpts)
-                _derived = {k: v[1] for k, v in _derived_eligible(_gpar, int(block.get('id', 0))).items()}
+                _derived = {k: v[1] for k, v in _derived_eligible(_gpar, int(block.get('id', 0)), block).items()}
                 _chain_sizes = dict(_derived)
                 _chain_owners = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in (_gpar.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
                 _sealed = {str(_c.get("maze_id","")).lower(): int(_c.get("size",0)) for _c in _ld_cands}
@@ -41539,59 +42233,60 @@ class MicroCoreNode:
                     if not isinstance(_refresh_arr, list) or len(_refresh_arr) > MAX_MAZE_REFRESH:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 maze_refresh oversize - rejecting")
                         return False
-                    # MN-FLOOR: effective live = parent candidates
-                    # + parent mn_floor + parent refresh proofs
-                    # (plain mn). On a base-sealed parent this is
-                    # exactly _candidate_live_fields, so already-
-                    # sealed >=13712 blocks verify unchanged.
                     _parent_live, _parent_proofs = _effective_live_fields(_gpar, _chain_owners)
-                    _valid_proofs = _valid_refresh_proofs(block, _parent_live, _chain_owners)
+                    _sealed_proof_keys = {str(_e["maze_id"]).lower() for _e in (_gpar.get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("seed")}
+                    _parent_cand_keys = {str(_c.get("maze_id", "")).lower() for _c in ((_gpar.get("lottery_draw") or {}).get("candidates") or []) if isinstance(_c, dict)}
+                    _bound = {}
+                    for _pr in _refresh_arr:
+                        if not isinstance(_pr, dict):
+                            continue
+                        _k = str(_pr.get("maze_id", "") or "").lower()
+                        if _parent_live.get(_k, (0, "", 0))[1]:
+                            continue  # wp bound: bound set never consulted
+                        _owner = _chain_owners.get(_k) or str(_pr.get("miner_id", "") or "")
+                        if _owner and _k not in _bound:
+                            try:
+                                _mrow = await self.miner_repo.get(_owner)
+                            except Exception:
+                                _mrow = None
+                            if _mrow:
+                                _bound[_k] = {str(_mrow.get(_f, "") or "").lower() for _f in ("pub", "block_signing_pub")} - {""}
+                    # FOREIGN-INGRESS-4: first-entry refresh seals
+                    # with its caught maze_update in same block.
+                    _ingress_keys = {str(_u.get("maze_id") or "").lower() for _u in (block.get("maze_updates") or [])
+                                     if isinstance(_u, dict) and _u.get("caught_at_nonce") is not None and _u.get("maze_id")}
+                    _ingress_keys |= {str(_e.get("maze_id") or "").lower() for _e in (block.get("maze_state") or [])
+                                      if isinstance(_e, dict) and _e.get("maze_id") and _e.get("seed") and _e.get("minerid")}
+                    _valid_proofs = _valid_refresh_proofs(block, _parent_live, _chain_owners, _bound)
                     _seen_refresh = set()
                     for _pr in _refresh_arr:
                         _k = str((_pr or {}).get("maze_id", "") or "").lower() if isinstance(_pr, dict) else ""
-                        if not _k or _k in _seen_refresh or _k not in _valid_proofs:
+                        if not _k or _k in _seen_refresh or _k not in _valid_proofs or (_k not in _parent_cand_keys and _k not in _sealed_proof_keys and _k not in _ingress_keys):
                             logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 invalid/duplicate maze_refresh {_k} - rejecting")
                             return False
                         _seen_refresh.add(_k)
-                    # MN-FLOOR (plain mn): exact recompute when the
-                    # field is present. Absent = legacy
-                    # expiry-immediate sealed block (>=13712 blocks
-                    # already on chain carry no mn_floor) -- accept
-                    # exactly as base did, or fresh import of the
-                    # sealed chain would reject them. Urgent
-                    # producers always seal it; an omitting block
-                    # is no worse than base, and the floor resumes
-                    # from the next urgent block's candidates.
-                    if "mn_floor" in _ld:
-                        _expect_floor = _mn_floor_for(_gpar, {str(_c.get("maze_id", "")).lower() for _c in _ld_cands if isinstance(_c, dict)})
-                        _sealed_floor = _ld.get("mn_floor")
-                        try:
-                            _sealed_floor_norm = {str(_k).lower(): int(_v or 0) for _k, _v in _sealed_floor.items()} if isinstance(_sealed_floor, dict) else None
-                        except Exception:
-                            _sealed_floor_norm = None
-                        if _sealed_floor_norm != _expect_floor:
-                            logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 mn_floor mismatch - rejecting")
-                            return False
+                    _expect_floor = _mn_floor_for(_gpar, {str(_c.get("maze_id", "")).lower() for _c in _ld_cands if isinstance(_c, dict)})
+                    _sealed_floor = _ld.get("mn_floor") or {}
+                    if not isinstance(_sealed_floor, dict) or {str(_k).lower(): int(_v or 0) for _k, _v in _sealed_floor.items()} != _expect_floor:
+                        logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 mn_floor mismatch - rejecting")
+                        return False
                     for _c in _ld_cands:
                         _k = str(_c.get("maze_id", "")).lower()
                         if _c.get("la") is None or int(_c.get("la", 0)) > int(block.get("id", 0)):
                             logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} la missing/future - rejecting")
                             return False
-                        if _k in _parent_live:
-                            _pla, _pwp, _pmn = _parent_live[_k]
-                            _proof = _valid_proofs.get(_k)
-                            _expect_la = int(block.get("id", 0)) if (_proof or _k == str(att_mid).lower()) else (_pla if _pla else NO_ISOLATED_ACTIVATION_HEIGHT)
-                            _expect_mn = max(_pmn, _proof[0]) if _proof else _pmn
-                            if int(_c.get("la", 0)) != _expect_la or int(_c.get("mn", 0) or 0) != _expect_mn:
-                                logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} la/mn transition mismatch - rejecting")
-                                return False
-                            _wp = str(_c.get("wp", "") or "")
-                            if _pwp and _wp.lower() != _pwp.lower():
-                                logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp changed - rejecting")
-                                return False
-                            if not _pwp and _wp and not (_proof and _wp.lower() == _proof[1].lower()):
-                                logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp first-bind without valid proof - rejecting")
-                                return False
+                        _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
+                        _proof = _valid_proofs.get(_k)
+                        _expect_la = int(block.get("id", 0)) if (_proof or _k == str(att_mid).lower()) else (int(_pla) if _k in _parent_live else int(block.get("id", 0)) - 1)
+                        _expect_mn = max(_pmn, _proof[0]) if _proof else _pmn
+                        if int(_c.get("la", 0)) != _expect_la or int(_c.get("mn", 0) or 0) != _expect_mn:
+                            logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} la/mn mismatch - rejecting")
+                            return False
+                        _wp = str(_c.get("wp", "") or "")
+                        _expect_wp = _pwp or (_proof[1] if _proof else "") or (str(_c.get("maze_id", "")) if _k == str(att_mid).lower() else "")
+                        if _wp.lower() != _expect_wp.lower():
+                            logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp mismatch (bound wp immutable, first-bind only via valid proof/winner attestation) - rejecting")
+                            return False
             _ld_rem = sorted(_ld_pos, key=lambda p: str(p[1].get("maze_id", "")))
             _ld_rem_w = sum(_w for _w, _ in _ld_rem)
             _ld_passing = []
@@ -41824,6 +42519,15 @@ class MicroCoreNode:
                     if (dest_x, dest_y, dest_z) != (gx, gy, gz):
                         logger.warning(f"[Verify] Block {block['id']} goal mismatch for {mid[:16]}: step to ({dest_x},{dest_y},{dest_z}) != goal ({gx},{gy},{gz})")
                         return False
+                    _allow_absent_mut = (
+                        str(block.get("build_marker") or block.get("build") or "") != BUILD_MARKER
+                        or str((locals().get("_gpar") or {}).get("build_marker") or (locals().get("_gpar") or {}).get("build") or "") != BUILD_MARKER)
+                    if not await self.consensus._mut_check_catch_record(
+                            update, block_id=int(block.get("id", 0) or 0),
+                            branch=_branch, strict_absent=True,
+                            allow_absent=_allow_absent_mut):
+                        logger.warning(f"[Verify] Block {block['id']} mutation attestation invalid for {mid[:16]}")
+                        return False
                     # local row is orphaned-tip state - it must never decide
                     if isinstance(_maze_base, dict):
                         db_row = _maze_base.get(mid)
@@ -41943,6 +42647,10 @@ class MicroCoreNode:
                     _dx, _dy, _dz = self.consensus.DIRS[_pdir]
                     if (_px + _dx, _py + _dy, _pz + _dz) != (int(_ppg[0]), int(_ppg[1]), int(_ppg[2])):
                         logger.warning(f"[Verify] Block {block['id']} attestation_proof goal mismatch — rejected")
+                        return False
+                    if not await self.consensus._mut_check_catch_record(
+                            _pe, block_id=int(block.get("id", 0) or 0), branch=_branch):
+                        logger.warning(f"[Verify] Block {block['id']} attestation_proof mutation attestation invalid — rejected")
                         return False
                 except Exception as _pe2_e:
                     logger.warning(f"[Verify] Block {block['id']} attestation_proof parent check failed: {_pe2_e}")
@@ -44638,8 +45346,19 @@ class MicroCoreNode:
                     if _k in _e and _k != "maze_id":
                         row[_k] = _e[_k]
                 _sz = int(row.get("size") or MIN_MAZE_SIZE)
-                for _k in ("posx","posy","posz","goalx","goaly","goalz"):
-                    row[_k] = max(0, min(int(row.get(_k) or 0), _sz - 1))  # EISBERG-1 goal OOB repair
+                # JOINER-ROOT-1: clamp only the local position. The
+                # goal is a committed maze_state column the sealed
+                # state_root commits to verbatim; clamping it to the
+                # local row size (which live move/reg gossip may
+                # have shrunk to 5 while history import is still at
+                # an old height) rewrites committed state and the
+                # post-apply root can never match (closed-test
+                # fresh joiner wedged at block 21: goals (9,4,2)/
+                # (4,12,3) clamped to size-5 rows). A goal OOB for
+                # the local size is repaired at use time
+                # (_load_or_create_maze / get_maze_state), never here.
+                for _k in ("posx","posy","posz"):
+                    row[_k] = max(0, min(int(row.get(_k) or 0), _sz - 1))
                 row["updatedat"] = int(time.time())
                 row.setdefault("createdat", int(time.time()))
                 await self.maze_repo.upsert(row)
@@ -44658,7 +45377,8 @@ class MicroCoreNode:
                     "walldensityppm": _e.get("walldensityppm", MIN_WALL_DENSITY_PPM),
                     "seed": _e.get("seed", ""),
                     "posx": 0, "posy": 0, "posz": 0,
-                    "goalx": max(0, min(int(_e.get("goalx") or 0), _new_size - 1)), "goaly": max(0, min(int(_e.get("goaly") or 0), _new_size - 1)), "goalz": max(0, min(int(_e.get("goalz") or 0), _new_size - 1)),
+                    # JOINER-ROOT-1: committed goal verbatim (see above).
+                    "goalx": int(_e.get("goalx") or 0), "goaly": int(_e.get("goaly") or 0), "goalz": int(_e.get("goalz") or 0),
                     "movenonce": 0, "consecutivewallhits": 0, "turbulenceppm": 0, "growthcount": 0,
                     "knowledge": 0, "lastgoalheight": _bid, "lastactiveheight": _bid,
                     "mazeroot": "", "invitedguest": None, "guestlock": False,
@@ -44988,6 +45708,21 @@ class MicroCoreNode:
                     if isinstance(_u, dict) and (_u.get("maze_id") or _u.get("miner_id")):
                         _cand_maze_keys.append(f"maze:{_u.get('maze_id') or _u.get('miner_id')}")
                 _cand_maze_keys = [k for k in _cand_maze_keys if f"mazeatt:{k[5:]}" in _post_snap]
+                # STATE-ROOT-LOCAL-4: importer-local attested mazes the
+                # producer never held (foreign-hosted miners attested
+                # on their host) are in this snapshot but were not in
+                # the producer's; maze_state carries every committed
+                # row the producer held, so snapshot maze/mazeatt ids
+                # absent from maze_state are removal candidates.
+                # Exact sealed root still required.
+                _ms_ids = {str(_e.get("maze_id") or "").lower()
+                           for _e in (block.get("maze_state") or [])
+                           if isinstance(_e, dict)}
+                for _k in list(_post_snap):
+                    if _k.startswith("maze:") and _k[5:].lower() not in _ms_ids:
+                        _cand_maze_keys.append(_k)
+                    elif _k.startswith("mazeatt:") and _k[8:].lower() not in _ms_ids:
+                        _cand_maze_keys.append(_k)
                 # STATE-ROOT-LOCAL-1: block-carried maze_state entries
                 # absent from this snapshot (no local mazeatt row) are
                 # addition candidates, exact root still required.
@@ -45652,17 +46387,16 @@ class MicroCoreNode:
             if not await self.consensus._r50_validate_row_snapshot(_row, _mid, _maze):
                 logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row snapshot invalid (regen/root/bounds)")
                 return
-            # FOREIGN-CAP-1: gossip row size is a claim by the host node.
-            # Cap candidate size at catch-proven size (floor MIN) so
-            # unproven growth never counts in the draw.
-            try:
-                _proven = await self.consensus._proven_update_size(_maze, int(getattr(self, 'height', 0) or 0) + 1)
-                _cap = max(MIN_MAZE_SIZE, int(_proven)) if _proven else MIN_MAZE_SIZE
-                if int(_row.get('size') or 0) > _cap:
-                    logger.info(f"[FOREIGN-CAP-1] {_mid[:16]} claimed size {_row.get('size')} capped to proven {_cap}")
-                    _row = dict(_row); _row['size'] = _cap
-            except Exception:
-                _row = dict(_row); _row['size'] = MIN_MAZE_SIZE
+            # FOREIGN-INGRESS-1: store the validated actual row.
+            # Capping stored size to proven (5 for a brand-new
+            # foreign miner) destroyed seed/root/size identity:
+            # catch-record row tie then always failed, pending
+            # catch never queued, maze_state never sealed, refresh
+            # selection gate (parent candidate/sealed) never met
+            # -> foreign miner never entered draw (closed v3 m3
+            # refresh0, m4 only when host B sealed h56). Candidate
+            # size is chain-derived (derived_eligible size6 entry,
+            # +1/block proof chain), never this local row claim.
             if _mid in self.miner_websockets:
                 logger.debug(f"[R50-REG-1] reject {_mid[:16]}: miner connected here")
                 return
@@ -45741,14 +46475,12 @@ class MicroCoreNode:
                 # LOG-RELOOK-1 broadcast: host unknown, ask all peers.
                 if not self.p2p.peers:
                     return False
-                await self.p2p.broadcast_message(MSG_SIGN_REQ, _payload)
-                return True
+                return (await self.p2p.broadcast_message(MSG_SIGN_REQ, _payload)) > 0
             if getattr(peer, "banned", False):
                 return False
             if getattr(peer, "address", None) not in self.p2p.peers:
                 return False
-            await self.p2p._send_message(peer, MSG_SIGN_REQ, _payload)
-            return True
+            return bool(await self.p2p._send_message(peer, MSG_SIGN_REQ, _payload))
         except Exception:
             return False
 
@@ -45833,11 +46565,11 @@ class MicroCoreNode:
             await _resp(error="delivery to miner failed (dead socket)", delivery_failed=True)
             return
         try:
-            _signed = await asyncio.wait_for(_fut, timeout=50.0)
+            _signed = await asyncio.wait_for(_fut, timeout=12.0)
         except (asyncio.TimeoutError, TimeoutError):
             self._r50_relay_late[(_mid, _bid)] = {"peer_address": peer.address, "until": time.time() + 120}
             self._block_sign_futures.pop(_mid, None)
-            await _resp(error="signing timeout (delivered, miner silent 50 s)", delivery_failed=False)
+            await _resp(error="signing timeout (delivered, miner silent 12 s)", delivery_failed=False)
             return
         except Exception as _e:
             self._block_sign_futures.pop(_mid, None)
@@ -49023,7 +49755,9 @@ class MicroCoreNode:
                 maze_id = row.get("maze_id") or miner_id
                 ghost = self.consensus._ghost_tuple(row)
                 sealed = self.consensus._sealed_walls.get(maze_id)
+                _mut_st = await self.consensus._mut_ensure_state(row, maze_id)
                 await ws.send_json({
+                    **(_mut_fields(_mut_st) if _mut_st else {}),
                     "type": "maze_init",
                     "maze": {"open": [], "size": row["size"]},
                     "seed_only": True,
@@ -49072,7 +49806,9 @@ class MicroCoreNode:
             maze_id = row.get("maze_id") or miner_id
             ghost = self.consensus._ghost_tuple(row)
             sealed = self.consensus._sealed_walls.get(maze_id)
+            _mut_st = await self.consensus._mut_ensure_state(row, maze_id)
             await _send_json_offloop(ws, {
+                **(_mut_fields(_mut_st) if _mut_st else {}),
                 "type": "maze_init",
                 "maze": {"open": _open, "size": row["size"]},
                 "size": row["size"],
@@ -49369,6 +50105,15 @@ class MicroCoreNode:
                 direction = data.get("direction")
                 signature = data.get("signature")
                 move_nonce = data.get("move_nonce", None)
+                # MUTATION-13800: optional V2 epoch binding.
+                mut_epoch = data.get("mut_epoch", None)
+                mut_entropy_height = data.get("mut_entropy_height", None)
+                try:
+                    mut_epoch = int(mut_epoch) if mut_epoch is not None else None
+                    mut_entropy_height = int(mut_entropy_height) if mut_entropy_height is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    await ws.send_json({"type": "error", "message": "Malformed mutation fields"})
+                    return
                 if not all([miner_id, direction, signature]):
                     await ws.send_json({"type": "error", "message": "Missing fields"})
                     return
@@ -49403,7 +50148,7 @@ class MicroCoreNode:
                         # through. The queue is unbounded — a slow node
                         # queues moves instead of rejecting them.
                         _q = self.consensus._move_queues.setdefault(miner_id, deque())
-                        _q.append((ws, session, miner_id, maze_id, direction, signature, move_nonce))
+                        _q.append((ws, session, miner_id, maze_id, direction, signature, move_nonce, mut_epoch, mut_entropy_height))
                         return
                 self.consensus._inflight_moves[miner_id] = time.monotonic()
 
@@ -49411,7 +50156,7 @@ class MicroCoreNode:
                     # MOVE-QUEUE-1: a move is a job tuple; unpack it into
                     # the same names the body already uses, so the body
                     # below is unchanged.
-                    ws, session, miner_id, maze_id, direction, signature, move_nonce = _job
+                    ws, session, miner_id, maze_id, direction, signature, move_nonce, mut_epoch, mut_entropy_height = _job
                     # R24 (Finding 4): remember when THIS task
                     # started, so its finally only frees the
                     # slot it owns. A reclaimed (stale) task
@@ -49439,7 +50184,7 @@ class MicroCoreNode:
                             return
                         _pre_row = await self.maze_repo.get_for_miner(miner_id, maze_id)
                         _pre_growthcount = int(_pre_row["growthcount"]) if _pre_row else 0
-                        success, msg, state = await self.consensus.process_move(miner_id, maze_id, direction, signature, move_nonce)
+                        success, msg, state = await self.consensus.process_move(miner_id, maze_id, direction, signature, move_nonce, mut_epoch=mut_epoch, mut_entropy_height=mut_entropy_height)
                         if ws.closed:
                             return
                         if state.get("type") == "wall_hit":
@@ -49456,7 +50201,12 @@ class MicroCoreNode:
                             # return a later nonce (stale ack), and the
                             # miner then burns the full 30 s MOVE_TIMEOUT.
                             ack["movenonce"] = move_nonce
-                            # SYNC-SLOW-1: surface resync at top level
+                            if isinstance(state, dict):
+                                for _mk in ("mut_epoch", "mut_entropy_height", "mut_entropy_hash",
+                                            "mut_protected_z", "mut_epoch_len", "mut_start_pos"):
+                                    if _mk in state:
+                                        ack[_mk] = state[_mk]
+                            # SYNC-SLOW-1: surface resync at top level: surface resync at top level
                             # (miners ignored nested state) and after
                             # 3 consecutive SIG fails close the socket
                             # so the miner re-registers and adopts the
@@ -49528,6 +50278,8 @@ class MicroCoreNode:
                                 _gossip = {
                                     "miner_id": miner_id, "maze_id": maze_id,
                                     "direction": direction, "signature": signature,
+                                    "mut_epoch": mut_epoch,
+                                    "mut_entropy_height": mut_entropy_height,
                                     "height": self.height,
                                     "move_nonce": int(_pre_row["movenonce"]) + 1 if _pre_row else (move_nonce if move_nonce is not None else 0),
                                     "growthcount": _pre_growthcount,
@@ -49612,7 +50364,7 @@ class MicroCoreNode:
                             _njob = _q.popleft()
                             if not _q:
                                 self.consensus._move_queues.pop(miner_id, None)
-                            _nws, _nsess, _nminer, _nmaze, _ndir, _nsig, _nnonce = _njob
+                            _nws, _nsess, _nminer, _nmaze, _ndir, _nsig, _nnonce, _nmut_ep, _nmut_eh = _njob
                             if _nws.closed:
                                 continue
                             self.consensus._inflight_moves[_nminer] = time.monotonic()
@@ -49621,7 +50373,7 @@ class MicroCoreNode:
                             _nt.add_done_callback(lambda _, _s=_nsess, _t=_nt: _s.get("tasks", set()).discard(_t))
                             break
 
-                _t = asyncio.create_task(_run_move((ws, session, miner_id, maze_id, direction, signature, move_nonce)))
+                _t = asyncio.create_task(_run_move((ws, session, miner_id, maze_id, direction, signature, move_nonce, mut_epoch, mut_entropy_height)))
                 session.setdefault("tasks", set()).add(_t)
                 _t.add_done_callback(lambda _: session.get("tasks", set()).discard(_t))
             except Exception as e:
@@ -49749,8 +50501,21 @@ class MicroCoreNode:
                                 sp = await self.consensus._ensure_maze_cached(
                                     row_data["seed"], sz, int(row_data["walldensityppm"]),
                                     int(row_data["turbulenceppm"]), urgent=True)
+                                # MUTATION-13800: the authoritative maze
+                                # an old miner adopts after a wall hit is
+                                # the frozen epoch maze it hit, not base.
+                                _mut_st = await self.consensus._mut_ensure_state(row_data, maze_id)
+                                if _mut_st is not None:
+                                    sp = await self.consensus._mut_frozen_for(row_data, _mut_st, sp)
+                                    reply.update(_mut_fields(_mut_st))
+                                    _wire_key = (row_data["seed"], sz, int(row_data["walldensityppm"]), int(row_data["turbulenceppm"]),
+                                                 int(_mut_st["mut_epoch"]), str(_mut_st["mut_entropy_hash"]),
+                                                 int(_mut_st["mut_protected_z"]), tuple(_mut_st["mut_start_pos"]),
+                                                 int(row_data["growthcount"]))
+                                else:
+                                    _wire_key = (row_data["seed"], sz, int(row_data["walldensityppm"]), int(row_data["turbulenceppm"]))
                                 # NO-PATH-1: no sealed walls in wire maze.
-                                reply["maze"] = {"open": await _maze_open_list_cached(sp, (row_data["seed"], sz, int(row_data["walldensityppm"]), int(row_data["turbulenceppm"]))), "size": sz}
+                                reply["maze"] = {"open": await _maze_open_list_cached(sp, _wire_key), "size": sz}
                         except Exception:
                             pass
                         if not ws.closed:
@@ -49887,7 +50652,9 @@ class MicroCoreNode:
                 if not (0 <= gx < size and 0 <= gy < size and 0 <= gz < size) or maze_array[gz][gy][gx] == 1:
                     gx, gy, gz = self.consensus._find_nearest_open(maze_array, size, gx, gy, gz)
                     await self.maze_repo.upsert({**dict(row), "goalx": gx, "goaly": gy, "goalz": gz, "updatedat": int(time.time())})
+                _mut_st = await self.consensus._mut_ensure_state(row, maze_id)
                 state = {
+                    **(_mut_fields(_mut_st) if _mut_st else {}),
                     "miner_id": row["minerid"],
                     "size": size,
                     "position": (sx, sy, sz),
