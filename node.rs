@@ -2211,6 +2211,7 @@ use crate::types::{
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
     stale_takeover_ok, stale_takeover_ts_ok, eligible_set_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC, SIGNING_TAKEOVER_ACTIVATION_HEIGHT,
+    candidate_live_fields, valid_refresh_proofs, eligible_commitment_live, NO_ISOLATED_ACTIVATION_HEIGHT, MAX_MAZE_REFRESH,
     MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
@@ -2890,6 +2891,8 @@ pub struct ConsensusEngine {
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_pow: Mutex<HashMap<String, PendingWallPow>>,
     pending_maze_updates: Mutex<VecDeque<PendingMazeUpdate>>,
+    // NO-ISOLATED-1: latest miner-signed move per maze (refresh proof cache).
+    live_refresh: Mutex<HashMap<String, Value>>,
     pos_history: Mutex<HashMap<String, VecDeque<(i32, i32, i32)>>>,
     oscillating_mazes: Mutex<HashSet<String>>,
     ghost_cycle: Mutex<HashMap<String, (Vec<(i32, i32, i32)>, usize)>>,
@@ -3005,6 +3008,7 @@ impl ConsensusEngine {
             maze_locks: Mutex::new(HashMap::new()),
             pending_pow: Mutex::new(HashMap::new()),
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
+            live_refresh: Mutex::new(HashMap::new()),
             pos_history: Mutex::new(HashMap::new()),
             oscillating_mazes: Mutex::new(HashSet::new()),
             ghost_cycle: Mutex::new(HashMap::new()),
@@ -3084,6 +3088,29 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    pub fn note_live_refresh(&self, proof: Value) {
+        let mid = proof.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let nonce = proof.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
+        if mid.is_empty() || nonce == 0 { return; }
+        let mut g = self.live_refresh.lock();
+        let old = g.get(&mid).and_then(|v| v.get("move_nonce")).and_then(Value::as_u64).unwrap_or(0);
+        if nonce > old {
+            if g.len() > 8192 { g.clear(); }
+            g.insert(mid, proof);
+        }
+    }
+    pub fn queue_foreign_catch(&self, catch_obj: &Value) {
+        // NO-ISOLATED-1 / Python parity: foreign catch updates queue
+        // for sealing by any producer, not only the host node.
+        if let Ok(upd) = serde_json::from_value::<PendingMazeUpdate>(catch_obj.clone()) {
+            if upd.miner_id.is_empty() || upd.maze_id.is_empty() { return; }
+            let mut q = self.pending_maze_updates.lock();
+            if q.iter().any(|u| u.miner_id == upd.miner_id && u.maze_id == upd.maze_id
+                && u.caught_at_nonce == upd.caught_at_nonce && u.new_size == upd.new_size) { return; }
+            if q.len() >= 1024 { q.pop_front(); }
+            q.push_back(upd);
+        }
+    }
     pub fn pending_maze_update_count(&self) -> usize {
         self.pending_maze_updates.lock().len()
     }
@@ -3958,9 +3985,11 @@ impl ConsensusEngine {
             if block_id >= TRANSITION_TOLERANCE_END_HEIGHT && (commit_v.is_none() || count_v.is_none()) {
                 return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 missing commitment/count after transition"));
             }
-            if let Some(commit) = commit_v {
-                if commit.as_str() != Some(eligible_commitment(&tuples).as_str()) {
-                    return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+            if block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
+                if let Some(commit) = commit_v {
+                    if commit.as_str() != Some(eligible_commitment(&tuples).as_str()) {
+                        return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 commitment mismatch"));
+                    }
                 }
             }
             if let Some(count_v2) = count_v {
@@ -3975,6 +4004,74 @@ impl ConsensusEngine {
                 || takeover_pre != (ld_widx != ld_rank)
                 || (ld_widx != ld_rank && !stale_ok) {
                 return Err(format!("block {block_id}: GLOBAL-ELIGIBLE-1 rank/takeover mismatch stale_ok={stale_ok}"));
+            }
+            if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                // NO-ISOLATED-1: takeover selection abolished; rank
+                // cycling + immediate foreign relay is the neutral
+                // escalation. Producer-hosted preference is invalid.
+                if ld_widx != ld_rank || takeover_pre {
+                    return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
+                }
+                if block_ts > unix_now_f64() + 120.0 {
+                    return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+120"));
+                }
+                let raw_cands: Vec<Value> = ld.get("candidates").and_then(Value::as_array).cloned().unwrap_or_default();
+                if let Some(commit) = commit_v {
+                    if commit.as_str() != Some(eligible_commitment_live(&raw_cands).as_str()) {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 live commitment mismatch"));
+                    }
+                }
+                let refresh_arr = block.get("maze_refresh").and_then(Value::as_array).cloned().unwrap_or_default();
+                if refresh_arr.len() > MAX_MAZE_REFRESH {
+                    return Err(format!("block {block_id}: NO-ISOLATED-1 maze_refresh {} > {MAX_MAZE_REFRESH}", refresh_arr.len()));
+                }
+                let parent_live = candidate_live_fields(&parent);
+                let valid_proofs = valid_refresh_proofs(block, &parent_live, &chain_owners);
+                // Every sealed refresh entry must be valid (no junk).
+                let mut seen_refresh: HashSet<String> = HashSet::new();
+                for pr in &refresh_arr {
+                    let k = pr.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    if k.is_empty() || !seen_refresh.insert(k.clone()) || !valid_proofs.contains_key(&k) {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 invalid/duplicate maze_refresh {k}"));
+                    }
+                }
+                let winner_key = att_mid.to_ascii_lowercase();
+                for c in &raw_cands {
+                    let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                    let k = mid.to_ascii_lowercase();
+                    let la = c.get("la").and_then(Value::as_u64);
+                    let wp = c.get("wp").and_then(Value::as_str).unwrap_or("");
+                    let mn = c.get("mn").and_then(Value::as_u64).unwrap_or(0);
+                    let Some(la) = la else {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} missing la"));
+                    };
+                    if la > block_id {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} la {la} in future"));
+                    }
+                    if let Some((pla, pwp, pmn)) = parent_live.get(&k) {
+                        let proof = valid_proofs.get(&k);
+                        let expect_la = if proof.is_some() || k == winner_key { block_id }
+                            else if *pla == 0 { NO_ISOLATED_ACTIVATION_HEIGHT } else { *pla };
+                        if la != expect_la {
+                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} la {la} != expected {expect_la}"));
+                        }
+                        let expect_mn = proof.map(|x| x.0).unwrap_or(*pmn).max(*pmn);
+                        if mn != expect_mn {
+                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} mn {mn} != expected {expect_mn}"));
+                        }
+                        if !pwp.is_empty() && !wp.eq_ignore_ascii_case(pwp) {
+                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp changed"));
+                        }
+                        if pwp.is_empty() && !wp.is_empty() {
+                            // First bind only with a valid proof in
+                            // this block (proof pub must match wp);
+                            // valid_proofs requires parent wp, so a
+                            // first-bind proof cannot validate here:
+                            // wp must have been bound pre-activation.
+                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp first-bind after activation"));
+                        }
+                    }
+                }
             }
         }
         let order = compute_lottery_order(phash, block_id, draw_ts, &parsed_cands)?;
@@ -5641,6 +5738,20 @@ impl ConsensusEngine {
                 signature,
             )
         });
+        if sig_ok {
+            // NO-ISOLATED-1: cache signed move as liveness refresh.
+            let used_pub = [miner.pub_key.as_str(), miner.effective_block_signing_pub(), row.maze_id.as_str(), maze_id]
+                .iter().filter(|k| !k.is_empty())
+                .find(|k| verify_pog_move_sig(k, miner_id, maze_id, row.growthcount.max(0) as u64, move_nonce, direction, signature))
+                .map(|k| k.to_string()).unwrap_or_default();
+            if !used_pub.is_empty() {
+                self.note_live_refresh(json!({
+                    "maze_id": maze_id, "miner_id": miner_id, "pub": used_pub,
+                    "growthcount": row.growthcount.max(0), "move_nonce": move_nonce,
+                    "direction": direction, "signature": signature,
+                }));
+            }
+        }
         if !sig_ok {
             return Ok(MoveOutcome {
                 accepted: false,
@@ -7812,7 +7923,8 @@ impl ConsensusEngine {
         // selection, next candidate on failure, hosted-dead
         // trigger, transition swap construction <13600.
         {
-            let ac_stale = block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+            let ac_stale = block_id < NO_ISOLATED_ACTIVATION_HEIGHT
+                && block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
                 && now - parent_ts0 > crate::types::stale_takeover_threshold(block_id)
                 && stamped_ts >= parent_ts + crate::types::stale_takeover_threshold(block_id);
             let winner_minerid0 = resolve_minerid(&winner_cand.maze_id);
@@ -8547,9 +8659,62 @@ impl ConsensusEngine {
         let snap = crate::state::bal_case_transform(&snap, "all"); // CASE-CANON-1 canonical producer root
         let state_root = state_root_from_snapshot(&snap);
 
+        // NO-ISOLATED-1 producer: live fields + refresh proofs.
+        // Pre-activation: write la/wp/mn (transition binding), no
+        // maze_refresh field (old persistence would drop it).
+        // From activation: seal bounded valid proofs, oldest la
+        // first; la advances only with proof or win.
+        let parent_live = parent_block_once.as_ref()
+            .map(|parent| candidate_live_fields(parent)).unwrap_or_default();
+        let refresh_cache: HashMap<String, Value> = self.live_refresh.lock().clone();
+        let mut refresh_proofs: Vec<Value> = Vec::new();
+        let mut refreshed_keys: HashSet<String> = HashSet::new();
+        {
+            let mut cand_sorted: Vec<&LotteryCandidate> = candidates.iter().collect();
+            cand_sorted.sort_by_key(|c| parent_live.get(&c.maze_id.to_ascii_lowercase()).map(|x| x.0).unwrap_or(0));
+            for c in cand_sorted {
+                if refresh_proofs.len() >= MAX_MAZE_REFRESH { break; }
+                let k = c.maze_id.to_ascii_lowercase();
+                let Some(proof) = refresh_cache.get(&k) else { continue };
+                let nonce = proof.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
+                let (pla, pwp, pmn) = parent_live.get(&k).cloned().unwrap_or((0, String::new(), 0));
+                let _ = pla;
+                if nonce <= pmn { continue; }
+                let proof_pub = proof.get("pub").and_then(Value::as_str).unwrap_or("");
+                if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT
+                    && (pwp.is_empty() || !pwp.eq_ignore_ascii_case(proof_pub)) { continue; }
+                // Owner must match resolved minerid.
+                if proof.get("miner_id").and_then(Value::as_str).unwrap_or("") != resolve_minerid(&c.maze_id) { continue; }
+                refreshed_keys.insert(k);
+                if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                    refresh_proofs.push(proof.clone());
+                }
+            }
+        }
         let ld_cands_json: Vec<Value> = candidates
             .iter()
-            .map(|c| json!({"maze_id": c.maze_id, "size": c.size, "weight": c.weight as i64}))
+            .map(|c| {
+                let k = c.maze_id.to_ascii_lowercase();
+                let (pla, pwp, pmn) = parent_live.get(&k).cloned().unwrap_or((0, String::new(), 0));
+                let proof = refresh_cache.get(&k);
+                let proof_nonce = proof.and_then(|v| v.get("move_nonce")).and_then(Value::as_u64).unwrap_or(0);
+                let is_refreshed = refreshed_keys.contains(&k);
+                let la = if is_refreshed || c.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) {
+                    block_id
+                } else if pla == 0 {
+                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT { NO_ISOLATED_ACTIVATION_HEIGHT } else { block_id }
+                } else { pla };
+                let wp = if !pwp.is_empty() { pwp } else if block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
+                    proof.and_then(|v| v.get("pub")).and_then(Value::as_str).map(|x| x.to_string())
+                        .or_else(|| {
+                            let mid = resolve_minerid(&c.maze_id);
+                            self.db.get_miner(&mid).ok().flatten().map(|m| m.pub_key)
+                        }).unwrap_or_default()
+                } else { String::new() };
+                let mn = if is_refreshed { proof_nonce.max(pmn) } else { pmn };
+                json!({"maze_id": c.maze_id, "size": c.size, "weight": c.weight as i64,
+                       "la": la, "wp": wp, "mn": mn})
+            })
             .collect();
 
         let winner_pub = winner_miner.effective_block_signing_pub().to_string();
@@ -8581,6 +8746,7 @@ impl ConsensusEngine {
                 "size": winner_cand.size,
             },
             "maze_updates": pending_updates.clone(),
+            "maze_refresh": refresh_proofs,
             "attestation_proof": att_proofs,
             "global_shrink_factor": self.global_shrink_factor(),
             "slashes": [],
@@ -8590,10 +8756,18 @@ impl ConsensusEngine {
                 "rank": rank,
                 "winner_index": winner_index,
                 "takeover": winner_index != rank,
-                "eligible_commitment": eligible_commitment(&candidates.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect::<Vec<_>>()),
+                "eligible_commitment": if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                    eligible_commitment_live(&ld_cands_json)
+                } else {
+                    eligible_commitment(&candidates.iter().map(|c| (c.maze_id.clone(), c.size, c.weight)).collect::<Vec<_>>())
+                },
                 "eligible_count": candidates.len(),
             },
         });
+        let mut unsigned = unsigned;
+        if block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
+            if let Some(o) = unsigned.as_object_mut() { o.remove("maze_refresh"); }
+        }
         let block_hash = calculate_block_hash_value(&unsigned);
 
         _stage_ms.push(("quarantine_state_root", _stage.elapsed().as_millis()));
@@ -20993,7 +21167,7 @@ impl P2pManager {
             return;
         }
         let fanout = if self.seed.seed_mode { 8 } else { 3 };
-        if list.len() > fanout && msg_type != MSG_NEW_BLOCK && msg_type != MSG_MAZE_REG {
+        if list.len() > fanout && msg_type != MSG_NEW_BLOCK && msg_type != MSG_MAZE_REG && msg_type != MSG_SIGN_REQ {
             let mut rng = rand::thread_rng();
             list.shuffle(&mut rng);
             list.truncate(fanout);
@@ -23070,6 +23244,13 @@ impl P2pManager {
                         merged.ghostx = snap_row.ghostx; merged.ghosty = snap_row.ghosty; merged.ghostz = snap_row.ghostz;
                         merged.lastactiveheight = snap_row.lastactiveheight.min(self.consensus.height() as i64).max(local_row.lastactiveheight);
                         let _ = self.db.upsert_maze(&merged);
+                        // NO-ISOLATED-1: verified signed move is a
+                        // liveness refresh any producer can seal.
+                        self.consensus.note_live_refresh(json!({
+                            "maze_id": maze_id, "miner_id": miner_id, "pub": pk,
+                            "growthcount": gc, "move_nonce": mn,
+                            "direction": direction, "signature": sig,
+                        }));
                         if let Some(catch_obj) = req.get("catch").filter(|v| v.is_object()) {
                             let csz = catch_obj.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
                             if csz > MIN_MAZE_SIZE as i64
@@ -23078,6 +23259,9 @@ impl P2pManager {
                                 if let Ok(pj) = serde_json::to_string(catch_obj) {
                                     let _ = self.db.upsert_maze_proof(maze_id, csz, &pj, self.consensus.height() as i64);
                                 }
+                                // Foreign catch queues for sealing
+                                // by any producer (Python parity).
+                                self.consensus.queue_foreign_catch(catch_obj);
                             }
                         }
                         return;
@@ -23172,6 +23356,14 @@ impl P2pManager {
                 let _ = self
                     .miner_hub
                     .complete_sign_waiter(miner_id, signed_block.clone());
+            }
+        } else if resp.get("delivery_failed").and_then(Value::as_bool).unwrap_or(false) {
+            // NO-ISOLATED-1: fast-fail relay delivery errors instead
+            // of burning the full signing window (broadcast non-host
+            // "miner not connected here" replies are ignored).
+            let err = resp.get("error").and_then(Value::as_str).unwrap_or("");
+            if !err.is_empty() && err != "miner not connected here" {
+                let _ = self.miner_hub.complete_sign_waiter(miner_id, json!({"error": err}));
             }
         }
     }
@@ -28325,6 +28517,7 @@ pub mod types {
 //! Core protocol constants and data structures matching upstream
 //! `upstream_munex_node/node.py` (commit `ca29155`, `64.3-PoSW`, `CHAIN_ID = 6621`).
 
+use crate::crypto::verify_pog_move_sig;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -28334,14 +28527,15 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "prep13667-verify-cache-ghost-fresh";
+pub const BUILD_MARKER: &str = "no-isolated-expiry-14000";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 17] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 18] = [
+    "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
     "slowprep-cache-bootstrap-13604",
     "import13595-chainprior-catch",
@@ -28564,7 +28758,7 @@ pub const CONSENSUS_EXCLUDED_FIELDS: [&str; 4] = [
     "finalized",
 ];
 
-pub const BLOCK_PROOF_KEYS: [&str; 15] = [
+pub const BLOCK_PROOF_KEYS: [&str; 16] = [
     "winner",
     "producer_pub",
     "signature",
@@ -28573,6 +28767,7 @@ pub const BLOCK_PROOF_KEYS: [&str; 15] = [
     "maze_attestation",
     "reward_wallet",
     "maze_updates",
+    "maze_refresh",
     "attestation_proof",
     "global_shrink_factor",
     "slashes",
@@ -28629,6 +28824,81 @@ pub const SIGNING_TAKEOVER_SEC: f64 = 900.0;
 pub const ISSUE6_ACTIVATION_HEIGHT: u64 = 13700;
 pub const ISSUE6_RANK_SLOT_SEC: f64 = 60.0;
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
+// NO-ISOLATED-1 (Xaver 2026-12-30: no isolated node environments,
+// fast blocks, p2p sync working): chain-carried eligible set never
+// expired (483 candidates vs 88 online live 13683; dead large mazes
+// block the draw, rank escalates to hosted-first takeover, and a
+// miner hosted only on one live node signs/takeovers
+// disproportionately: Johnny 20/60, 11/17). Deterministic liveness:
+// candidate carries la (last active height), wp (move-signing pub
+// bound pre-activation), mn (last refresh move nonce). Refresh
+// evidence is a miner-signed move (old miners already sign moves;
+// no miner update) sealed in maze_refresh, nonce monotonic vs mn,
+// sig verified against wp, owner must match maze_state. Winner
+// attestation also refreshes. Maze_updates do NOT refresh (unsigned
+// geometry, producer-fabricable from public seed). From activation
+// 14000: candidates with effective la older than 128 blocks drop
+// from derived_eligible; size-6 maze_state re-entry only with a
+// valid parent refresh; empty fallback is parent winner only.
+// Takeover selection abolished from 14000 (winner_index == rank
+// enforced in verify): rank cycles every 60s (issue6) and foreign
+// relay is immediate, so no producer-hosted preference remains.
+// Weight size^3-125, draw, open mining unchanged. All update
+// before 14000; mixed builds fork at/after activation.
+pub const NO_ISOLATED_ACTIVATION_HEIGHT: u64 = 14000;
+pub const LIVE_EXPIRY_BLOCKS: u64 = 128;
+pub const MAX_MAZE_REFRESH: usize = 128;
+// Grace floor: la written pre-activation (or missing) counts as at
+// least activation-112, so dead drop by activation+16 while live
+// miners get the pre-activation window plus 16 blocks to refresh.
+pub fn live_effective_la(la: u64) -> u64 {
+    la.max(NO_ISOLATED_ACTIVATION_HEIGHT - (LIVE_EXPIRY_BLOCKS - 16))
+}
+/// Parent candidate live fields: maze_lower -> (la, wp, mn).
+pub fn candidate_live_fields(parent: &Value) -> std::collections::HashMap<String, (u64, String, u64)> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+        for c in cands {
+            let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
+            if mid.is_empty() { continue; }
+            let la = c.get("la").and_then(Value::as_u64).unwrap_or(0);
+            let wp = c.get("wp").and_then(Value::as_str).unwrap_or("").to_string();
+            let mn = c.get("mn").and_then(Value::as_u64).unwrap_or(0);
+            out.insert(mid.to_ascii_lowercase(), (la, wp, mn));
+        }
+    }
+    out
+}
+/// Valid maze_refresh proofs in a block: maze_lower -> (nonce, pub).
+/// Sig is the miner's existing signed-move signature; wp binding and
+/// monotonic nonce make replay/hoarding bounded to one window.
+pub fn valid_refresh_proofs(block: &Value,
+    live: &std::collections::HashMap<String, (u64, String, u64)>,
+    owners: &std::collections::HashMap<String, String>) -> std::collections::HashMap<String, (u64, String)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(arr) = block.get("maze_refresh").and_then(Value::as_array) else { return out };
+    if arr.len() > MAX_MAZE_REFRESH { return out; }
+    for pr in arr {
+        let mid = pr.get("maze_id").and_then(Value::as_str).unwrap_or("");
+        let miner = pr.get("miner_id").and_then(Value::as_str).unwrap_or("");
+        let pubk = pr.get("pub").and_then(Value::as_str).unwrap_or("");
+        let dir = pr.get("direction").and_then(Value::as_str).unwrap_or("");
+        let sig = pr.get("signature").and_then(Value::as_str).unwrap_or("");
+        let nonce = pr.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
+        let gc = pr.get("growthcount").and_then(Value::as_u64).unwrap_or(0);
+        if mid.is_empty() || miner.is_empty() || pubk.is_empty() || sig.is_empty() || nonce == 0 { continue; }
+        let key = mid.to_ascii_lowercase();
+        if out.contains_key(&key) { continue; }
+        if let Some(owner) = owners.get(&key) {
+            if miner != owner { continue; }
+        }
+        let Some((_la, wp, mn)) = live.get(&key) else { continue };
+        if wp.is_empty() || !wp.eq_ignore_ascii_case(pubk) || nonce <= *mn { continue; }
+        if !verify_pog_move_sig(pubk, miner, mid, gc, nonce, dir, sig) { continue; }
+        out.insert(key, (nonce, pubk.to_string()));
+    }
+    out
+}
 pub fn rank_slot_sec(height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
 }
@@ -28782,6 +29052,17 @@ pub fn eligible_commitment(cands: &[(String, i64, u128)]) -> String {
     lines.sort();
     crate::crypto::sha256_hex(lines.join("\n").as_bytes())
 }
+pub fn eligible_commitment_live(cands: &[Value]) -> String {
+    let mut lines: Vec<String> = cands.iter().map(|c| format!("{}:{}:{}:{}:{}:{}",
+        c.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
+        c.get("size").map(crate::state::value_as_i64).unwrap_or(0),
+        c.get("weight").map(crate::state::value_as_i64).unwrap_or(0),
+        c.get("la").and_then(Value::as_u64).unwrap_or(0),
+        c.get("wp").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
+        c.get("mn").and_then(Value::as_u64).unwrap_or(0))).collect();
+    lines.sort();
+    crate::crypto::sha256_hex(lines.join("\n").as_bytes())
+}
 pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMap<String, (String, i64)> {
     // GLOBAL-ELIGIBLE-2: chain-carried set, never local DB rows.
     let mut out: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
@@ -28843,18 +29124,51 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
             }
         }
     }
-    // ALL-CAUSES-1 union: sealed preserved, no expiry, PLUS
-    // parent maze_state proof re-entry size 6 >=13530 (see node.py).
+    // NO-ISOLATED-1: parent refresh/winner activity + expiry.
+    let parent_id = parent.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let live = candidate_live_fields(parent);
+    let refreshed = valid_refresh_proofs(parent, &live, &owners);
+    let winner_mid = parent.get("maze_attestation").and_then(|a| a.get("maze_id"))
+        .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if height > NO_ISOLATED_ACTIVATION_HEIGHT {
+        out.retain(|k, _v| {
+            if refreshed.contains_key(k) || *k == winner_mid { return true; }
+            // New entry via parent maze_update (not a parent
+            // candidate) is active by construction this height.
+            if !live.contains_key(k) { return true; }
+            let la = live.get(k).map(|x| x.0).unwrap_or(0);
+            live_effective_la(la) + LIVE_EXPIRY_BLOCKS >= height
+        });
+    }
+    // ALL-CAUSES-1 union: sealed preserved PLUS parent maze_state
+    // proof re-entry size 6 >=13530 (see node.py). NO-ISOLATED-1:
+    // from activation, re-entry only with valid parent refresh
+    // (dead proof entries no longer resurrect forever at size 6).
     if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT {
         for (k, mid) in &sealed_proof {
-            if !out.contains_key(k) && !shrunk_out.contains(k) {
+            if !out.contains_key(k) && !shrunk_out.contains(k)
+                && (height <= NO_ISOLATED_ACTIVATION_HEIGHT || refreshed.contains_key(k)) {
                 out.insert(k.clone(), (mid.clone(), MIN_MAZE_SIZE as i64 + 1));
             }
         }
     }
     if out.is_empty() {
-        // Empty-derived bootstrap: parent sealed set (see node.py).
-        if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+        if height > NO_ISOLATED_ACTIVATION_HEIGHT {
+            // NO-ISOLATED-1: no resurrection of the dead set; the
+            // parent winner (signed, therefore live at parent) is
+            // the deterministic bootstrap candidate.
+            if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+                for c in cands {
+                    let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                    let sz = c.get("size").map(crate::state::value_as_i64).unwrap_or(0);
+                    if mid.to_ascii_lowercase() == winner_mid && sz > MIN_MAZE_SIZE as i64 {
+                        out.insert(mid.to_ascii_lowercase(), (mid.to_string(), sz));
+                    }
+                }
+            }
+            let _ = parent_id;
+        } else if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
+            // Empty-derived bootstrap: parent sealed set (see node.py).
             for c in cands {
                 let mid = c.get("maze_id").and_then(Value::as_str).unwrap_or("");
                 let sz = c.get("size").map(crate::state::value_as_i64).unwrap_or(0);
