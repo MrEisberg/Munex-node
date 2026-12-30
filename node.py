@@ -631,6 +631,45 @@ SIGNING_TAKEOVER_SEC = 900
 # next-rank producers may race it, fork choice resolves).
 ISSUE6_ACTIVATION_HEIGHT = 13712
 ISSUE6_RANK_SLOT_SEC = 15
+# BIAS-CATCHUP-RANK0 (Xaver 2026-12-31 "fix the biasness error",
+# immediate, NO activation height): derived-size incumbency let
+# sealed incumbents keep size 14-18 weight while entrant/restarted
+# miners with actual size 14-17 entered derived size 6 (weight 91,
+# ~25x suppression; Johnny ~50% share vs ~19% actual-size share).
+# New rules apply iff the PARENT block carries the new marker:
+# first block sealed by updated code on an old parent uses OLD
+# derivation/rank exact (historical import safe) and seals the new
+# marker; the next block uses new rules. Deterministic from chain
+# data alone. Old-code block on a new parent fails new verify
+# (mixed fork/reject; build gate kicks outdated peers).
+# Catch-up: a parent maze_update catch entry (caught_at_nonce,
+# miner_id+seed+mazeroot, owner match, new_size == parent_size+1)
+# is proven actual size -- new-marker blocks full-verify EVERY
+# catch entry (root/parent root/goal step/mutation), not only the
+# last per miner, so a fake non-last catch cannot inflate anyone.
+# Derived size moves toward proven new_size by up to +3/block from
+# the parent candidate base (entrant base 5 -> 8 -> 11 -> 14 ->
+# proven), never above proven, total cap +3 from base however many
+# catch entries the parent carries. Shrink logic unchanged
+# (old_size == prev, cumulative -3 from base), parent update order.
+# Rank rebase: rank = floor(max(0, age-SPACING_MIN)/slot) mod n, so
+# the sealable window parent+45..59 is rank0 (was rank3; rank0/1/2
+# could never seal, biasing single-miner wallets), dead rank0
+# falls to rank1 at parent+60. Spacing/stamp unchanged.
+BIAS_CATCHUP_MARKER = "bias-catchup-rank0-immediate"
+BIAS_CATCHUP_MAX_STEP = 3
+# Markers whose blocks were sealed under mutation rules: absent
+# mut_* on a catch is strict iff block AND parent are mutation-era
+# (old combined or new); pre-mutation historical blocks and the
+# first mutation block keep the old allowance exact.
+MUTATION_ERA_MARKERS = frozenset(
+    {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER})
+def _block_marker(block):
+    if isinstance(block, dict):
+        return str(block.get("build_marker") or block.get("build") or "")
+    return ""
+def _bias_rules(parent):
+    return _block_marker(parent) == BIAS_CATCHUP_MARKER
 # FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
 # candidates489, host unknown, broadcast to 1 peer, 15s timeout
 # each -- a dead rank burned a whole 15s slot and could span a
@@ -934,26 +973,27 @@ def _spacing_ok(height, ts, parent_ts, now_ts=None):
 def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
-def _global_rank(ts, parent_ts, n, height=0):
+def _global_rank(ts, parent_ts, n, height=0, parent_marker=""):
     # >=13712 IMMEDIATE anti-race: rank is a pure function of
-    # parent age at the sealed ts, floor((ts-parent_ts)/15) mod
-    # n, never producer attempt count or local hosting. Spacing
-    # parent+45 unchanged: sealable ages 45-59 are rank3 (target
-    # parent+50), 60-74 rank4, then +1 per 15s, so a dead
-    # winner burns at most ~10s past target, then 15s/rank.
-    # Rank0/1/2 winners can never seal (spacing; rank0 signer
-    # had 45s), so no parallel relay prep is needed: producer
-    # stamp max(now,parent+45) names the sealable rank in
-    # advance. Verify caps future ts at now+120 >=13712,
-    # bounding stamp-ahead rank choice to <=8 slots; honest
-    # stamp is max(now,parent+45).
-    # <13712: exact old formula for historical import (300s
-    # slot, cap n-1, wrap only at takeover threshold).
+    # parent age at the sealed ts, never producer attempt count
+    # or local hosting. Old-marker parent: floor(age/15) mod n,
+    # sealable ages 45-59 rank3, 60-74 rank4, +1 per 15s.
+    # BIAS parent (parent_marker == BIAS_CATCHUP_MARKER): rank
+    # rebased floor(max(0, age-SPACING_MIN)/15) mod n, sealable
+    # ages 45-59 rank0 (target parent+50), dead rank0 falls to
+    # rank1 at parent+60, then +1 per 15s. Producer stamp
+    # max(now,parent+45) names the sealable rank in advance
+    # either way; verify future cap now+120 bounds stamp-ahead
+    # rank choice. <13712: exact old formula (300s slot, cap
+    # n-1, wrap only at takeover threshold).
     if n <= 1:
         return 0
     if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
         if ts <= parent_ts:
             return 0
+        if parent_marker == BIAS_CATCHUP_MARKER:
+            return int(max(0.0, ts - parent_ts - SPACING_MIN)
+                       // ISSUE6_RANK_SLOT_SEC) % n
         return int((ts - parent_ts) // ISSUE6_RANK_SLOT_SEC) % n
     _slot = _rank_slot_sec(height)
     if ts <= parent_ts + _slot:
@@ -1101,6 +1141,7 @@ def _derived_eligible(parent, height=0, current_block=None):
                 _sealed_proof[str(_e["maze_id"]).lower()] = str(_e["maze_id"])
     _touched = set()
     _shrunk_out = set()
+    _bias = _bias_rules(parent)
     for _u in (parent.get("maze_updates") or []):
         if not isinstance(_u, dict):
             continue
@@ -1132,7 +1173,18 @@ def _derived_eligible(parent, height=0, current_block=None):
                 _psz = int(_u.get("parent_size", 0))
             except Exception:
                 continue
-            if _psz != _prev_sz or _sz != _prev_sz + 1 or _sz > _base_sz + 1:
+            if _bias:
+                # BIAS-CATCHUP: proven actual = new_size (parent
+                # block full-verified every catch). Move derived
+                # toward proven, total cap base+3, never above
+                # proven, never down (shrink entries handle down).
+                if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
+                    continue
+                _target = min(_sz, _base_sz + BIAS_CATCHUP_MAX_STEP)
+                if _target <= _prev_sz:
+                    continue
+                _sz = _target
+            elif _psz != _prev_sz or _sz != _prev_sz + 1 or _sz > _base_sz + 1:
                 continue
         else:
             if _sz > _prev_sz:
@@ -1333,7 +1385,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "no-isolated-mutation-immediate"
+BUILD_MARKER = "bias-catchup-rank0-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1352,6 +1404,7 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "no-isolated-mutation-immediate",
     "no-isolated-mutation-13800",
     "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
@@ -1432,6 +1485,29 @@ def _build_info():
             "update_error": _us.get("error") or None,
             "update_attempted_marker": _us.get("attempted_marker"),
             "update_status_ts": _us.get("ts")}
+def _candidates_fields(node):
+    """EXPLORER-CANDIDATES-1: full lottery pool incl. foreign,
+    additive beside "miners" (seed-online; registry cap/reroute
+    depend on that meaning). Producer caches at prep; fallback
+    is latest block's sealed lottery_draw. Never raises."""
+    try:
+        _cand = getattr(node, "_candidates_cache", None)
+        if isinstance(_cand, tuple) and len(_cand) == 3:
+            return {"candidates": int(_cand[1]),
+                    "candidate_weight": int(_cand[2]),
+                    "candidates_height": int(_cand[0])}
+        _blocks = getattr(node, "blocks", None) or []
+        _ld = ((_blocks[-1].get("lottery_draw") or {})
+               if _blocks and isinstance(_blocks[-1], dict) else {})
+        _lc = _ld.get("candidates") or []
+        return {"candidates": len(_lc),
+                "candidate_weight": sum(
+                    _maze_att_weight(int(_c.get("size", 0) or 0))
+                    for _c in _lc if isinstance(_c, dict)),
+                "candidates_height": int(getattr(node, "height", 0) or 0)}
+    except Exception:
+        return {"candidates": 0, "candidate_weight": 0,
+                "candidates_height": 0}
 def _parse_build_marker(text):
     _needle = '\nBUILD_MARKER = "'  # anchored: header script line also contains the pattern
     _i = text.find(_needle)
@@ -30758,6 +30834,12 @@ class PoSWConsensus:
             "nonce": 0,
             "difficulty": 0,
             "version": VERSION,
+            # BIAS-CATCHUP: stamp build marker into the block
+            # exactly as Rust producer does; parent marker gates
+            # derivation/rank rules, a markerless Python block
+            # would silently keep old rules for the next block.
+            "build": BUILD_MARKER,
+            "build_marker": BUILD_MARKER,
             "challenge": "",
             "coverage": 1.0,
             "total_tx_value": sum(tx.get('value', 0) for tx in executed_txs),
@@ -32044,6 +32126,15 @@ class PoSWConsensus:
                     candidate_rows = _rows
             self._produce_stage = "candidates"
             self._produce_stage_at = time.monotonic()
+            # EXPLORER-CANDIDATES-1: cache full draw pool (incl.
+            # foreign) for get_status; miners stays seed-online.
+            try:
+                self.node._candidates_cache = (
+                    int(block_id), len(candidate_rows),
+                    sum(_maze_att_weight(int(_r.get("size", 0) or 0))
+                        for _r in candidate_rows))
+            except Exception:
+                pass
             logger.info(f"[SEAL-TIMING] block {block_id} candidates={len(candidate_rows)} scan_ms={(time.monotonic() - _seal_t0) * 1000:.1f}")
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             # AUTO-HEAL: stuck height -> draw only from small,
@@ -32128,7 +32219,7 @@ class PoSWConsensus:
             raw_rank = int(max(0.0, elapsed - BLOCK_TIME) // SLOT_TIMEOUT)
             rank = min(raw_rank, len(passing) - 1)
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT:
-                rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id)
+                rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id, _block_marker(latest))
                 raw_rank = rank
             winner_row = passing[rank][1]
             winner = winner_row["maze_id"]
@@ -32297,7 +32388,7 @@ class PoSWConsensus:
                             _wp, _rp = _rem.pop(_pick); _rem_w -= _wp
                             passing.append((_kk, _rp)); _kk += 1
                         passing.sort(key=lambda pp: pp[0])
-                        rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id)
+                        rank = _global_rank(float(_stamped_ts), float(prev_ts), len(passing), block_id, _block_marker(latest))
                         raw_rank = rank
                         winner_row = _srow; winner = _smaze
                         winner_miner_id = _smid; winner_elect_size = _ssz
@@ -32498,7 +32589,7 @@ class PoSWConsensus:
             # (parent pre-immediate). After that verify rejects
             # them, so drop entry-exact here instead of aborting
             # every seal round; log once per (height,miner,reason).
-            if str((latest or {}).get("build_marker") or (latest or {}).get("build") or "") == BUILD_MARKER:
+            if _block_marker(latest) in MUTATION_ERA_MARKERS:
                 _mut_bad = [_u for _u in _r70_pend_snap if isinstance(_u, dict)
                             and _u.get("caught_at_nonce") is not None and _u.get("mut_epoch") is None]
                 if _mut_bad:
@@ -32580,6 +32671,57 @@ class PoSWConsensus:
                         f"(verify would regenerate them); they stay pending")
             except Exception as _ss4_e:
                 logger.warning(f"[SEAL-STALL-4] deferral failed ({_ss4_e}) - sealing with full pending")
+            # BIAS-CATCHUP producer parity (Rust quarantine): a
+            # pending catch failing full validation must never
+            # seal -- new-marker verify rejects the whole block
+            # for any invalid catch entry. Drop entry-exact,
+            # log once, continue the round. Verdicts cached by
+            # exact catch identity across reprep rounds.
+            try:
+                _bias_allow_absent = (
+                    _block_marker(latest) not in MUTATION_ERA_MARKERS)
+                _bias_cache = getattr(self, "_bias_catch_ok_cache", None)
+                if _bias_cache is None:
+                    _bias_cache = self._bias_catch_ok_cache = set()
+                if len(_bias_cache) > 8192:
+                    _bias_cache.clear()
+                _bias_bad_ids = set()
+                _bias_probe = {"id": int(block_id),
+                               "maze_updates": list(_r70_pend_snap)}
+                for _bu in list(_r70_pend_snap):
+                    if not isinstance(_bu, dict) or _bu.get("caught_at_nonce") is None:
+                        continue
+                    _bk = (str(_bu.get("maze_id") or "").lower(),
+                           _valid_maze_size(_bu.get("new_size")),
+                           _bu.get("caught_at_nonce"),
+                           str(_bu.get("seed") or ""),
+                           str(_bu.get("parent_seed") or ""),
+                           _bu.get("mut_epoch"))
+                    if _bk in _bias_cache:
+                        continue
+                    if await self.node._bias_catch_entry_ok(
+                            _bias_probe, _bu,
+                            allow_absent_mut=_bias_allow_absent):
+                        _bias_cache.add(_bk)
+                    else:
+                        _bias_bad_ids.add(id(_bu))
+                        _lo = getattr(self, "_immediate_log_once", None)
+                        if _lo is None:
+                            _lo = self._immediate_log_once = set()
+                        if len(_lo) > 8192:
+                            _lo.clear()
+                        _lk = (block_id, str(_bu.get("miner_id") or _bu.get("maze_id") or ""), "bias_catch_invalid")
+                        if _lk not in _lo:
+                            _lo.add(_lk)
+                            logger.warning(f"[BIAS-CATCHUP] block {block_id}: quarantining invalid pending catch for {_lk[1][:16]} (full catch validation failed)")
+                if _bias_bad_ids:
+                    _r70_pend_snap = [_e for _e in _r70_pend_snap if id(_e) not in _bias_bad_ids]
+                    self._pending_maze_updates = [_e for _e in (self._pending_maze_updates or []) if id(_e) not in _bias_bad_ids]
+            except Exception as _bias_e:
+                logger.warning(f"[BIAS-CATCHUP] pending catch validation failed ({_bias_e}) - skipping seal")
+                self._heal_note_failure(block_id, None, "bias catch validation")
+                self.node._next_block_time = time.time() + 5.0
+                return False
             _seal_sizes = {}
             try:
                 for _r in (await (self.maze_repo.get_candidate_light() if hasattr(self.maze_repo, 'get_candidate_light') else self.maze_repo.get_all()) or []):
@@ -35983,6 +36125,7 @@ class P2PNode:
                     "height": self.node.height,
                     "peers": len(self.peers),
                     "miners": len(self.node.miners),
+                    **_candidates_fields(self.node),
                     "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER,
                     "producer_gate": getattr(self.node, "_producer_gate", "startup"),
                     "last_hash": getattr(self.node, "last_hash", "")
@@ -37593,6 +37736,7 @@ class P2PNode:
             "height": int(getattr(self.node, "height", 0) or 0),
             "miners": int(miners),
             "miners_active": int(miners),
+            **_candidates_fields(self.node),
             "peers": len(getattr(self, "peers", {}) or {}),
             "peer_count": len(getattr(self, "peers", {}) or {}),
             "version": VERSION,
@@ -41963,6 +42107,68 @@ class MicroCoreNode:
 
         return True
 
+    async def _bias_catch_entry_ok(self, block, update, branch=None,
+                                   allow_absent_mut=False) -> bool:
+        """BIAS-CATCHUP: full validation of ONE catch entry (new
+        maze root, parent root, +1 jump, goal step, mutation),
+        mirroring the last-per-miner maze_updates loop minus its
+        local-row tie (Rust verify_maze_proof_entry parity: a
+        follower's stale foreign row must not decide). New-marker
+        blocks require EVERY catch entry to pass, because the
+        next block's derivation trusts sealed catch new_size as
+        proven actual size; a fake non-last catch must not
+        inflate derived weight. Producer quarantines pending
+        catches failing this exact check instead of sealing a
+        block followers reject."""
+        try:
+            if not isinstance(update, dict):
+                return False
+            _mid = str(update.get("maze_id") or "")
+            _miner = str(update.get("miner_id") or "")
+            _seed = str(update.get("seed") or "")
+            _root = str(update.get("mazeroot") or "")
+            if not _mid or not _miner or not _seed or not _root:
+                return False
+            if update.get("caught_at_nonce") is None:
+                return False
+            _sz = _valid_maze_size(update.get("new_size"))
+            _psz = _valid_maze_size(update.get("parent_size"))
+            if _sz is None or _psz is None or _sz != _psz + 1:
+                return False
+            _pseed = str(update.get("parent_seed") or "")
+            _pdir = str(update.get("caught_by_direction") or "")
+            _ppos = update.get("parent_pos") or []
+            _pgoal = update.get("parent_goal") or []
+            if not _pseed or _pdir not in self.consensus.DIRS \
+                    or len(_ppos) != 3 or len(_pgoal) != 3:
+                return False
+            _maze = await self.consensus._ensure_maze_cached(
+                _seed, _sz, update.get("new_density", 0),
+                update.get("turbulenceppm", 0), wait_pool=True)
+            _actual_root = await asyncio.get_running_loop().run_in_executor(
+                self.consensus._move_executor,
+                self.consensus._calculate_maze_root, _maze)
+            if _actual_root != _root:
+                return False
+            if not await self._parent_maze_root_ok(
+                    block, _mid, _miner, _pseed, _psz,
+                    update.get("parent_density", 0),
+                    update.get("parent_turbulence", 0),
+                    update.get("parent_mazeroot", "")):
+                return False
+            _px, _py, _pz = (int(v) for v in _ppos)
+            if not (0 <= _px < _psz and 0 <= _py < _psz and 0 <= _pz < _psz):
+                return False
+            _dx, _dy, _dz = self.consensus.DIRS[_pdir]
+            if (_px + _dx, _py + _dy, _pz + _dz) != tuple(int(v) for v in _pgoal):
+                return False
+            return await self.consensus._mut_check_catch_record(
+                update, block_id=int((block or {}).get("id", 0) or 0),
+                branch=branch, strict_absent=True,
+                allow_absent=allow_absent_mut)
+        except Exception:
+            return False
+
     async def verify_block_proof(self, block: dict, _att_base: dict = None, _maze_base: dict = None, _branch=None, _proven_base: dict = None, _snap_att: dict = None, _allow_equivocation: bool = False) -> bool:
         """Verify PoSW block proof – replay maze_updates, verify lottery, validate signature,
         re-execute transactions, and check timestamp.
@@ -42217,7 +42423,7 @@ class MicroCoreNode:
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 commitment mismatch - rejecting")
                     return False
                 _stale_ok = _stale_takeover_ok(int(block.get("id", 0)), float(block.get("ts", 0)), _gpts)
-                if (_ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands), int(block.get("id", 0)))
+                if (_ld_rank != _global_rank(float(block.get("ts",0)), _gpts, len(_ld_cands), int(block.get("id", 0)), _block_marker(_gpar))
                         or bool(_ld.get("takeover")) != (_ld_widx != _ld_rank)
                         or (_ld_widx != _ld_rank and not _stale_ok)):
                     logger.warning(f"[Verify] Block {block['id']} GLOBAL-ELIGIBLE-1 rank/takeover mismatch stale_ok={_stale_ok} - rejecting")
@@ -42388,6 +42594,26 @@ class MicroCoreNode:
 
         maze_updates = block.get("maze_updates", [])
 
+        # BIAS-CATCHUP: a new-marker block's catch entries become
+        # proven actual sizes for the next block's derivation, so
+        # EVERY catch entry full-verifies here, not only the last
+        # per miner (a fake non-last catch sealed behind a legit
+        # last update must reject, never inflate derived weight).
+        # Old-marker blocks keep the exact old last-only rule for
+        # historical import. Absent mut_* allowance only when the
+        # parent predates mutation-era markers.
+        if _block_marker(block) == BIAS_CATCHUP_MARKER:
+            _bias_allow_absent = (
+                _block_marker(locals().get("_gpar"))
+                not in MUTATION_ERA_MARKERS)
+            for _bu in (maze_updates or []):
+                if isinstance(_bu, dict) and _bu.get("caught_at_nonce") is not None:
+                    if not await self._bias_catch_entry_ok(
+                            block, _bu, branch=_branch,
+                            allow_absent_mut=_bias_allow_absent):
+                        logger.warning(f"[Verify] Block {block['id']} BIAS-CATCHUP invalid catch entry for {str(_bu.get('miner_id') or '')[:16]} - rejecting")
+                        return False
+
         last_update_by_miner: Dict[str, Dict] = {}
         for update in maze_updates:
             mid = update.get("miner_id")
@@ -42519,9 +42745,9 @@ class MicroCoreNode:
                     if (dest_x, dest_y, dest_z) != (gx, gy, gz):
                         logger.warning(f"[Verify] Block {block['id']} goal mismatch for {mid[:16]}: step to ({dest_x},{dest_y},{dest_z}) != goal ({gx},{gy},{gz})")
                         return False
-                    _allow_absent_mut = (
-                        str(block.get("build_marker") or block.get("build") or "") != BUILD_MARKER
-                        or str((locals().get("_gpar") or {}).get("build_marker") or (locals().get("_gpar") or {}).get("build") or "") != BUILD_MARKER)
+                    _allow_absent_mut = not (
+                        _block_marker(block) in MUTATION_ERA_MARKERS
+                        and _block_marker(locals().get("_gpar")) in MUTATION_ERA_MARKERS)
                     if not await self.consensus._mut_check_catch_record(
                             update, block_id=int(block.get("id", 0) or 0),
                             branch=_branch, strict_absent=True,
@@ -46412,10 +46638,28 @@ class MicroCoreNode:
                     _cur = _cr
                     break
             if _cur is not None:
-                _cur_key = (int(_cur.get("movenonce", 0) or 0), int(_cur.get("growthcount", 0) or 0))
-                _new_key = (int(_row.get("movenonce", 0) or 0), int(_row.get("growthcount", 0) or 0))
+                # BIAS-CATCHUP: movenonce resets on growth, so the
+                # row-newer key is (growthcount, movenonce) -- the
+                # old (nonce, gc) order rejected every post-growth
+                # REG (gc11/nonce187 < gc0/nonce188) and the foreign
+                # entrant expired out of the draw. A valid regossip
+                # with an unchanged row still proves the host is
+                # alive: refresh seen_at (same host+maze only) and
+                # apply any catch, instead of expiring at 360s.
+                _cur_key = (int(_cur.get("growthcount", 0) or 0), int(_cur.get("movenonce", 0) or 0))
+                _new_key = (int(_row.get("growthcount", 0) or 0), int(_row.get("movenonce", 0) or 0))
                 if _new_key <= _cur_key:
-                    logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row not newer than stored {_cur_key} vs {_new_key}")
+                    _fm = self._r50_foreign_miners.get(_mid)
+                    if (_fm and str(_fm.get("host_node_id") or "") == _host
+                            and str(_fm.get("maze_id") or "") == _maze):
+                        _fm["seen_at"] = time.time()
+                        _catt = reg.get("catch")
+                        if isinstance(_catt, dict):
+                            try:
+                                await self.consensus._r50_apply_catch_record(_catt, _mid)
+                            except Exception:
+                                pass
+                    logger.debug(f"[R50-REG-1] regossip {_mid[:16]}: row not newer than stored {_cur_key} vs {_new_key} (seen refreshed)")
                     return
             if _ex is None:
                 try:
@@ -48872,7 +49116,7 @@ class MicroCoreNode:
                     if getattr(info, 'p2p_ws', ''):
                         _entry["p2p_ws"] = info.p2p_ws
                     peers.append(_entry)
-            _self = {"node_id": str(getattr(self, 'node_id', '') or ''), "height": self.height, "miners": len(getattr(self, 'miner_websockets', {}) or {}), "peers": len(peers), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "startup"), "last_seen": time.time()}
+            _self = {"node_id": str(getattr(self, 'node_id', '') or ''), "height": self.height, "miners": len(getattr(self, 'miner_websockets', {}) or {}), **_candidates_fields(self), "peers": len(peers), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "startup"), "last_seen": time.time()}
             return web.json_response({"peers": peers, "total": len(peers), "self": _self})
 
         app.router.add_get('/peers', peers_handler)
@@ -50877,7 +51121,7 @@ class MicroCoreNode:
         elif msg_type == "get_status":
             _now_st = time.time()
             _nbt = float(getattr(self, "_next_block_time", 0) or 0)
-            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"), "next_block_time": _nbt, "next_block_wait_seconds": round(max(0.0, _nbt - _now_st), 1), "parent_ts": float((self.blocks[-1].get("ts", 0) if getattr(self, "blocks", None) else 0) or 0), **_build_info()}
+            status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), **_candidates_fields(self), "version": VERSION, "build": BUILD_MARKER, "build_marker": BUILD_MARKER, "producer_gate": getattr(self, "_producer_gate", "unknown"), "next_block_time": _nbt, "next_block_wait_seconds": round(max(0.0, _nbt - _now_st), 1), "parent_ts": float((self.blocks[-1].get("ts", 0) if getattr(self, "blocks", None) else 0) or 0), **_build_info()}
             await ws.send_json({"type": "status", "data": status, **status})
 
         elif msg_type == "get_blocks":
