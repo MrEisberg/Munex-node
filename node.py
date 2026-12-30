@@ -1017,10 +1017,11 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "issue6-winner-signing-takeover-13700"
+BUILD_MARKER = "prep13667-verify-cache-ghost-fresh"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "issue6-winner-signing-takeover-13700",
     "slowprep-cache-bootstrap-13604",
     "import13595-chainprior-catch",
     "final-takeover-marker-13530",
@@ -27422,7 +27423,7 @@ class PoSWConsensus:
         self._r48_maze_pool_warmed = False
 
         self._maze_cache: OrderedDict = OrderedDict()
-        self._maze_cache_max = 512  # WINLAG: ~8 blocks of candidate keys; 256 thrashed
+        self._maze_cache_max = 2048  # PREP13667: 512 thrashed at ~468 candidates + pending seeds (was WINLAG 512)
         # R31 (F11): the maze pre-warm process pool, created
         # lazily by _get_maze_pool (None until first use).
         self._maze_pool = None
@@ -27796,7 +27797,15 @@ class PoSWConsensus:
 
     async def get_active_miners(self) -> List[Dict]:
         miners = await self.miner_repo.get_active()
-        return [miner for miner in miners if miner.get('miner_id') in self.node.miner_websockets]
+        # PREP13667: hosted/online requires a frame within 90s
+        # (PC ping 5s, ESP 10s, web 20s). Ghost reconnect
+        # leftovers no longer count online or hosted. Lottery
+        # eligibility/verify unchanged.
+        _now = time.time()
+        _seen = getattr(self.node, "_miner_last_seen", {}) or {}
+        return [miner for miner in miners
+                if miner.get('miner_id') in self.node.miner_websockets
+                and _now - float(_seen.get(miner.get('miner_id'), 0) or 0) <= 90.0]
 
     async def get_active_miner_ids(self) -> List[str]:
         miners = await self.get_active_miners()
@@ -33005,6 +33014,16 @@ class PoSWConsensus:
                     logger.info(f"[R34] production_loop shrink/ghost took {_r34_pl1:.1f}s (height {self.node.height})")
 
                 now = time.time()
+                # PREP13667: prune ghost miner sockets silent >90s
+                # so hosted-winner checks take the foreign-relay /
+                # takeover path instead of signing into a dead
+                # socket. Live miners ping every 5-20s.
+                _seen = getattr(self.node, "_miner_last_seen", None)
+                if _seen is not None and self.node.miner_websockets:
+                    for _gmid in list(self.node.miner_websockets.keys()):
+                        if now - float(_seen.get(_gmid, 0) or 0) > 90.0:
+                            self.node.miner_websockets.pop(_gmid, None)
+                            _seen.pop(_gmid, None)
                 if now - last_height_broadcast >= BLOCK_TIME and self.node.miner_websockets:
                     last_height_broadcast = now
                     height_msg = {"type": "block_height_update", "height": self.node.height, "block_id": self.node.height - 1}
@@ -38496,6 +38515,11 @@ class MicroCoreNode:
         self._producer_gate_at = time.monotonic()
 
         self.miner_websockets: Dict[str, Any] = {}
+        # PREP13667 ghost-miner freshness (Rust parity): miner_id ->
+        # last inbound frame time. Ping cadence PC 5s / ESP 10s /
+        # web 20s; 90s window never cuts a live miner, ghosts
+        # (half-open reconnect leftovers) expire from hosted/online.
+        self._miner_last_seen: Dict[str, float] = {}
         self._miner_maze_sent = set()
         # R44: miners whose registration is in flight (miner_id ->
         # (monotonic start, ws)). cleanup_miners must not
@@ -48806,6 +48830,7 @@ class MicroCoreNode:
                     except Exception:
                         pass
                 self.miner_websockets[miner_id] = ws
+                self._miner_last_seen[miner_id] = time.time()
                 self._next_block_time = min(self._next_block_time, time.time() + 0.3)
                 await ws.send_json({"type": "registered", "confirmed_balance": 0})
                 # GIVE-CHECK: optional draw challenge, background so
@@ -49654,6 +49679,7 @@ class MicroCoreNode:
                 if self.miner_websockets.get(miner_id) is not ws or session.get("miner_id") != miner_id or not session.get("authenticated"):
                     await ws.send_json({"type": "error", "message": "uptime_ping from unauthenticated connection"})
                     return
+                self._miner_last_seen[miner_id] = time.time()
                 await self.miner_repo.update_last_ping(miner_id)
                 maze_rows = await self.maze_repo.get(miner_id)
                 if maze_rows:

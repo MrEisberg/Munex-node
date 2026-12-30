@@ -2874,6 +2874,18 @@ pub struct ConsensusEngine {
     prep_log_once: Mutex<HashSet<String>>,
     prep_proof_cache: Mutex<HashMap<String, bool>>,
     proof_verify_cache: Mutex<HashSet<String>>,
+    // PREP13667: maze root verification is a pure function of
+    // (seed,size,density,turb,claimed_root); cache the proven
+    // result so repreps/imports never regenerate the same maze.
+    // Inserted only after an actual regen+root match (or a
+    // successful regen when no root is claimed, preserving the
+    // exact error behaviour for bad seeds).
+    root_verify_cache: Mutex<HashSet<String>>,
+    // PREP13667: failed catch-entry verdicts keyed by exact entry
+    // JSON, valid only for the block_id recorded (prior/local-row
+    // inputs can differ at another height). Repreps of the same
+    // parent stop re-verifying the same invalid catches.
+    proof_verify_fail_cache: Mutex<HashMap<String, u64>>,
 
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_pow: Mutex<HashMap<String, PendingWallPow>>,
@@ -2988,6 +3000,8 @@ impl ConsensusEngine {
             prep_log_once: Mutex::new(HashSet::new()),
             prep_proof_cache: Mutex::new(HashMap::new()),
             proof_verify_cache: Mutex::new(HashSet::new()),
+            root_verify_cache: Mutex::new(HashSet::new()),
+            proof_verify_fail_cache: Mutex::new(HashMap::new()),
             maze_locks: Mutex::new(HashMap::new()),
             pending_pow: Mutex::new(HashMap::new()),
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
@@ -3149,7 +3163,12 @@ impl ConsensusEngine {
         *self.prep_draw_cache.lock() = None;
         self.prep_log_once.lock().clear();
         self.prep_proof_cache.lock().clear();
-        self.proof_verify_cache.lock().clear();
+        // PREP13667: do NOT clear proof_verify_cache /
+        // root_verify_cache. Their entries are deterministic
+        // verification results; clearing them only forced the
+        // next prep to regenerate ~468 mazes (log my9mbrnd:
+        // heals mid-prep added 10.8-13.5s tails and full
+        // valid-catch re-verify next round).
         *self.next_block_time.write() = unix_now_f64();
         self.note_producer_gate("watchdog_heal");
     }
@@ -3478,12 +3497,21 @@ impl ConsensusEngine {
             .max(0) as u32;
 
         if !seed.is_empty() {
-            let maze = self
-                .maze_cache
-                .get_or_generate(seed, new_size, new_density, new_turb)?;
             let claimed_root = entry.get("mazeroot").and_then(Value::as_str).unwrap_or("");
-            if !claimed_root.is_empty() && maze.root_hex != claimed_root {
-                return Err(format!("block {block_id} {label}: maze root mismatch for {mid}"));
+            // PREP13667: deterministic root check, cached.
+            let _rk = format!("{seed}|{new_size}|{new_density}|{new_turb}|{claimed_root}");
+            if !self.root_verify_cache.lock().contains(&_rk) {
+                let maze = self
+                    .maze_cache
+                    .get_or_generate(seed, new_size, new_density, new_turb)?;
+                if !claimed_root.is_empty() && maze.root_hex != claimed_root {
+                    return Err(format!(
+                        "block {block_id} {label}: maze root mismatch for {mid}"
+                    ));
+                }
+                let mut g = self.root_verify_cache.lock();
+                if g.len() > 16384 { g.clear(); }
+                g.insert(_rk);
             }
         }
 
@@ -3558,13 +3586,20 @@ impl ConsensusEngine {
                 ));
             }
             {
-                let pmaze = self
-                    .maze_cache
-                    .get_or_generate(pseed, psize, pdens, pturb)?;
-                if !pmroot.is_empty() && pmaze.root_hex != pmroot {
-                    return Err(format!(
-                        "block {block_id} {label}: parent maze root mismatch for {mid}"
-                    ));
+                // PREP13667: deterministic parent root check, cached.
+                let _rk = format!("{pseed}|{psize}|{pdens}|{pturb}|{pmroot}");
+                if !self.root_verify_cache.lock().contains(&_rk) {
+                    let pmaze = self
+                        .maze_cache
+                        .get_or_generate(pseed, psize, pdens, pturb)?;
+                    if !pmroot.is_empty() && pmaze.root_hex != pmroot {
+                        return Err(format!(
+                            "block {block_id} {label}: parent maze root mismatch for {mid}"
+                        ));
+                    }
+                    let mut g = self.root_verify_cache.lock();
+                    if g.len() > 16384 { g.clear(); }
+                    g.insert(_rk);
                 }
             }
             let (px, py, pz) = (
@@ -7355,6 +7390,8 @@ impl ConsensusEngine {
         }
         let now = unix_now_f64();
         let _prep_t0 = std::time::Instant::now();
+        let mut _stage = std::time::Instant::now();
+        let mut _stage_ms: Vec<(&str, u128)> = Vec::new();
         let block_id = self.height();
         // STALE-TIP-FIX2: parent age bounds every producer deferral.
         // height() is next block id (tip+1); peer_max uses same
@@ -7432,6 +7469,12 @@ impl ConsensusEngine {
         }
 
         let prev_hash = self.last_hash();
+        // PREP13667: parent block fetched+parsed once per prep and
+        // reused below (derived, minerid map, winner row, base
+        // fee, quarantine priors, maze_state carry-forward).
+        let parent_block_once: Option<Value> = if block_id > 0 {
+            self.db.get_block_by_id(block_id - 1).ok().flatten()
+        } else { None };
         let ancestors = self
             .db
             .get_recent_timestamps(block_id.saturating_sub(1), MEDIAN_WINDOW_BLOCKS)?;
@@ -7496,30 +7539,44 @@ impl ConsensusEngine {
             }
         }
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
-            match self.db.get_block_by_id(block_id - 1) {
-                Ok(Some(parent)) => {
-                let derived = derived_eligible(&parent, block_id);
+            match &parent_block_once {
+                Some(parent) => {
+                let derived = derived_eligible(parent, block_id);
                 if derived.is_empty() {
                     // GLOBAL-ELIGIBLE-2: never fall back to local rows.
                     candidates = Vec::new();
                 }
                 if !derived.is_empty() {
                     let mut dcands: Vec<LotteryCandidate> = Vec::new();
+                    let mut _need_rows: Vec<String> = Vec::new();
                     for (_k, (mid, sz)) in &derived {
                         let w = maze_att_weight(*sz);
                         if w == 0 { continue; }
                         if !rows_by_maze.contains_key(mid) {
-                            if let Ok(Some(row)) = self.db.get_maze_by_id(mid) {
-                                rows_by_maze.insert(mid.clone(), row);
-                            }
+                            // PREP13667: batch-filled below via one
+                            // get_all_mazes scan instead of one DB
+                            // query per derived candidate.
+                            _need_rows.push(mid.clone());
                         }
                         dcands.push(LotteryCandidate { maze_id: mid.clone(), size: *sz, weight: w });
                     }
                     dcands.sort_by(|a, b| a.maze_id.cmp(&b.maze_id));
                     candidates = dcands;
+                    // PREP13667: one scan fills derived rows that
+                    // the eligible query missed; placeholders with
+                    // no DB row are removed (same end state as the
+                    // old per-id lookup returning None).
+                    if !_need_rows.is_empty() {
+                        let _need_set: HashSet<String> = _need_rows.iter().cloned().collect();
+                        for row in self.db.get_all_mazes().unwrap_or_default() {
+                            if _need_set.contains(&row.maze_id) {
+                                rows_by_maze.insert(row.maze_id.clone(), row);
+                            }
+                        }
+                    }
                 }
                 }
-                _ => { candidates = Vec::new(); }
+                None => { candidates = Vec::new(); }
             }
         }
         if candidates.is_empty() {
@@ -7674,7 +7731,8 @@ impl ConsensusEngine {
             }
         }
 
-        let parent_ts = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
+        _stage_ms.push(("candidates", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
+        let parent_ts = parent_block_once.as_ref()
             .and_then(|b| b.get("ts").and_then(Value::as_f64)).unwrap_or(stamped_ts - BLOCK_TIME as f64);
         if block_id >= SPACING_ACTIVATION_HEIGHT && stamped_ts < parent_ts + SPACING_MIN as f64 {
             self.note_producer_gate(&format!("spacing_{block_id}"));
@@ -7698,7 +7756,7 @@ impl ConsensusEngine {
         // rows. Producer policy only; verify unchanged.
         let cand_minerids: HashMap<String, String> = {
             let mut m: HashMap<String, String> = HashMap::new();
-            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+            if let Some(parent) = &parent_block_once {
                 if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                     for e in ms {
                         let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
@@ -7718,15 +7776,15 @@ impl ConsensusEngine {
                     }
                 }
             }
-            for r in self.db.get_all_mazes().unwrap_or_default() {
-                if !r.minerid.is_empty() {
-                    m.insert(r.maze_id.to_ascii_lowercase(), r.minerid.clone());
+            // PREP13667: light two-column scans, not SELECT *.
+            for (maze_id, minerid) in self.db.maze_id_minerid_pairs().unwrap_or_default() {
+                if !minerid.is_empty() {
+                    m.insert(maze_id.to_ascii_lowercase(), minerid);
                 }
             }
-            for mn in self.db.get_all_miners().unwrap_or_default() {
-                let pubk = mn.effective_block_signing_pub();
+            for (miner_id, pubk) in self.db.miner_signing_pubs().unwrap_or_default() {
                 if !pubk.is_empty() {
-                    m.entry(pubk.to_ascii_lowercase()).or_insert_with(|| mn.miner_id.clone());
+                    m.entry(pubk.to_ascii_lowercase()).or_insert(miner_id);
                 }
             }
             for (miner_id, maze_id) in active_miner_mazes {
@@ -7864,7 +7922,7 @@ impl ConsensusEngine {
         // STALE-TIP-FIX2: no-local-row winner: resolve minerid from
         // parent maze_state, then local maze/miner rows by minerid.
         if !rows_by_maze.contains_key(&winner_cand.maze_id) {
-            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+            if let Some(parent) = &parent_block_once {
                 let mid = parent.get("maze_state").and_then(Value::as_array)
                     .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
                         .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
@@ -7884,8 +7942,11 @@ impl ConsensusEngine {
         // parent maze_state (chain-carried) and proceed to foreign
         // sign relay if miner row exists. Verify unchanged.
         let winner_minerid: String = match rows_by_maze.get(&winner_cand.maze_id) {
-            Some(r) => r.minerid.clone(),
-            None => {
+            // PREP13667: empty row minerid must not shadow the
+            // all-source resolution (was get_miner("") missing ->
+            // cooldown + 5s loop despite resolved minerid).
+            Some(r) if !r.minerid.is_empty() => r.minerid.clone(),
+            _ => {
                 let _resolved = resolve_minerid(&winner_cand.maze_id);
                 let mid = if _resolved.is_empty() { None } else { Some(_resolved) };
                 match mid {
@@ -7931,8 +7992,8 @@ impl ConsensusEngine {
         // block read from the DB (never cache-only, never a silent
         // floor fallback when the parent exists in the DB).
         let base_fee = if block_id > 0 {
-            match self.db.get_block_by_id(block_id - 1)? {
-                Some(parent) => next_base_fee_from_parent(&parent),
+            match &parent_block_once {
+                Some(parent) => next_base_fee_from_parent(parent),
                 None => self.next_base_fee(),
             }
         } else {
@@ -8020,7 +8081,9 @@ impl ConsensusEngine {
                 .collect()
         };
 
+        _stage_ms.push(("winner_pending", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
         // Collect nonce-bearing catch proofs for winner & all lottery candidates (R51).
+        let _all_proofs: HashMap<(String, i64), String> = self.db.all_maze_proofs_map().unwrap_or_default();
         let mut att_proofs: Vec<Value> = Vec::new();
         {
             let mut seen_ap: HashSet<String> = HashSet::new();
@@ -8042,9 +8105,11 @@ impl ConsensusEngine {
                     .get(&(cand.maze_id.to_ascii_lowercase(), cand.size))
                     .and_then(|u| serde_json::to_value(u).ok());
                 if found.is_none() {
-                    if let Ok(Some(pr)) = self.db.get_maze_proof_for_size(&cand.maze_id, cand.size)
+                    // PREP13667: one batched proof scan per prep
+                    // (was one DB query per candidate, ~468).
+                    if let Some(proof_json) = _all_proofs.get(&(cand.maze_id.clone(), cand.size))
                     {
-                        if let Ok(val) = serde_json::from_str::<Value>(&pr.proof_json) {
+                        if let Ok(val) = serde_json::from_str::<Value>(proof_json) {
                             if val.get("caught_at_nonce").is_some_and(|v| !v.is_null())
                                 && val.get("new_size").map(value_as_i64) == Some(cand.size)
                             {
@@ -8087,7 +8152,7 @@ impl ConsensusEngine {
             // before signing, deterministic.
             // maze_state carries no size; derived_eligible(parent)
             // is the chain-carried size map every node recomputes.
-            let parent_block = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten();
+            let parent_block = parent_block_once.clone();
             let parent_sizes: HashMap<String, i64> = parent_block.as_ref()
                 .map(|parent| derived_eligible(parent, block_id).into_iter()
                     .map(|(k, v)| (k.to_ascii_lowercase(), v.1)).collect())
@@ -8106,19 +8171,54 @@ impl ConsensusEngine {
             // proof. Unknown maze base is MIN, not local live size.
             let pending_vals: Vec<Value> = pending_updates.iter()
                 .map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
+            // PREP13667: generate every maze this prep will verify
+            // (pending new+parent, attestation proofs) in parallel
+            // across rayon first; sequential verify then hits the
+            // maze/root caches. Same roots, same decisions.
+            {
+                let mut specs: Vec<(String, usize, u32, u32)> = Vec::new();
+                let mut push_spec = |seed: &str, size: i64, dens: i64, turb: i64| {
+                    if !seed.is_empty() {
+                        if let Some(sz) = valid_maze_size(size) {
+                            specs.push((seed.to_string(), sz,
+                                dens.max(0) as u32, turb.max(0) as u32));
+                        }
+                    }
+                };
+                for u in pending_vals.iter().chain(att_proofs.iter()) {
+                    push_spec(u.get("seed").and_then(Value::as_str).unwrap_or(""),
+                        u.get("new_size").map(value_as_i64).unwrap_or(0),
+                        u.get("new_density").map(value_as_i64).unwrap_or(0),
+                        u.get("turbulenceppm").map(value_as_i64).unwrap_or(0));
+                    push_spec(u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
+                        u.get("parent_size").map(value_as_i64).unwrap_or(0),
+                        u.get("parent_density").map(value_as_i64).unwrap_or(0),
+                        u.get("parent_turbulence").map(value_as_i64).unwrap_or(0));
+                }
+                if !specs.is_empty() {
+                    self.maze_cache.prewarm_parallel(&specs);
+                }
+            }
+            _stage_ms.push(("att_proofs_prewarm", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
             let valid_catch: std::collections::HashSet<usize> = pending_vals.iter().enumerate()
                 .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
                 .filter(|(_, u)| {
                     // SLOWPREP-13604: catch proof verify (maze
                     // regen/root) cached by exact entry; same
                     // pending set revalidated every prep round.
+                    // PREP13667: failures cached per block too.
                     let key = u.to_string();
                     if self.proof_verify_cache.lock().contains(&key) { return true; }
+                    if self.proof_verify_fail_cache.lock().get(&key) == Some(&block_id) { return false; }
                     let ok = self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok();
                     if ok {
                         let mut g = self.proof_verify_cache.lock();
-                        if g.len() > 4096 { g.clear(); }
+                        if g.len() > 16384 { g.clear(); }
                         g.insert(key);
+                    } else {
+                        let mut g = self.proof_verify_fail_cache.lock();
+                        if g.len() > 16384 { g.clear(); }
+                        g.insert(key, block_id);
                     }
                     ok
                 })
@@ -8141,13 +8241,24 @@ impl ConsensusEngine {
                         proof_priors.get(&maze_key).copied(),
                     ].into_iter().flatten().max().unwrap_or(MIN_MAZE_SIZE as i64);
                     if u.new_size > psz {
-                        warn!("[IMPORT13595] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (deterministic-prior poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
+                        // PREP13667: log-once per block/maze/size
+                        // (was 2286 lines in one 5000-line log);
+                        // quarantine summary still counts all.
+                        if self.prep_log_once.lock().insert(format!("import13595:{block_id}:{}:{}", u.maze_id.to_ascii_lowercase(), u.new_size)) {
+                            warn!("[IMPORT13595] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (deterministic-prior poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
+                        }
                         quarantine.push(u.clone());
                         continue;
                     }
                 }
                 let miner_id = &u.miner_id;
                 if valid_maze_size(u.new_size).is_none() { quarantine.push(u.clone()); continue; }
+                // PREP13667: caught entries in valid_catch were
+                // just verified above with identical inputs
+                // (verify_maze_proof_entry == snap None). Reusing
+                // that verdict is exact; re-verifying every entry
+                // uncached was ~half the 131s prep.
+                if valid_catch.contains(&qi) { continue; }
                 let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); continue };
                 if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", snap_att_map) {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
@@ -8156,7 +8267,9 @@ impl ConsensusEngine {
                         // STUCK-HEIGHT-1: unproven candidate entry
                         // is poison, quarantine entry-exact + DB
                         // delete + retry, never abort forever.
-                        warn!("[STUCK-HEIGHT-1] block {block_id}: quarantining invalid candidate pending update for {miner_id}: {e}");
+                        if self.prep_log_once.lock().insert(format!("stuck1:{block_id}:{}:{}", u.maze_id.to_ascii_lowercase(), u.new_size)) {
+                            warn!("[STUCK-HEIGHT-1] block {block_id}: quarantining invalid candidate pending update for {miner_id}: {e}");
+                        }
                         quarantine.push(u.clone());
                         continue;
                     }
@@ -8214,7 +8327,7 @@ impl ConsensusEngine {
                 match self.verify_maze_proof_entry(block_id, pf, "attestation_proof") {
                     Ok(()) => {
                         let mut g = self.proof_verify_cache.lock();
-                        if g.len() > 4096 { g.clear(); }
+                        if g.len() > 16384 { g.clear(); }
                         g.insert(_pf_key);
                         true
                     }
@@ -8277,7 +8390,7 @@ impl ConsensusEngine {
             // candidate entries each block is how 127/436 lost
             // their chain-carried minerid. Pending updates below
             // override; resolved minerid enriches empty owners.
-            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+            if let Some(parent) = &parent_block_once {
                 if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                     let cand_ids: HashSet<String> = candidates.iter()
                         .map(|c| c.maze_id.to_ascii_lowercase()).collect();
@@ -8483,7 +8596,9 @@ impl ConsensusEngine {
         });
         let block_hash = calculate_block_hash_value(&unsigned);
 
-        info!("[SEAL-TIMING] block {block_id} prep_ms={} candidates={} cached={_draw_cached}", _prep_t0.elapsed().as_millis(), candidates.len());
+        _stage_ms.push(("quarantine_state_root", _stage.elapsed().as_millis()));
+        info!("[SEAL-TIMING] block {block_id} prep_ms={} candidates={} cached={_draw_cached} stages={}", _prep_t0.elapsed().as_millis(), candidates.len(),
+            _stage_ms.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(","));
         *self.seal_priority_until.write() = now + 30.0;
         if !self.producer_gate().contains("takeover") && !self.producer_gate().contains("swap") {
             self.note_producer_gate(&format!("candidate_prepared_{block_id}_winner{}_rank{rank}_idx{winner_index}", &winner_miner.miner_id[..winner_miner.miner_id.len().min(16)]));
@@ -11629,6 +11744,47 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| format!("get_all_mazes row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// PREP13667 light scans for producer prep (two columns, not
+    /// SELECT * over every maze/miner row each reprep).
+    pub fn maze_id_minerid_pairs(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT maze_id, minerid FROM minermazes")
+            .map_err(|e| format!("maze_id_minerid_pairs prepare failed: {e}"))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("maze_id_minerid_pairs query failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r.map_err(|e| format!("maze_id_minerid_pairs row failed: {e}"))?); }
+        Ok(out)
+    }
+
+    pub fn miner_signing_pubs(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT miner_id, COALESCE(NULLIF(block_signing_pub,''), pub) FROM miners")
+            .map_err(|e| format!("miner_signing_pubs prepare failed: {e}"))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())))
+            .map_err(|e| format!("miner_signing_pubs query failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r.map_err(|e| format!("miner_signing_pubs row failed: {e}"))?); }
+        Ok(out)
+    }
+
+    /// PREP13667: every maze proof in one scan, keyed
+    /// (maze_id,new_size); producer att-proof collection was one
+    /// query per candidate (~468) on the single conn mutex.
+    pub fn all_maze_proofs_map(&self) -> Result<HashMap<(String, i64), String>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT maze_id, new_size, proof_json FROM maze_proofs")
+            .map_err(|e| format!("all_maze_proofs_map prepare failed: {e}"))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))
+            .map_err(|e| format!("all_maze_proofs_map query failed: {e}"))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (m, sz, pj) = r.map_err(|e| format!("all_maze_proofs_map row failed: {e}"))?;
+            out.insert((m, sz), pj);
         }
         Ok(out)
     }
@@ -18661,6 +18817,22 @@ pub struct ConnectedMiner {
     pub tx: MinerOutbound,
     pub conn_id: u64,
     pub ctm_compact: bool,
+    /// PREP13667: last inbound frame time. Reconnects mint new
+    /// miner ids and half-open ghost sockets stayed "online"
+    /// forever (Xaver: 11 online, 4 real; ghosts at 230-981s).
+    pub last_seen: f64,
+}
+
+/// PREP13667 freshness bound for hosted/online classification.
+/// Miner ping cadence: PC 5s, ESP 10s, web 20s (uptime_ping);
+/// any inbound frame refreshes. 90s = 4.5x the slowest ping, so
+/// live ESP/web/old miners are never cut, ghosts expire.
+/// Producer/hosted classification only; lottery eligibility and
+/// verify are unchanged.
+pub const MINER_FRESH_WINDOW_SEC: f64 = 90.0;
+
+pub fn miner_fresh(last_seen: f64, now: f64) -> bool {
+    last_seen > 0.0 && now - last_seen <= MINER_FRESH_WINDOW_SEC
 }
 
 pub struct MinerHub {
@@ -18817,6 +18989,7 @@ impl MinerHub {
                 tx,
                 conn_id,
                 ctm_compact: false,
+                last_seen: unix_now_f64(),
             },
         );
     }
@@ -18843,42 +19016,62 @@ impl MinerHub {
         }
     }
 
+    /// PREP13667: refresh freshness on any inbound frame from
+    /// the bound connection (moves, pings, sign replies).
+    pub fn touch_connection(&self, miner_id: &str, conn_id: u64) {
+        if let Some(m) = self.miners.write().get_mut(miner_id) {
+            if m.conn_id == conn_id {
+                m.last_seen = unix_now_f64();
+            }
+        }
+    }
+
     pub fn is_connected(&self, miner_id: &str) -> bool {
+        let now = unix_now_f64();
         self.miners
             .read()
             .get(miner_id)
-            .map(|m| !m.tx.is_closed())
+            .map(|m| !m.tx.is_closed() && miner_fresh(m.last_seen, now))
             .unwrap_or(false)
     }
 
     pub fn is_held_by_other(&self, miner_id: &str, conn_id: u64) -> bool {
+        let now = unix_now_f64();
         self.miners
             .read()
             .get(miner_id)
-            .map(|m| m.conn_id != conn_id && !m.tx.is_closed())
+            .map(|m| m.conn_id != conn_id && !m.tx.is_closed() && miner_fresh(m.last_seen, now))
             .unwrap_or(false)
     }
 
     pub fn active_miner_ids(&self) -> HashSet<String> {
+        let now = unix_now_f64();
         self.miners
             .read()
             .iter()
-            .filter(|(_, m)| !m.tx.is_closed())
+            .filter(|(_, m)| !m.tx.is_closed() && miner_fresh(m.last_seen, now))
             .map(|(k, _)| k.clone())
             .collect()
     }
 
     pub fn active_miner_mazes(&self) -> HashMap<String, String> {
+        let now = unix_now_f64();
         self.miners.read().iter()
-            .filter(|(_, m)| !m.tx.is_closed())
+            .filter(|(_, m)| !m.tx.is_closed() && miner_fresh(m.last_seen, now))
             .map(|(k, m)| (k.clone(), m.maze_id.clone())).collect()
     }
 
     pub fn active_count(&self) -> usize {
+        let now = unix_now_f64();
+        // Prune long-dead ghosts so the hub cannot grow without
+        // bound across reconnect storms (10x the fresh window).
+        self.miners.write().retain(|_, m| {
+            !m.tx.is_closed() && now - m.last_seen <= MINER_FRESH_WINDOW_SEC * 10.0
+        });
         self.miners
             .read()
             .values()
-            .filter(|m| !m.tx.is_closed())
+            .filter(|m| !m.tx.is_closed() && miner_fresh(m.last_seen, now))
             .count()
     }
 
@@ -28141,14 +28334,15 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "issue6-winner-signing-takeover-13700";
+pub const BUILD_MARKER: &str = "prep13667-verify-cache-ghost-fresh";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 16] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 17] = [
+    "issue6-winner-signing-takeover-13700",
     "slowprep-cache-bootstrap-13604",
     "import13595-chainprior-catch",
     "final-takeover-marker-13530",
@@ -32572,6 +32766,10 @@ async fn handle_miner_ws(
             Ok(m) => m,
             Err(_) => break,
         };
+        // PREP13667: any inbound frame proves the miner is alive.
+        if let Some(ref mid) = bound_miner_id {
+            state.miner_hub.touch_connection(mid, conn_id);
+        }
         let text = match msg {
             WsMessage::Text(t) => t.to_string(),
             WsMessage::Binary(b) => {
@@ -35183,7 +35381,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let state_engine = Arc::new(StateEngine::new(Arc::clone(&db)));
-    let maze_cache = Arc::new(MazeCache::new(1024)); // MEMLEAK-1
+    let maze_cache = Arc::new(MazeCache::new(4096)); // MEMLEAK-1 byte cap 64MiB unchanged; PREP13667 entry cap up (cache thrash at 1024 with ~468 candidates)
     let mempool = Arc::new(Mempool::new(
         config.mempool.max_size,
         config.mempool.expiry,
