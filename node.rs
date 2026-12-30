@@ -2190,13 +2190,13 @@ pub mod consensus {
 use crate::config::{CtmSigMode, NodeConfig};
 use crate::crypto::{
     calculate_block_hash_value, compute_merkle_root, keccak256, pubkey_to_address, sha256_hex,
-    verify_block_signature, verify_pog_move_sig, verify_pog_move_sig_fast, CachedVerifyingKey,
-    MoveAuthTemplate,
+    verify_block_signature, verify_pog_move_sig, verify_pog_move_sig_fast, verify_pog_move_sig_v2,
+    CachedVerifyingKey, MoveAuthTemplate,
 };
 use crate::db::Database;
 use crate::maze::{
-    compute_wall_pow_seed, generate_maze_pure, verify_wall_pow, wall_pow_difficulty, MazeCache,
-    MazeData,
+    compute_wall_pow_seed, frozen_mutation_maze, generate_maze_pure, verify_wall_pow,
+    wall_pow_difficulty, MazeCache, MazeData,
 };
 use crate::mempool::{
     block_declared_base_fee, block_limits_ok, execute_block_txs_with_vm,
@@ -2211,9 +2211,10 @@ use crate::types::{
     spacing_ok, eligible_commitment, derived_eligible, global_rank, CHAIN_ID, MAX_BLOCK_GAS, MAX_BLOCK_TXS, MAX_MAZE_SIZE, MAX_SUPPLY, MEDIAN_WINDOW_BLOCKS,
     GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT, TRANSITION_TOLERANCE_END_HEIGHT, SPACING_ACTIVATION_HEIGHT, SPACING_MIN,
     stale_takeover_ok, stale_takeover_ts_ok, eligible_set_ok, STALE_TAKEOVER_ACTIVATION_HEIGHT, STALE_TAKEOVER_SEC, SIGNING_TAKEOVER_ACTIVATION_HEIGHT,
-    effective_live_fields, valid_refresh_proofs, eligible_commitment_live, NO_ISOLATED_ACTIVATION_HEIGHT, MAX_MAZE_REFRESH,
-    REFRESH_CACHE_TTL_SEC,
-    MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, SNAPSHOT_WINDOW, SUBS, VERSION,
+    candidate_live_fields, effective_live_fields, valid_refresh_proofs, eligible_commitment_live, NO_ISOLATED_ACTIVATION_HEIGHT, MAX_MAZE_REFRESH,
+    refresh_mn, PRODUCE_PREP_LEAD_SEC, REFRESH_CACHE_TTL_SEC,
+    MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, MUTATION_ACTIVATION_HEIGHT, MUT_ENTROPY_LAG,
+    MUT_EPOCH_MOVES, SNAPSHOT_WINDOW, SUBS, VERSION,
 };
 use crate::vm::VmManager;
 use parking_lot::{Mutex, RwLock};
@@ -2894,11 +2895,14 @@ pub struct ConsensusEngine {
     pending_maze_updates: Mutex<VecDeque<PendingMazeUpdate>>,
     // NO-ISOLATED-1: latest miner-signed move per maze (refresh proof cache).
     // REFRESH-CACHE-2 (node.py parity): live_refresh_at is WALL-CLOCK
-    // receipt time (unix secs), not height -- height TTL expired
+    // receipt time (unix secs), not height -- height TTL <=2 expired
     // proofs during slow cadence/stalls before a producer could seal
     // them (closed-test2 foreign/old refresh starvation, drop h44).
     live_refresh: Mutex<HashMap<String, Value>>,
     live_refresh_at: Mutex<HashMap<String, f64>>,
+    // CADENCE-1 (node.py _produce_cycle_ema): EMA of measured
+    // produce prep->seal cycle secs; None until first own seal.
+    produce_cycle_ema: Mutex<Option<f64>>,
     // GROWTH-QUARANTINE-1 (node.py parity): (maze_lower, new_size)
     // of nonce-less growth dropped once as unproven; re-queued copies
     // are filtered from every later seal round. In-memory only,
@@ -2914,11 +2918,32 @@ pub struct ConsensusEngine {
     goal_prev_pos: Mutex<HashMap<String, (i32, i32, i32)>>,
     goal_recent: Mutex<HashMap<String, VecDeque<(i32, i32, i32)>>>,
     sealed_walls: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
+    // MUTATION-13800: per-maze frozen epoch state + cached frozen
+    // maze (bounded map, see ensure_mut_epoch). In-memory only;
+    // catch attestation carries the fields followers rebuild from.
+    mut_epochs: Mutex<HashMap<String, MutEpochState>>,
     maze_visited: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
     hot_mazes: RwLock<HashMap<String, (MazeRow, bool)>>,
     in_flight_prewarms: Arc<Mutex<HashSet<String>>>,
 }
 
+
+/// MUTATION-13800 frozen-epoch state for one maze. `seed`/
+/// `growthcount`/`size` bind the state to the exact maze incarnation
+/// so a catch/shrink (new seed) self-invalidates stale state.
+#[derive(Clone)]
+struct MutEpochState {
+    epoch: u64,
+    protected_z: i32,
+    start_pos: (i32, i32, i32),
+    goal: (i32, i32, i32),
+    entropy_height: u64,
+    entropy_hash: String,
+    seed: String,
+    growthcount: i64,
+    size: i64,
+    frozen: Arc<MazeData>,
+}
 
 #[derive(Clone)]
 struct PendingWallPow {
@@ -3021,6 +3046,7 @@ impl ConsensusEngine {
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
             live_refresh: Mutex::new(HashMap::new()),
             live_refresh_at: Mutex::new(HashMap::new()),
+            produce_cycle_ema: Mutex::new(None),
             growth_quarantine: Mutex::new(HashSet::new()),
             pos_history: Mutex::new(HashMap::new()),
             oscillating_mazes: Mutex::new(HashSet::new()),
@@ -3032,6 +3058,7 @@ impl ConsensusEngine {
             goal_prev_pos: Mutex::new(HashMap::new()),
             goal_recent: Mutex::new(HashMap::new()),
             sealed_walls: Mutex::new(HashMap::new()),
+            mut_epochs: Mutex::new(HashMap::new()),
             maze_visited: Mutex::new(HashMap::new()),
             hot_mazes: RwLock::new(HashMap::new()),
             in_flight_prewarms: Arc::new(Mutex::new(HashSet::new())),
@@ -3102,15 +3129,19 @@ impl ConsensusEngine {
     }
 
     pub fn note_live_refresh(&self, proof: Value) {
-        // URGENT-STALL13758 plain mn: cache compare is the plain
-        // move_nonce (base sealed-block parity; NO composite mn).
+        // Cache-insert compare is the COMPOSITE refresh mn
+        // (growthcount<<32)|move_nonce (node.py process_move +
+        // both gossip ingress paths): old miners restart
+        // move_nonce per maze version, so a plain-nonce compare
+        // would never replace a cached proof after a version
+        // bump. All three ingress paths funnel through here.
         let mid = proof.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-        let nonce = proof.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
-        if mid.is_empty() || nonce == 0 { return; }
+        if mid.is_empty() { return; }
+        let mn = refresh_mn(Some(&proof));
         let mut g = self.live_refresh.lock();
-        let old = g.get(&mid).and_then(|v| v.get("move_nonce")).and_then(Value::as_u64).unwrap_or(0);
-        if nonce > old {
-            // Receipt time only advances on a NEWER nonce: re-gossip
+        let old = refresh_mn(g.get(&mid));
+        if mn > old {
+            // Receipt time only advances on a NEWER composite: re-gossip
             // of the same signed move must not refresh the TTL, or a
             // hoarded proof could be kept alive indefinitely.
             let cleared = g.len() > 8192;
@@ -3127,8 +3158,8 @@ impl ConsensusEngine {
     /// longer evicts, so a reprep/signing/finalize failure retains
     /// (re-caches) the proof for the next round instead of losing it
     /// (closed-test2 starvation root). A newer proof that arrived
-    /// during signing (cached plain nonce > sealed plain nonce) is
-    /// kept.
+    /// during signing (cached composite mn > sealed composite mn,
+    /// node.py _evict_sealed_refresh) is kept.
     pub fn evict_sealed_refresh(&self, block: &Value) {
         let Some(arr) = block.get("maze_refresh").and_then(Value::as_array) else { return };
         if arr.is_empty() { return; }
@@ -3137,13 +3168,30 @@ impl ConsensusEngine {
         for pr in arr {
             let mid = pr.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             if mid.is_empty() { continue; }
-            let sealed_nonce = pr.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
-            let cached_nonce = g.get(&mid)
-                .and_then(|v| v.get("move_nonce")).and_then(Value::as_u64).unwrap_or(0);
-            if g.contains_key(&mid) && cached_nonce <= sealed_nonce {
+            if g.contains_key(&mid) && refresh_mn(g.get(&mid)) <= refresh_mn(Some(pr)) {
                 g.remove(&mid);
                 ga.remove(&mid);
             }
+        }
+    }
+    /// CADENCE-1 (node.py seal path): prep lead = measured produce
+    /// cycle EMA (static PRODUCE_PREP_LEAD_SEC until first seal),
+    /// capped [1, min(15, 0.4*BLOCK_TIME)].
+    pub fn produce_prep_lead(&self) -> f64 {
+        let lead = (*self.produce_cycle_ema.lock())
+            .filter(|v| *v != 0.0).unwrap_or(PRODUCE_PREP_LEAD_SEC);
+        lead.max(1.0).min(15.0f64.min(BLOCK_TIME as f64 * 0.4))
+    }
+    /// CADENCE-1 (node.py produce_block wrapper): after a successful
+    /// own seal, fold the prep->seal cycle into the EMA (0.5/0.5);
+    /// cycles >= BLOCK_TIME (stalls/waits) never count.
+    pub fn note_produce_cycle(&self, cycle: f64) {
+        if cycle > 0.0 && cycle < BLOCK_TIME as f64 {
+            let mut g = self.produce_cycle_ema.lock();
+            *g = Some(match *g {
+                Some(ema) if ema != 0.0 => 0.5 * ema + 0.5 * cycle,
+                _ => cycle,
+            });
         }
     }
     pub fn queue_foreign_catch(&self, catch_obj: &Value) {
@@ -3229,6 +3277,13 @@ impl ConsensusEngine {
     }
 
     pub fn note_producer_gate(&self, gate: &str) { *self.producer_gate.write() = gate.to_string(); }
+    /// Log-once per key (callers key by height:miner:reason);
+    /// bounded: clears at 8192 keys instead of growing forever.
+    pub fn log_once(&self, key: String) -> bool {
+        let mut g = self.prep_log_once.lock();
+        if g.len() > 8192 { g.clear(); }
+        g.insert(key)
+    }
     pub fn producer_gate(&self) -> String { self.producer_gate.read().clone() }
     /// SLOWPREP watchdog bounded self-heal: clear prep/proof/log
     /// caches (stale decision cannot pin a height), wake producer
@@ -3246,8 +3301,8 @@ impl ConsensusEngine {
         *self.next_block_time.write() = unix_now_f64();
         self.note_producer_gate("watchdog_heal");
     }
-    /// ALL-CAUSES-2 failure exclusion cooldown (ISSUE6: 60s,
-    /// was 180s = half a rank slot; mirrors Python
+    /// ALL-CAUSES-2 failure exclusion cooldown (IMMEDIATE: 10s;
+    /// mirrors Python
     /// _heal_cooldown): a miner that timed out / was
     /// unreachable / failed finalize is skipped by takeover+swap
     /// selection until expiry, next candidate tried instead.
@@ -3255,7 +3310,7 @@ impl ConsensusEngine {
         let now = unix_now_f64();
         let mut cd = self.takeover_cooldown.lock();
         cd.retain(|_, until| *until > now);
-        cd.insert(miner_id.to_string(), now + 60.0);
+        cd.insert(miner_id.to_string(), now + 10.0); // IMMEDIATE was 60
     }
     fn takeover_cooldown_left(&self, miner_id: &str, now: f64) -> f64 {
         self.takeover_cooldown.lock().get(miner_id).copied().unwrap_or(0.0) - now
@@ -3522,6 +3577,130 @@ impl ConsensusEngine {
         self.verify_maze_proof_entry_snap(block_id, entry, label, None)
     }
 
+    fn verify_maze_proof_entry_block(&self, block_id: u64, entry: &Value, label: &str, block: &Value) -> Result<(), String> {
+        self.verify_maze_proof_entry_priors(block_id, entry, label, None, None, Some(block))
+    }
+
+    /// PARENT-ROOT-1 exact provenance match (Python
+    /// `_proven_parent_entry`): same maze, entry mazeroot IS the
+    /// claimed parent root, new_size IS parent size. Returns
+    /// (seed, density, turb) or None. No fuzzy matching.
+    fn proven_parent_entry(entry: &Value, maze_id: &str, miner_id: &str,
+                           parent_mazeroot: &str, parent_size: usize) -> Option<(String, i64, i64)> {
+        let em = entry.get("maze_id").and_then(Value::as_str).unwrap_or("");
+        let en = entry.get("miner_id").and_then(Value::as_str).unwrap_or("");
+        if !maze_id.is_empty() && !em.is_empty() && !em.eq_ignore_ascii_case(maze_id) {
+            return None;
+        }
+        if em.is_empty() && !miner_id.is_empty() && en != miner_id {
+            return None;
+        }
+        if em.is_empty() && en.is_empty() {
+            return None;
+        }
+        if !entry.get("mazeroot").and_then(Value::as_str).unwrap_or("")
+            .eq_ignore_ascii_case(parent_mazeroot) {
+            return None;
+        }
+        if valid_maze_size(entry.get("new_size").map(value_as_i64).unwrap_or(0)) != Some(parent_size) {
+            return None;
+        }
+        let seed = entry.get("seed").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let dens = entry.get("new_density")?;
+        let turb = entry.get("turbulenceppm")?;
+        // Python int(...) on missing/non-numeric raises -> None;
+        // value_as_i64 defaults are not accepted as exact params.
+        let dens = dens.as_i64().or_else(|| dens.as_str().and_then(|s| s.trim().parse().ok()))?;
+        let turb = turb.as_i64().or_else(|| turb.as_str().and_then(|s| s.trim().parse().ok()))?;
+        Some((seed.to_string(), dens, turb))
+    }
+
+    /// PARENT-ROOT-1 (Python `_proven_parent_params`): exact
+    /// parent-maze generation params from sealed provenance --
+    /// same block first (maze_updates then attestation_proof,
+    /// reversed), then sealed blocks below upto_id (LIKE
+    /// prefilter, 2000 back, LIMIT 25). Returns
+    /// (seed, density, turb, src_block_id) or None.
+    fn proven_parent_params(&self, maze_id: &str, miner_id: &str, parent_mazeroot: &str,
+                            parent_size: usize, upto_id: u64,
+                            same_block: Option<&Value>) -> Option<(String, i64, i64, i64)> {
+        let root = parent_mazeroot.to_ascii_lowercase();
+        if root.len() != 64 || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some(block) = same_block {
+            for src in ["maze_updates", "attestation_proof"] {
+                if let Some(arr) = block.get(src).and_then(Value::as_array) {
+                    for e in arr.iter().rev() {
+                        if let Some(p) = Self::proven_parent_entry(e, maze_id, miner_id, &root, parent_size) {
+                            return Some((p.0, p.1, p.2, upto_id as i64));
+                        }
+                    }
+                }
+            }
+        }
+        for (bid, proof_raw) in self.db.proofs_like_root(&root, upto_id) {
+            let Ok(proof) = serde_json::from_str::<Value>(&proof_raw) else { continue };
+            for src in ["maze_updates", "attestation_proof"] {
+                if let Some(arr) = proof.get(src).and_then(Value::as_array) {
+                    for e in arr.iter().rev() {
+                        if let Some(p) = Self::proven_parent_entry(e, maze_id, miner_id, &root, parent_size) {
+                            return Some((p.0, p.1, p.2, bid));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// PARENT-ROOT-1 (Python `_parent_maze_root_ok`): true iff the
+    /// parent maze regenerates to parent_mazeroot exactly -- from
+    /// the claimed fields, or from sealed proven-walk params for
+    /// the same root/size/maze. Empty root: no claim to check.
+    /// Root check is not weakened: proven params must still hash
+    /// to the claimed root bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    fn parent_maze_root_ok(&self, block_id: u64, same_block: Option<&Value>,
+                           maze_id: &str, miner_id: &str, parent_seed: &str,
+                           parent_size: usize, parent_density: u32,
+                           parent_turbulence: u32, parent_mazeroot: &str)
+                           -> Result<bool, String> {
+        if parent_mazeroot.is_empty() {
+            return Ok(true);
+        }
+        let rk = format!("{parent_seed}|{parent_size}|{parent_density}|{parent_turbulence}|{parent_mazeroot}");
+        if self.root_verify_cache.lock().contains(&rk) {
+            return Ok(true);
+        }
+        let pmaze = self.maze_cache.get_or_generate(parent_seed, parent_size, parent_density, parent_turbulence)?;
+        if pmaze.root_hex == parent_mazeroot {
+            let mut g = self.root_verify_cache.lock();
+            if g.len() > 16384 { g.clear(); }
+            g.insert(rk);
+            return Ok(true);
+        }
+        let Some((pseed, pdens, pturb, src_id)) = self.proven_parent_params(
+            maze_id, miner_id, parent_mazeroot, parent_size, block_id, same_block)
+        else {
+            return Ok(false);
+        };
+        if pseed == parent_seed && pdens == parent_density as i64 && pturb == parent_turbulence as i64 {
+            return Ok(false);
+        }
+        let pmaze2 = self.maze_cache.get_or_generate(
+            &pseed, parent_size, pdens.max(0) as u32, pturb.max(0) as u32)?;
+        if pmaze2.root_hex == parent_mazeroot {
+            info!("[Verify] Block {block_id} parent maze root proven by sealed walk (block {src_id}, size {parent_size}, density {pdens}) for {} -- claimed parent seed/density were stale producer fields, root exact",
+                &miner_id[..miner_id.len().min(16)]);
+            let mut g = self.root_verify_cache.lock();
+            if g.len() > 16384 { g.clear(); }
+            g.insert(rk);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn validate_catch_record(&self, entry: &Value, maze_id: &str, miner_id: &str) -> Result<(), String> {
         // PROOF-INGRESS-1: gossip/snapshot maze fetch only with
         // unforgeable-shaped proof: exact maze/miner, nonce,
@@ -3544,9 +3723,9 @@ impl ConsensusEngine {
     }
 
     fn verify_maze_proof_entry_snap(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>) -> Result<(), String> {
-        self.verify_maze_proof_entry_priors(block_id, entry, label, snap_att, None)
+        self.verify_maze_proof_entry_priors(block_id, entry, label, snap_att, None, None)
     }
-    fn verify_maze_proof_entry_priors(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>, extra_prior: Option<i64>) -> Result<(), String> {
+    fn verify_maze_proof_entry_priors(&self, block_id: u64, entry: &Value, label: &str, snap_att: Option<&HashMap<String, i64>>, extra_prior: Option<i64>, same_block: Option<&Value>) -> Result<(), String> {
         let mid = entry
             .get("maze_id")
             .or_else(|| entry.get("miner_id"))
@@ -3660,20 +3839,119 @@ impl ConsensusEngine {
                 ));
             }
             {
-                // PREP13667: deterministic parent root check, cached.
-                let _rk = format!("{pseed}|{psize}|{pdens}|{pturb}|{pmroot}");
-                if !self.root_verify_cache.lock().contains(&_rk) {
-                    let pmaze = self
-                        .maze_cache
-                        .get_or_generate(pseed, psize, pdens, pturb)?;
-                    if !pmroot.is_empty() && pmaze.root_hex != pmroot {
+                // PARENT-ROOT-1: claimed fields first, then sealed
+                // proven-walk params (Python _parent_maze_root_ok);
+                // either must regenerate the parent root exactly.
+                let entry_maze_id = entry.get("maze_id").and_then(Value::as_str)
+                    .filter(|v| !v.is_empty()).unwrap_or(mid);
+                let entry_miner_id = entry.get("miner_id").and_then(Value::as_str)
+                    .filter(|v| !v.is_empty()).unwrap_or(mid);
+                if !self.parent_maze_root_ok(
+                    block_id, same_block, entry_maze_id, entry_miner_id,
+                    pseed, psize, pdens, pturb, pmroot,
+                )? {
+                    return Err(format!(
+                        "block {block_id} {label}: parent maze root mismatch for {mid}"
+                    ));
+                }
+            }
+            // MUTATION-IMMEDIATE follower verify: maze_update
+            // catch must carry mut_* unless block or parent was
+            // sealed by a pre-immediate build (historical block,
+            // or first immediate block sealing pending static
+            // catches). Attestation-proof absent mut_* stays
+            // valid historical size proof (not new growth).
+            {
+                let catch_height = entry.get("height").map(value_as_i64).unwrap_or(0);
+                let eff_height = if catch_height > 0 { catch_height as u64 } else { block_id };
+                let has_mut = entry.get("mut_epoch").is_some_and(|v| !v.is_null());
+                if label == "maze_update" && !has_mut {
+                    let block_marker = same_block
+                        .and_then(|b| b.get("build_marker").or_else(|| b.get("build")))
+                        .and_then(Value::as_str).unwrap_or("");
+                    let parent_marker = if block_id > 0 {
+                        self.db.get_block_by_id(block_id - 1).ok().flatten()
+                            .and_then(|b| b.get("build_marker").or_else(|| b.get("build"))
+                                .and_then(Value::as_str).map(|m| m.to_string()))
+                            .unwrap_or_default()
+                    } else { String::new() };
+                    if block_marker == crate::types::BUILD_MARKER
+                        && parent_marker == crate::types::BUILD_MARKER {
                         return Err(format!(
-                            "block {block_id} {label}: parent maze root mismatch for {mid}"
+                            "block {block_id} {label}: catch at height {eff_height} missing mut_epoch attestation for {mid}"
                         ));
                     }
-                    let mut g = self.root_verify_cache.lock();
-                    if g.len() > 16384 { g.clear(); }
-                    g.insert(_rk);
+                }
+                if has_mut {
+                    let mut_epoch = entry.get("mut_epoch").and_then(Value::as_u64)
+                        .ok_or_else(|| format!("block {block_id} {label}: bad mut_epoch for {mid}"))?;
+                    if let Some(pmn) = entry.get("parent_movenonce") {
+                        let pmn = value_as_i64(pmn).max(0) as u64;
+                        if mut_epoch != pmn / MUT_EPOCH_MOVES {
+                            return Err(format!(
+                                "block {block_id} {label}: mut_epoch {mut_epoch} != parent_movenonce epoch {} for {mid}",
+                                pmn / MUT_EPOCH_MOVES
+                            ));
+                        }
+                    }
+                    let protected_z = entry.get("mut_protected_z").map(value_as_i64)
+                        .filter(|z| *z >= 0 && *z < psize as i64)
+                        .ok_or_else(|| format!("block {block_id} {label}: bad mut_protected_z for {mid}"))? as i32;
+                    let start_arr = entry.get("mut_start_pos").and_then(Value::as_array)
+                        .filter(|a| a.len() == 3)
+                        .ok_or_else(|| format!("block {block_id} {label}: missing mut_start_pos for {mid}"))?;
+                    let mut_start = (value_as_i64(&start_arr[0]) as i32,
+                                     value_as_i64(&start_arr[1]) as i32,
+                                     value_as_i64(&start_arr[2]) as i32);
+                    if !(0 <= mut_start.0 && mut_start.0 < psize as i32
+                        && 0 <= mut_start.1 && mut_start.1 < psize as i32
+                        && 0 <= mut_start.2 && mut_start.2 < psize as i32) {
+                        return Err(format!("block {block_id} {label}: mut_start_pos out of bounds for {mid}"));
+                    }
+                    let entropy_height = entry.get("mut_entropy_height").and_then(Value::as_u64)
+                        .ok_or_else(|| format!("block {block_id} {label}: bad mut_entropy_height for {mid}"))?;
+                    if entropy_height > eff_height {
+                        return Err(format!(
+                            "block {block_id} {label}: mut_entropy_height {entropy_height} after catch height {eff_height} for {mid}"
+                        ));
+                    }
+                    let entropy_hash = entry.get("mut_entropy_hash").and_then(Value::as_str).unwrap_or("");
+                    if entropy_hash.len() != 64 || hex::decode(entropy_hash).is_err() {
+                        return Err(format!("block {block_id} {label}: bad mut_entropy_hash for {mid}"));
+                    }
+                    if let Ok(Some(eblock)) = self.db.get_block_by_id(entropy_height) {
+                        let chain_hash = eblock.get("hash").and_then(Value::as_str).unwrap_or("");
+                        if !chain_hash.eq_ignore_ascii_case(entropy_hash) {
+                            return Err(format!(
+                                "block {block_id} {label}: mut_entropy_hash mismatch at height {entropy_height} for {mid}"
+                            ));
+                        }
+                    }
+                    let goal_arr = entry.get("mut_goal").and_then(Value::as_array)
+                        .filter(|a| a.len() == 3).unwrap_or(pgoal);
+                    let mut_goal = (value_as_i64(&goal_arr[0]) as i32,
+                                    value_as_i64(&goal_arr[1]) as i32,
+                                    value_as_i64(&goal_arr[2]) as i32);
+                    let parent_base = self.maze_cache.get_or_generate(pseed, psize, pdens, pturb)?;
+                    let seed_bytes = hex::decode(pseed)
+                        .unwrap_or_else(|_| keccak256(pseed.as_bytes()).to_vec());
+                    let entropy_bytes = hex::decode(entropy_hash).unwrap_or_else(|_| vec![0u8; 32]);
+                    let growth = entry.get("old_growthcount").map(value_as_i64).unwrap_or(0).max(0) as u64;
+                    let frozen = frozen_mutation_maze(
+                        &parent_base, &seed_bytes, &entropy_bytes, mut_epoch, growth,
+                        protected_z, mut_start, mut_goal,
+                    );
+                    let (ppx, ppy, ppz) = (value_as_i64(&ppos[0]) as i32,
+                                           value_as_i64(&ppos[1]) as i32,
+                                           value_as_i64(&ppos[2]) as i32);
+                    let (pgx, pgy, pgz) = (value_as_i64(&pgoal[0]) as i32,
+                                           value_as_i64(&pgoal[1]) as i32,
+                                           value_as_i64(&pgoal[2]) as i32);
+                    if !frozen.is_open(ppx, ppy, ppz) || !frozen.is_open(pgx, pgy, pgz) {
+                        return Err(format!(
+                            "block {block_id} {label}: parent_pos/parent_goal not open in frozen epoch maze for {mid}"
+                        ));
+                    }
                 }
             }
             let (px, py, pz) = (
@@ -3958,7 +4236,7 @@ impl ConsensusEngine {
             let parent = self.db.get_block_by_id(block_id - 1)?.ok_or_else(|| format!("block {block_id}: GLOBAL-ELIGIBLE-1 parent missing"))?;
             let pts = parent.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             draw_ts = pts as i64 + BLOCK_TIME as i64;
-            let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent, block_id).into_iter().map(|(k, v)| (k, v.1)).collect();
+            let derived: std::collections::HashMap<String, i64> = derived_eligible(&parent, block_id, Some(block)).into_iter().map(|(k, v)| (k, v.1)).collect();
             chain_sizes = derived.clone();
             if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                 for e in ms {
@@ -4072,26 +4350,64 @@ impl ConsensusEngine {
                 if refresh_arr.len() > MAX_MAZE_REFRESH {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 maze_refresh {} > {MAX_MAZE_REFRESH}", refresh_arr.len()));
                 }
-                // MN-FLOOR: effective live = parent candidates +
-                // parent mn_floor + parent refresh proofs (plain
-                // mn; Python _effective_live_fields exact). On a
-                // base-sealed parent this is exactly candidate
-                // live fields, so sealed >=13712 blocks verify
-                // unchanged. REFRESH-POISON-1 bound/eligibility
-                // is producer-side only (Python parity): verify
-                // of sealed blocks is base + mn_floor exactness.
-                let parent_live = effective_live_fields(&parent, &chain_owners);
-                let urgent_ld = ld.get("mn_floor").is_some();
-                let valid_proofs = valid_refresh_proofs(block, &parent_live, &chain_owners, None);
-                // Every sealed refresh entry must be valid (no junk).
+                let (parent_live, _parent_proofs) = effective_live_fields(&parent, &chain_owners);
+                let sealed_proof_keys: HashSet<String> = parent.get("maze_state")
+                    .and_then(Value::as_array).map(|ms| ms.iter().filter_map(|e| {
+                        let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        let seed = e.get("seed").and_then(Value::as_str).unwrap_or("");
+                        if mid.is_empty() || seed.is_empty() { None } else { Some(mid.to_ascii_lowercase()) }
+                    }).collect()).unwrap_or_default();
+                let parent_cand_keys: HashSet<String> = parent.get("lottery_draw")
+                    .and_then(|l| l.get("candidates")).and_then(Value::as_array)
+                    .map(|cs| cs.iter().filter_map(|c| c.get("maze_id").and_then(Value::as_str)
+                        .map(|m| m.to_ascii_lowercase())).collect()).unwrap_or_default();
+                let mut bound: HashMap<String, HashSet<String>> = HashMap::new();
+                for pr in &refresh_arr {
+                    let k = pr.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    if k.is_empty() || bound.contains_key(&k) { continue; }
+                    let owner = chain_owners.get(&k).cloned()
+                        .unwrap_or_else(|| pr.get("miner_id").and_then(Value::as_str).unwrap_or("").to_string());
+                    if owner.is_empty() { continue; }
+                    if let Ok(Some(mrow)) = self.db.get_miner(&owner) {
+                        let mut set: HashSet<String> = HashSet::new();
+                        if !mrow.pub_key.is_empty() { set.insert(mrow.pub_key.to_ascii_lowercase()); }
+                        if let Some(bsp) = &mrow.block_signing_pub {
+                            if !bsp.is_empty() { set.insert(bsp.to_ascii_lowercase()); }
+                        }
+                        bound.insert(k, set);
+                    }
+                }
+                // FOREIGN-INGRESS-4 (node.py parity)
+                let ingress_keys: HashSet<String> = block.get("maze_updates").and_then(Value::as_array)
+                    .map(|us| us.iter().filter_map(|u| {
+                        let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        if mid.is_empty() || !u.get("caught_at_nonce").is_some_and(|v| !v.is_null()) { None }
+                        else { Some(mid.to_ascii_lowercase()) }
+                    }).collect()).unwrap_or_default();
+                let ingress_keys: HashSet<String> = {
+                    let mut set = ingress_keys;
+                    if let Some(ms) = block.get("maze_state").and_then(Value::as_array) {
+                        for e in ms {
+                            let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                            if !mid.is_empty()
+                                && !e.get("seed").and_then(Value::as_str).unwrap_or("").is_empty()
+                                && !e.get("minerid").and_then(Value::as_str).unwrap_or("").is_empty() {
+                                set.insert(mid.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    set
+                };
+                let valid_proofs = valid_refresh_proofs(block, &parent_live, &chain_owners, Some(&bound));
                 let mut seen_refresh: HashSet<String> = HashSet::new();
                 for pr in &refresh_arr {
                     let k = pr.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                    if k.is_empty() || !seen_refresh.insert(k.clone()) || !valid_proofs.contains_key(&k) {
+                    if k.is_empty() || !seen_refresh.insert(k.clone()) || !valid_proofs.contains_key(&k)
+                        || (!parent_cand_keys.contains(&k) && !sealed_proof_keys.contains(&k) && !ingress_keys.contains(&k)) {
                         return Err(format!("block {block_id}: NO-ISOLATED-1 invalid/duplicate maze_refresh {k}"));
                     }
                 }
-                if urgent_ld {
+                {
                     let cand_keys: HashSet<String> = raw_cands.iter().filter_map(|c| {
                         c.get("maze_id").and_then(Value::as_str).map(|m| m.to_ascii_lowercase())
                     }).collect();
@@ -4117,24 +4433,22 @@ impl ConsensusEngine {
                     if la > block_id {
                         return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} la {la} in future"));
                     }
-                    if let Some((pla, pwp, pmn)) = parent_live.get(&k) {
-                        let proof = valid_proofs.get(&k);
-                        let expect_la = if proof.is_some() || k == winner_key { block_id }
-                            else if *pla == 0 { NO_ISOLATED_ACTIVATION_HEIGHT } else { *pla };
-                        if la != expect_la {
-                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} la {la} != expected {expect_la}"));
-                        }
-                        let expect_mn = proof.map(|x| x.0).unwrap_or(*pmn).max(*pmn);
-                        if mn != expect_mn {
-                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} mn {mn} != expected {expect_mn}"));
-                        }
-                        if !pwp.is_empty() && !wp.eq_ignore_ascii_case(pwp) {
-                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp changed"));
-                        }
-                        if pwp.is_empty() && !wp.is_empty()
-                            && !proof.is_some_and(|x| wp.eq_ignore_ascii_case(&x.1)) {
-                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp first-bind without valid proof"));
-                        }
+                    let (pla, pwp, pmn) = parent_live.get(&k).cloned().unwrap_or((0, String::new(), 0));
+                    let proof = valid_proofs.get(&k);
+                    let expect_la = if proof.is_some() || k == winner_key { block_id }
+                        else if parent_live.contains_key(&k) { pla } else { block_id.saturating_sub(1) };
+                    if la != expect_la {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} la {la} != expected {expect_la}"));
+                    }
+                    let expect_mn = proof.map(|x| x.0).unwrap_or(pmn).max(pmn);
+                    if mn != expect_mn {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} mn {mn} != expected {expect_mn}"));
+                    }
+                    let expect_wp = if !pwp.is_empty() { pwp.clone() }
+                        else if let Some((_, ppub)) = proof { ppub.clone() }
+                        else if k == winner_key { mid.to_string() } else { String::new() };
+                    if !wp.eq_ignore_ascii_case(&expect_wp) {
+                        return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp mismatch (bound wp immutable, first-bind only via valid proof/winner)"));
                     }
                 }
             }
@@ -4201,7 +4515,7 @@ impl ConsensusEngine {
             // and full-verified here (later loop re-checks shape).
             let valid_catch: std::collections::HashSet<usize> = updates.iter().enumerate()
                 .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
-                .filter(|(_, u)| self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok())
+                .filter(|(_, u)| self.verify_maze_proof_entry_block(block_id, u, "maze_update", block).is_ok())
                 .map(|(i, _)| i).collect();
             let seq_priors = crate::types::sequence_prior_before_last(
                 updates, &chain_sizes, &chain_owners, &valid_catch);
@@ -4215,7 +4529,7 @@ impl ConsensusEngine {
                         .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                     let psz = pe.get("new_size").map(value_as_i64).unwrap_or(0);
                     if sealed_sizes.get(&pm) == Some(&psz)
-                        && self.verify_maze_proof_entry(block_id, pe, "attestation_proof").is_ok() {
+                        && self.verify_maze_proof_entry_block(block_id, pe, "attestation_proof", block).is_ok() {
                         proof_priors.insert(pm, psz);
                     }
                 }
@@ -4238,7 +4552,7 @@ impl ConsensusEngine {
                         seq_priors.get(miner).copied(),
                         proof_priors.get(&maze).copied(),
                     ].into_iter().flatten().max();
-                    self.verify_maze_proof_entry_priors(block_id, u, "maze_update", snap_att, extra)
+                    self.verify_maze_proof_entry_priors(block_id, u, "maze_update", snap_att, extra, Some(block))
                 })
                 .collect();
             for result in results {
@@ -4285,7 +4599,7 @@ impl ConsensusEngine {
             }
             let results: Vec<Result<(), String>> = proof_entries
                 .par_iter()
-                .map(|pe| self.verify_maze_proof_entry(block_id, pe, "attestation_proof"))
+                .map(|pe| self.verify_maze_proof_entry_block(block_id, pe, "attestation_proof", block))
                 .collect();
             for result in results {
                 result?;
@@ -4518,7 +4832,8 @@ impl ConsensusEngine {
             }
             let snap = dry_snap.ok_or_else(|| "failed to build post-apply dry-run snapshot".to_string())?;
             first_chk_r66 = dry_first_chk;
-            let mut check = crate::state::state_root_maze_case_match(
+            let maze_rm = crate::state::maze_local_removal_keys(block, &snap);
+            let mut check = crate::state::state_root_maze_case_match_rm(
                 &snap,
                 claimed_root,
                 reward_wallet,
@@ -4528,6 +4843,7 @@ impl ConsensusEngine {
                 &BTreeMap::new(),
                 &[],
                 false,
+                &maze_rm,
             );
             if !check.matched {
                 // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
@@ -4726,7 +5042,7 @@ impl ConsensusEngine {
                 }
                 snap.insert(format!("bal:{rw_lower}"), Value::from(total));
             }
-            let mut check = crate::state::state_root_maze_case_match(
+            let mut check = crate::state::state_root_maze_case_match_rm(
                 &snap,
                 claimed_root,
                 reward_wallet,
@@ -4736,6 +5052,7 @@ impl ConsensusEngine {
                 &BTreeMap::new(),
                 &[],
                 false,
+                &crate::state::maze_local_removal_keys(block, &snap),
             );
             if !check.matched {
                 // STATE-ROOT-LOCAL-2: mazeatt addition candidates.
@@ -5325,6 +5642,115 @@ impl ConsensusEngine {
 
     // --- Miner Maze Init, Moves, Wall PoW, Ghost Chase --------------------
 
+    // --- MUTATION-13800 frozen epoch helpers ----------------------
+    fn mut_state_matches(st: &MutEpochState, row: &MazeRow) -> bool {
+        st.epoch == (row.movenonce.max(0) as u64) / MUT_EPOCH_MOVES
+            && st.seed == row.seed
+            && st.growthcount == row.growthcount
+            && st.size == row.size
+    }
+
+    /// Existing frozen state for this exact row incarnation/epoch.
+    fn existing_mut_epoch(&self, row: &MazeRow) -> Option<MutEpochState> {
+        if self.height() < MUTATION_ACTIVATION_HEIGHT { return None; }
+        let g = self.mut_epochs.lock();
+        g.get(&row.maze_id).filter(|st| Self::mut_state_matches(st, row)).cloned()
+    }
+
+    /// Rollover / first contact at-or-after activation: record
+    /// protected_z = current pos z, start = current pos, entropy =
+    /// local chain block hash at max(0, height-2) (fallback latest
+    /// hash, then zeros), build + cache the frozen maze. Bounded:
+    /// map cleared at 16384 entries (next move re-records its epoch).
+    fn ensure_mut_epoch(&self, row: &MazeRow, base: &Arc<MazeData>) -> Option<MutEpochState> {
+        let height = self.height();
+        if height < MUTATION_ACTIVATION_HEIGHT { return None; }
+        if let Some(st) = self.existing_mut_epoch(row) { return Some(st); }
+        let epoch = (row.movenonce.max(0) as u64) / MUT_EPOCH_MOVES;
+        let entropy_height = height.saturating_sub(MUT_ENTROPY_LAG);
+        let entropy_hash = self.db.get_block_by_id(entropy_height).ok().flatten()
+            .and_then(|b| b.get("hash").and_then(Value::as_str).map(str::to_string))
+            .filter(|h| h.len() == 64)
+            .unwrap_or_else(|| {
+                let lh = self.last_hash();
+                if lh.len() == 64 { lh } else { "0".repeat(64) }
+            })
+            .to_ascii_lowercase();
+        let seed_bytes = hex::decode(&row.seed)
+            .unwrap_or_else(|_| keccak256(row.seed.as_bytes()).to_vec());
+        let entropy_bytes = hex::decode(&entropy_hash).unwrap_or_else(|_| vec![0u8; 32]);
+        let frozen = Arc::new(frozen_mutation_maze(
+            base, &seed_bytes, &entropy_bytes, epoch,
+            row.growthcount.max(0) as u64, row.posz,
+            (row.posx, row.posy, row.posz), (row.goalx, row.goaly, row.goalz),
+        ));
+        let st = MutEpochState {
+            epoch,
+            protected_z: row.posz,
+            start_pos: (row.posx, row.posy, row.posz),
+            goal: (row.goalx, row.goaly, row.goalz),
+            entropy_height,
+            entropy_hash,
+            seed: row.seed.clone(),
+            growthcount: row.growthcount,
+            size: row.size,
+            frozen,
+        };
+        let mut g = self.mut_epochs.lock();
+        // Another thread may have recorded this epoch meanwhile;
+        // first record wins so the frozen maze never flips mid-epoch.
+        if let Some(prev) = g.get(&row.maze_id).filter(|p| Self::mut_state_matches(p, row)) {
+            return Some(prev.clone());
+        }
+        if g.len() >= 16384 { g.clear(); g.shrink_to_fit(); }
+        g.insert(row.maze_id.clone(), st.clone());
+        Some(st)
+    }
+
+    /// ensure_mut_epoch generating the base maze itself (catch/shrink
+    /// transitions where the new row's base is not in hand).
+    fn ensure_mut_epoch_for_row(&self, row: &MazeRow) {
+        if self.height() < MUTATION_ACTIVATION_HEIGHT { return; }
+        let size = valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE);
+        if let Ok(base) = self.maze_cache.get_or_generate(
+            &row.seed, size,
+            row.walldensityppm.clamp(0, 1_000_000) as u32,
+            row.turbulenceppm.clamp(0, 1_000_000) as u32,
+        ) {
+            let _ = self.ensure_mut_epoch(row, &base);
+        }
+    }
+
+    /// Frozen maze for wire/ghost paths when epoch state already
+    /// exists (never creates state: registration/tick must not lock
+    /// an epoch before the miner's first move of it).
+    pub fn effective_maze_for_row(&self, row: &MazeRow) -> Option<Arc<MazeData>> {
+        self.existing_mut_epoch(row).map(|st| st.frozen)
+    }
+
+    /// Additive mut_* ack/attestation fields for the row's current
+    /// epoch state (empty pre-activation / no state yet).
+    pub fn mut_fields_for_row(&self, row: &MazeRow) -> Vec<(String, Value)> {
+        match self.existing_mut_epoch(row) {
+            Some(st) => vec![
+                ("mut_epoch".to_string(), json!(st.epoch)),
+                ("mut_protected_z".to_string(), json!(st.protected_z)),
+                ("mut_start_pos".to_string(), json!([st.start_pos.0, st.start_pos.1, st.start_pos.2])),
+                ("mut_goal".to_string(), json!([st.goal.0, st.goal.1, st.goal.2])),
+                ("mut_entropy_height".to_string(), json!(st.entropy_height)),
+                ("mut_entropy_hash".to_string(), json!(st.entropy_hash)),
+                ("mut_epoch_len".to_string(), json!(MUT_EPOCH_MOVES)),
+            ],
+            None => Vec::new(),
+        }
+    }
+
+    fn insert_mut_fields(&self, resp: &mut Value, row: &MazeRow) {
+        if let Some(obj) = resp.as_object_mut() {
+            for (k, v) in self.mut_fields_for_row(row) { obj.insert(k, v); }
+        }
+    }
+
     /// TRAPPED-MAZE-1: generate the row's maze, repair bounds/walled/
     /// no-path pos+goal (plus ghost/empty-root), persist + hot-cache
     /// when changed. Caller must hold the per-maze lock (or be the
@@ -5337,15 +5763,52 @@ impl ConsensusEngine {
         &self,
         row: &mut MazeRow,
     ) -> Result<(MazeRepair, Arc<MazeData>), String> {
+        self.repair_row_persist_mut(row, false)
+    }
+
+    /// MUTATION-13800: at/after activation repair runs against the
+    /// frozen epoch maze (a miner standing on a mutation-opened cell
+    /// is not "walled"), mazeroot stays the BASE root, and the
+    /// returned maze is the frozen one move/ghost validation must
+    /// use. `create_mut` (move paths only) records a fresh epoch
+    /// state on rollover/first contact; register/tick paths reuse
+    /// existing state only. Pre-activation: exact current behaviour.
+    fn repair_row_persist_mut(
+        &self,
+        row: &mut MazeRow,
+        create_mut: bool,
+    ) -> Result<(MazeRepair, Arc<MazeData>), String> {
         let size = valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE);
         let density = row.walldensityppm.clamp(0, 1_000_000) as u32;
         let turb = row.turbulenceppm.clamp(0, 1_000_000) as u32;
-        let maze = self
+        let base_maze = self
             .maze_cache
             .get_or_generate(&row.seed, size, density, turb)?;
+        let mut_state = if create_mut {
+            self.ensure_mut_epoch(row, &base_maze)
+        } else {
+            self.existing_mut_epoch(row)
+        };
+        let maze = match &mut_state {
+            Some(st) => Arc::clone(&st.frozen),
+            None => Arc::clone(&base_maze),
+        };
         let old_pos = (row.posx, row.posy, row.posz);
         let old_goal = (row.goalx, row.goaly, row.goalz);
-        let repair = repair_maze_row(row, &maze);
+        let mut repair = repair_maze_row(row, &maze);
+        if mut_state.is_some() {
+            // Frozen root is not the maze identity: parent_mazeroot /
+            // attestation stay bound to the base maze root.
+            if row.mazeroot != base_maze.root_hex {
+                row.mazeroot = base_maze.root_hex.clone();
+                repair.changed = true;
+            }
+            if repair.relocated {
+                // Epoch start/protected no longer describe the row;
+                // next move re-records the epoch from the healed pos.
+                self.mut_epochs.lock().remove(&row.maze_id);
+            }
+        }
         if repair.changed {
             row.updatedat = unix_now_f64();
             self.db.upsert_maze(row)?;
@@ -5712,7 +6175,7 @@ impl ConsensusEngine {
         signature: &str,
         move_nonce_opt: Option<u64>,
     ) -> Result<MoveOutcome, String> {
-        self.process_move_with_gossip(miner_id, maze_id, direction, signature, move_nonce_opt, true)
+        self.process_move_with_gossip(miner_id, maze_id, direction, signature, move_nonce_opt, true, None, None)
     }
 
     pub fn process_move_with_gossip(
@@ -5723,6 +6186,8 @@ impl ConsensusEngine {
         signature: &str,
         move_nonce_opt: Option<u64>,
         build_gossip: bool,
+        mut_epoch_opt: Option<u64>,
+        mut_entropy_height_opt: Option<u64>,
     ) -> Result<MoveOutcome, String> {
         let mlock = self.lock_for_maze(maze_id);
         let _guard = mlock.lock();
@@ -5786,6 +6251,54 @@ impl ConsensusEngine {
         }
         let move_nonce = expected_nonce;
 
+        // MUTATION-13800: V2 proof binds mut_epoch; a claimed epoch
+        // that is not the row's current epoch is rejected outright
+        // (replay across epochs). V1 (no mut_epoch) stays accepted.
+        if mut_epoch_opt.is_some() && mut_entropy_height_opt.is_none() {
+            return Ok(MoveOutcome {
+                accepted: false,
+                reason: "mut_entropy_height missing for V2 move".to_string(),
+                response: json!({
+                    "type": "error", "message": "mut_entropy_height missing for V2 move",
+                    "code": "mut_entropy_height_missing",
+                    "movenonce": row.movenonce,
+                    "position": [row.posx, row.posy, row.posz],
+                    "size": row.size, "growthcount": row.growthcount,
+                }),
+                gossip_payload: None,
+            });
+        }
+        if let Some(me) = mut_epoch_opt {
+            let cur_epoch = (row.movenonce.max(0) as u64) / MUT_EPOCH_MOVES;
+            // Entropy height must match the recorded epoch state
+            // when one exists (host-chosen entropy, miner cannot
+            // substitute an older favourable block hash).
+            let entropy_mismatch = self.existing_mut_epoch(&row)
+                .is_some_and(|st| mut_entropy_height_opt != Some(st.entropy_height));
+            if me != cur_epoch || entropy_mismatch {
+                let msg = format!("mut_epoch/mut_entropy_height mismatch: expected epoch {cur_epoch}, got {me}");
+                return Ok(MoveOutcome {
+                    accepted: false,
+                    reason: msg.clone(),
+                    response: json!({
+                        "type": "error", "message": msg, "code": "mut_epoch_mismatch",
+                        "movenonce": row.movenonce,
+                        "position": [row.posx, row.posy, row.posz],
+                        "size": row.size, "growthcount": row.growthcount,
+                    }),
+                    gossip_payload: None,
+                });
+            }
+        }
+        let verify_move_sig = |k: &str| -> bool {
+            verify_pog_move_sig(k, miner_id, maze_id, row.growthcount.max(0) as u64, move_nonce, direction, signature)
+                || match (mut_epoch_opt, mut_entropy_height_opt) {
+                    (Some(me), Some(eh)) => verify_pog_move_sig_v2(
+                        k, miner_id, maze_id, row.growthcount.max(0) as u64, move_nonce, direction, me, eh, signature),
+                    _ => false,
+                }
+        };
+
         // SIG-FLOOD-1: wallet OR block-signing OR maze-id pub, all bound at registration
         let sig_ok = [
             miner.pub_key.as_str(),
@@ -5795,29 +6308,26 @@ impl ConsensusEngine {
         ]
         .iter()
         .filter(|k| !k.is_empty())
-        .any(|k| {
-            verify_pog_move_sig(
-                k,
-            miner_id,
-            maze_id,
-            row.growthcount.max(0) as u64,
-            move_nonce,
-                direction,
-                signature,
-            )
-        });
+        .any(|k| verify_move_sig(k));
         if sig_ok {
             // NO-ISOLATED-1: cache signed move as liveness refresh.
             let used_pub = [miner.pub_key.as_str(), miner.effective_block_signing_pub(), row.maze_id.as_str(), maze_id]
                 .iter().filter(|k| !k.is_empty())
-                .find(|k| verify_pog_move_sig(k, miner_id, maze_id, row.growthcount.max(0) as u64, move_nonce, direction, signature))
+                .find(|k| verify_move_sig(k))
                 .map(|k| k.to_string()).unwrap_or_default();
             if !used_pub.is_empty() {
-                self.note_live_refresh(json!({
-                    "maze_id": maze_id, "miner_id": miner_id, "pub": used_pub,
+                let mut refresh = json!({
+                    "maze_id": row.maze_id, "signed_maze_id": maze_id, "miner_id": miner_id, "pub": used_pub,
                     "growthcount": row.growthcount.max(0), "move_nonce": move_nonce,
                     "direction": direction, "signature": signature,
-                }));
+                });
+                if let (Some(me), Some(eh)) = (mut_epoch_opt, mut_entropy_height_opt) {
+                    if let Some(o) = refresh.as_object_mut() {
+                        o.insert("mut_epoch".to_string(), json!(me));
+                        o.insert("mut_entropy_height".to_string(), json!(eh));
+                    }
+                }
+                self.note_live_refresh(refresh);
             }
         }
         if !sig_ok {
@@ -5834,7 +6344,7 @@ impl ConsensusEngine {
         // move path). A relocation invalidates the direction the miner
         // planned from its old position, so the nonce is NOT consumed
         // and the miner resyncs from the repaired maze in the reply.
-        let (repair, maze) = self.repair_row_persist_with_maze(&mut row)?;
+        let (repair, maze) = self.repair_row_persist_mut(&mut row, true)?;
         if repair.relocated {
             return Ok(MoveOutcome {
                 accepted: false,
@@ -6190,6 +6700,11 @@ impl ConsensusEngine {
             extra.insert("parent_turbulence".to_string(), Value::from(pre_row.turbulenceppm));
             extra.insert("parent_pos_attested".to_string(), json!([sx, sy, sz]));
             extra.insert("parent_movenonce".to_string(), Value::from(pre_row.movenonce));
+            // MUTATION-13800 catch attestation (epoch state of the
+            // parent maze; pre_row still matches it here).
+            for (k, v) in self.mut_fields_for_row(&pre_row) {
+                if k != "mut_epoch_len" { extra.insert(k, v); }
+            }
 
             let upd = PendingMazeUpdate {
                 maze_id: row.maze_id.clone(),
@@ -6216,6 +6731,9 @@ impl ConsensusEngine {
             self.r64_ghost_acc2.lock().remove(&row.maze_id);
             self.sealed_walls.lock().remove(&row.maze_id);
             self.ghost_step_nonce.lock().insert(row.maze_id.clone(), row.movenonce);
+            // MUTATION-13800: epoch state for the grown maze so the
+            // catch ack wire maze + mut_* fields describe it.
+            self.ensure_mut_epoch_for_row(&row);
         } else {
             // Check direct collision with ghost
             let mut ghost_shrunk = false;
@@ -6403,6 +6921,11 @@ impl ConsensusEngine {
                 obj.insert("ghost".to_string(), json!([gx, gy, gz]));
             }
         }
+        // MUTATION-13800: record next epoch at the boundary (and
+        // the grown/shrunk maze epoch) so ack mut_* + wire maze
+        // describe what the miner faces next.
+        self.ensure_mut_epoch_for_row(&row);
+        self.insert_mut_fields(&mut response, &row);
 
         let gossip_payload = if build_gossip {
             let mut gossip = json!({
@@ -6417,8 +6940,12 @@ impl ConsensusEngine {
                 "pos_hist": hist_vec.iter().map(|&(x, y, z)| json!([x, y, z])).collect::<Vec<_>>(),
                 "oscillating": detected_osc,
             });
-            if let Some(ref upd) = catch_update {
-                if let Some(obj) = gossip.as_object_mut() {
+            if let Some(obj) = gossip.as_object_mut() {
+                if let (Some(me), Some(eh)) = (mut_epoch_opt, mut_entropy_height_opt) {
+                    obj.insert("mut_epoch".to_string(), json!(me));
+                    obj.insert("mut_entropy_height".to_string(), json!(eh));
+                }
+                if let Some(ref upd) = catch_update {
                     obj.insert("catch".to_string(), serde_json::to_value(upd).unwrap_or(Value::Null));
                 }
             }
@@ -6445,6 +6972,11 @@ impl ConsensusEngine {
         expected_size: Option<u16>,
         dirs: &[u8],
     ) -> bool {
+        // MUTATION-13800: base-maze wall scan cannot predict frozen
+        // walls; always offload at/after activation.
+        if self.height() >= MUTATION_ACTIVATION_HEIGHT {
+            return true;
+        }
         let row = {
             let guard = self.hot_mazes.read();
             let Some((r, _)) = guard.get(maze_id) else {
@@ -6622,7 +7154,13 @@ impl ConsensusEngine {
 
         // TRAPPED-MAZE-1: repair before applying any batched move; a
         // relocation resyncs via the shrink-style ack (full maze).
-        let (repair, maze) = self.repair_row_persist_with_maze(&mut row)?;
+        let (repair, mut maze) = self.repair_row_persist_mut(&mut row, true)?;
+        let base_maze = self.maze_cache.get_or_generate(
+            &row.seed,
+            valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE),
+            row.walldensityppm.clamp(0, 1_000_000) as u32,
+            row.turbulenceppm.clamp(0, 1_000_000) as u32,
+        )?;
         if repair.relocated {
             return Ok(BatchMoveOutcome {
                 accepted: 0,
@@ -6808,6 +7346,7 @@ impl ConsensusEngine {
         let mut last_dir: &'static str = "";
         let mut last_sig_bytes: Option<[u8; 64]> = None;
         let mut last_pre_gc = row.growthcount;
+        let batch_start_gc = row.growthcount;
         let mut last_osc = false;
         let mut catch_update: Option<PendingMazeUpdate> = None;
         let mut verify_scratch = Vec::with_capacity(256);
@@ -6858,6 +7397,13 @@ impl ConsensusEngine {
                 }
             }
 
+            // MUTATION-13800: epoch rollover inside the batch --
+            // wall/ghost/flee below all validate against the frozen
+            // maze of the epoch this move belongs to.
+            if let Some(st) = self.ensure_mut_epoch(&row, &base_maze) {
+                maze = st.frozen;
+            }
+            let iter_mut_fields = self.mut_fields_for_row(&row);
             let (sx, sy, sz) = (row.posx, row.posy, row.posz);
             let (nx, ny, nz) = (sx + dx, sy + dy, sz + dz);
             if nx < 0
@@ -6973,6 +7519,11 @@ impl ConsensusEngine {
                     "turbulenceppm": row.turbulenceppm,
                     "state": old_miner_transition_state_json(&pre_wall_row, &row, wall_shrunk, wall_shrunk, wall_shrunk),
                 }));
+                if let Some(wh) = wall_hit.as_mut() {
+                    if let Some(o) = wh.as_object_mut() {
+                        for (k, v) in &iter_mut_fields { o.insert(k.clone(), v.clone()); }
+                    }
+                }
                 break;
             }
 
@@ -7101,6 +7652,9 @@ impl ConsensusEngine {
                 extra.insert("parent_turbulence".to_string(), Value::from(pre_row_turb));
                 extra.insert("parent_pos_attested".to_string(), json!([sx, sy, sz]));
                 extra.insert("parent_movenonce".to_string(), Value::from(pre_row_mn));
+                for (k, v) in &iter_mut_fields {
+                    if k != "mut_epoch_len" { extra.insert(k.clone(), v.clone()); }
+                }
 
                 let upd = PendingMazeUpdate {
                     maze_id: row.maze_id.clone(),
@@ -7256,9 +7810,23 @@ impl ConsensusEngine {
                 .insert(row.maze_id.clone(), local_hist.clone());
         }
 
+        if accepted > 0 {
+            self.ensure_mut_epoch_for_row(&row);
+        }
         let can_gossip = build_gossip
             && accepted > 0
             && (sig_mode == CtmSigMode::All || accepted == moves.len());
+        if accepted > 0 {
+            if let Some(sig) = last_sig_bytes {
+                self.note_live_refresh(json!({
+                    "maze_id": row.maze_id, "signed_maze_id": maze_id,
+                    "miner_id": miner_id, "pub": pub_key,
+                    "growthcount": if sig_mode == CtmSigMode::Boundary { batch_start_gc } else { last_pre_gc },
+                    "move_nonce": row.movenonce, "direction": last_dir,
+                    "signature": hex::encode(sig),
+                }));
+            }
+        }
         let gossip_payload = if can_gossip {
             let last_sig_hex = last_sig_bytes.map(hex::encode).unwrap_or_default();
             let mut gossip = json!({
@@ -7267,7 +7835,10 @@ impl ConsensusEngine {
                 "direction": last_dir,
                 "signature": last_sig_hex,
                 "move_nonce": row.movenonce,
-                "growthcount": last_pre_gc,
+                // FOREIGN-INGRESS-5: boundary sig signs batch-start
+                // gc; gossip claiming last gc made every foreign
+                // refresh verify fail on peers (v4 m4 invalid sig).
+                "growthcount": if sig_mode == CtmSigMode::Boundary { batch_start_gc } else { last_pre_gc },
                 "pub": pub_key,
                 "row": row,
                 "pos_hist": local_hist.iter().map(|&(x, y, z)| json!([x, y, z])).collect::<Vec<_>>(),
@@ -7482,12 +8053,12 @@ impl ConsensusEngine {
             }
             let delta = (cur_nonce - last_nonce) as u32;
             let sz = mz.size as usize;
-            let Some(maze) = self.maze_cache.get(
+            let Some(maze) = self.effective_maze_for_row(&mz).or_else(|| self.maze_cache.get(
                 &mz.seed,
                 sz,
                 mz.walldensityppm.max(0) as u32,
                 mz.turbulenceppm.max(0) as u32,
-            ) else {
+            )) else {
                 continue; // Flood46: never block ghost tick on cold generation
             };
             let steps = {
@@ -7524,6 +8095,7 @@ impl ConsensusEngine {
                     mz = restarted;
                     caught = true;
                     self.append_shrink_update(&old_row, &mz);
+                    self.ensure_mut_epoch_for_row(&mz);
                 }
             } else {
                 mz.set_ghost(Some(new_gpos));
@@ -7722,20 +8294,21 @@ impl ConsensusEngine {
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
             match &parent_block_once {
                 Some(parent) => {
-                // URGENT-STALL13758 refresh selection BEFORE derived
-                // (combined-14000, plain mn): oldest la first, cap
-                // 128, scan bounded, bound-pub only, parent-
-                // candidate proofs only (Python parity). Selection does
-                // NOT evict: evict-only-on-seal (append_block), so
-                // reprep/signing failure re-caches the same proof.
+                // IMMEDIATE refresh selection BEFORE derived
+                // (see node.py): oldest la first, cap 128, scan
+                // bounded, bound-pub only.
                 {
                     let mut owners_sel: HashMap<String, String> = HashMap::new();
+                    let mut sealed_sel: HashSet<String> = HashSet::new();
                     if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
                         for e in ms {
                             let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
                             let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
                             if !mid.is_empty() && !owner.is_empty() {
                                 owners_sel.insert(mid.to_ascii_lowercase(), owner.to_string());
+                                if !e.get("seed").and_then(Value::as_str).unwrap_or("").is_empty() {
+                                    sealed_sel.insert(mid.to_ascii_lowercase());
+                                }
                             }
                         }
                     }
@@ -7743,14 +8316,15 @@ impl ConsensusEngine {
                         .and_then(|l| l.get("candidates")).and_then(Value::as_array)
                         .map(|cs| cs.iter().filter_map(|c| c.get("maze_id").and_then(Value::as_str)
                             .map(|m| m.to_ascii_lowercase())).collect()).unwrap_or_default();
-                    let eff_live_sel = effective_live_fields(parent, &owners_sel);
-                    // REFRESH-CACHE-2: TTL is wall-clock
-                    // 2*BLOCK_TIME from receipt, not height -- at
-                    // slow cadence a proof received just after a
-                    // seal aged out by height before the next
-                    // producer round could seal it. Missing receipt
-                    // stamp counts as fresh; it lands immediately
-                    // after insert and bounds it next prep.
+                    let (eff_live_sel, _pp) = effective_live_fields(parent, &owners_sel);
+                    // REFRESH-CACHE-2 (node.py parity): TTL is
+                    // wall-clock ~2*BLOCK_TIME from receipt, not
+                    // 2 blocks of height -- at slow cadence a proof
+                    // received just after a seal aged out by height
+                    // before the next producer round could seal it.
+                    // Missing receipt stamp (insert race in
+                    // note_live_refresh) counts as fresh; the stamp
+                    // lands immediately after and bounds it next prep.
                     let _now_sel = unix_now_f64();
                     let at_sel: HashMap<String, f64> = self.live_refresh_at.lock().clone();
                     let cache_sel: HashMap<String, Value> = self.live_refresh.lock().iter()
@@ -7770,20 +8344,39 @@ impl ConsensusEngine {
                         la.cmp(&lb).then_with(|| a.0.cmp(&b.0))
                     });
                     scan_sel.truncate(1024);
+                    let ingress_sel: HashSet<String> = self.pending_maze_updates.lock().iter()
+                        .filter(|u| u.caught_at_nonce.is_some() && !u.maze_id.is_empty())
+                        .map(|u| u.maze_id.to_ascii_lowercase()).collect();
+                    // FOREIGN-INGRESS-6 (node.py parity): local
+                    // REG-validated row size>5 with seed.
+                    let ingress_sel: HashSet<String> = {
+                        let mut set = ingress_sel;
+                        for (k, proof) in &scan_sel {
+                            if set.contains(k) { continue; }
+                            let mid = proof.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                            if let Ok(Some(r)) = self.db.get_maze_by_id(mid) {
+                                if r.size > MIN_MAZE_SIZE as i64 && !r.seed.is_empty()
+                                    && r.minerid == proof.get("miner_id").and_then(Value::as_str).unwrap_or("") {
+                                    set.insert(k.clone());
+                                }
+                            }
+                        }
+                        set
+                    };
                     let mut bound_sel: HashMap<String, HashSet<String>> = HashMap::new();
                     for (k, proof) in &scan_sel {
                         if selected_refresh.len() >= MAX_MAZE_REFRESH { break; }
-                        if !parent_cand_sel.contains(k) { continue; }
+                        if !parent_cand_sel.contains(k) && !sealed_sel.contains(k) && !ingress_sel.contains(k) { continue; }
                         let proof_miner = proof.get("miner_id").and_then(Value::as_str).unwrap_or("");
                         if let Some(owner) = owners_sel.get(k) {
                             if proof_miner != owner { continue; }
                         }
                         let owner = owners_sel.get(k).cloned().unwrap_or_else(|| proof_miner.to_string());
                         let (_pla, pwp, pmn) = eff_live_sel.get(k).cloned().unwrap_or((0, String::new(), 0));
-                        // Plain mn vs sealed floor (incl. mn_floor):
-                        // replayed/hoarded nonce never re-seals.
-                        let proof_nonce = proof.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
-                        if proof_nonce <= pmn { continue; }
+                        // Composite mn vs sealed floor (node.py
+                        // selection skip): plain move_nonce restarts
+                        // per maze version and can never pass again.
+                        if refresh_mn(Some(proof)) <= pmn { continue; }
                         let pubk = proof.get("pub").and_then(Value::as_str).unwrap_or("");
                         if !pwp.is_empty() {
                             if !pwp.eq_ignore_ascii_case(pubk) { continue; }
@@ -7800,16 +8393,16 @@ impl ConsensusEngine {
                         }
                         selected_refresh.push(proof.clone());
                     }
-                    // REFRESH-POISON-1: dedupe by proof maze_id,
-                    // bound for every proof, parent-cand/sealed
-                    // required; invalid dropped, never seals.
+                    // REFRESH-POISON-1 (node.py): dedupe by proof
+                    // maze_id, bound for every proof, parent-cand/
+                    // sealed required; invalid dropped, never seals.
                     {
                         let mut seen_pk: HashSet<String> = HashSet::new();
                         selected_refresh.retain(|pr| {
                             let pk = pr.get("maze_id").and_then(Value::as_str)
                                 .unwrap_or("").to_ascii_lowercase();
                             !pk.is_empty() && seen_pk.insert(pk.clone())
-                                && parent_cand_sel.contains(&pk)
+                                && (parent_cand_sel.contains(&pk) || sealed_sel.contains(&pk) || ingress_sel.contains(&pk))
                         });
                         for pr in &selected_refresh {
                             let pk = pr.get("maze_id").and_then(Value::as_str)
@@ -7840,14 +8433,18 @@ impl ConsensusEngine {
                             .map(|m| (m.to_ascii_lowercase(), pr.clone()))
                     }).collect();
                     // REFRESH-CACHE-2: do NOT evict selected proofs
-                    // here. Eviction only on seal
+                    // here. Eviction happens only on seal
                     // (evict_sealed_refresh in append_block); any
                     // reprep/signing/finalize failure therefore
                     // re-caches the same proof for the next round
-                    // (bounded by wall TTL + plain nonce <= sealed
-                    // mn at selection).
+                    // (bounded by the wall-clock TTL above and by
+                    // composite mn <= sealed mn at selection). Previously
+                    // prep evicted, signing failure lost the proof,
+                    // gossip refill was slower than the TTL, and
+                    // live foreign/old miners expired (h44).
                 }
-                let derived = derived_eligible(parent, block_id);
+                let derived = derived_eligible(parent, block_id,
+                    Some(&json!({"maze_refresh": selected_refresh})));
                 if derived.is_empty() {
                     // GLOBAL-ELIGIBLE-2: never fall back to local rows.
                     candidates = Vec::new();
@@ -7898,7 +8495,7 @@ impl ConsensusEngine {
         let mut _draw_cached = false;
         let _refresh_fp = selected_refresh.iter().map(|pr| format!("{}:{}",
             pr.get("maze_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
-            pr.get("move_nonce").and_then(Value::as_u64).unwrap_or(0)))
+            refresh_mn(Some(pr))))
             .collect::<Vec<_>>().join(",");
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
             let hit = {
@@ -8213,23 +8810,20 @@ impl ConsensusEngine {
                 }
             }
         }
-        // CANDIDATE13540 + RANK-WRAP-13758: draw winner in
-        // signing-failure cooldown: do not reprepare the same
-        // candidate every round, and do not wait for a takeover
-        // threshold (abolished >=13712). Wait at most until the
-        // next rank boundary by wall age (>=13712 every 15s from
-        // parent_ts; <13712 the height's old slot), capped 10s,
-        // then reprep at the advanced/wrapped rank. Producer
-        // policy only; verify/rank formula is global_rank.
-        if block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT {
+        // Cooldown wait: winner in 10s signing-failure cooldown,
+        // wait at most until next rank boundary by wall age
+        // (>=13712 every 15s from parent_ts; <13712 old 300s).
+        {
             let _cd_mid = resolve_minerid(&winner_cand.maze_id);
             let _cd_left = if _cd_mid.is_empty() { 0.0 } else { self.takeover_cooldown_left(&_cd_mid, now) };
-            let _slot = crate::types::rank_slot_sec(block_id);
+            let _slot = if block_id >= crate::types::ISSUE6_ACTIVATION_HEIGHT {
+                crate::types::ISSUE6_RANK_SLOT_SEC
+            } else { crate::types::GLOBAL_RANK_SLOT_SEC };
             let _age = (now - parent_ts0).max(0.0);
             let _slot_left = (parent_ts0 + ((_age / _slot) as u64 + 1) as f64 * _slot) - now;
             if _cd_left > 0.0 && _slot_left > 0.0 && winner_index == rank {
                 let _wait = _cd_left.min(_slot_left).min(10.0).max(1.0);
-                warn!("[CANDIDATE13540] block {block_id}: winner {} signing cooldown {:.0}s, next rank slot in {:.0}s - waiting {:.0}s, no reprepare loop", &_cd_mid[.._cd_mid.len().min(16)], _cd_left, _slot_left, _wait);
+                warn!("[IMMEDIATE] block {block_id}: winner {} signing cooldown {:.0}s, next rank slot in {:.0}s - waiting {:.0}s", &_cd_mid[.._cd_mid.len().min(16)], _cd_left, _slot_left, _wait);
                 self.note_producer_gate(&format!("signing_cooldown_{block_id}_wait{_wait:.0}s_next_rank_in{_slot_left:.0}s"));
                 *self.next_block_time.write() = now + _wait;
                 return Ok(None);
@@ -8290,7 +8884,7 @@ impl ConsensusEngine {
         // delaying it is pure stall. Producer policy, winner
         // signature still required by verify. Bounded by sign
         // window + 60s failure cooldown; rank/takeover timing
-        // is the consensus part (activation 13700).
+        // is the consensus part (activation 13712).
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) {
             warn!("[SLOWPREP-RELAY] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing foreign sign relay (prep_ms={} cached={_draw_cached})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, _prep_t0.elapsed().as_millis());
             self.note_producer_gate(&format!("foreign_relay_rank{rank}_parent_age{:.0}s", now - parent_ts0));
@@ -8404,7 +8998,14 @@ impl ConsensusEngine {
                     }
                     let k = if !u.maze_id.is_empty() { &u.maze_id } else { &u.miner_id };
                     if defer.contains(k) { return false; }
-                    candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
+                    // FOREIGN-INGRESS-3: keep every caught step;
+                    // pruning a non-candidate foreign maze to its
+                    // last (often nonce-less shrink) step destroyed
+                    // the catch chain, shrink quarantined as
+                    // nonce-less growth vs parent size5, maze_state
+                    // never sealed (v4 m4). Python keeps full pending.
+                    u.caught_at_nonce.is_some()
+                        || candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
                         || candidate_ids.contains(&u.miner_id)
                         || last_idx.get(&(u.miner_id.clone(), u.maze_id.clone())) == Some(i)
                 })
@@ -8475,6 +9076,10 @@ impl ConsensusEngine {
             // quarantine then self-verify failed 16->17 no catch.
             let snap_att_map: Option<&HashMap<String, i64>> = None;
             let mut quarantine: Vec<PendingMazeUpdate> = Vec::new();
+            let mut quarantine_idx: HashSet<usize> = HashSet::new();
+            let parent_immediate = parent_block_once.as_ref()
+                .and_then(|b| b.get("build_marker").or_else(|| b.get("build")))
+                .and_then(Value::as_str) == Some(crate::types::BUILD_MARKER);
             // LIVE13540-5: chain-carried parent sizes. Quarantine
             // prior was LOCAL row (live size17 passes), follower /
             // post-shrink prior16 rejects 16->17 no-catch at
@@ -8485,7 +9090,7 @@ impl ConsensusEngine {
             // is the chain-carried size map every node recomputes.
             let parent_block = parent_block_once.clone();
             let parent_sizes: HashMap<String, i64> = parent_block.as_ref()
-                .map(|parent| derived_eligible(parent, block_id).into_iter()
+                .map(|parent| derived_eligible(parent, block_id, Some(&json!({"maze_refresh": selected_refresh}))).into_iter()
                     .map(|(k, v)| (k.to_ascii_lowercase(), v.1)).collect())
                 .unwrap_or_default();
             let parent_owners: HashMap<String, String> = parent_block.as_ref()
@@ -8502,13 +9107,16 @@ impl ConsensusEngine {
             // proof. Unknown maze base is MIN, not local live size.
             let pending_vals: Vec<Value> = pending_updates.iter()
                 .map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
-            // PREP13667: generate every maze this prep will verify
-            // (pending new+parent, attestation proofs) in parallel
-            // across rayon first; sequential verify then hits the
-            // maze/root caches. Same roots, same decisions.
+            // IMMEDIATE prewarm bound: attestation proofs first,
+            // then pending catches smallest-first, cap 160 specs,
+            // pending size>40 not prewarmed (sequential verify
+            // generates on demand; prewarm is only an optimisation
+            // and was 2821ms in log my9ua230). Dedupe/cache-skip
+            // inside prewarm_parallel unchanged.
             {
                 let mut specs: Vec<(String, usize, u32, u32)> = Vec::new();
-                let mut push_spec = |seed: &str, size: i64, dens: i64, turb: i64| {
+                let mut push_spec = |specs: &mut Vec<(String, usize, u32, u32)>, seed: &str, size: i64, dens: i64, turb: i64| {
+                    if specs.len() >= 160 { return; }
                     if !seed.is_empty() {
                         if let Some(sz) = valid_maze_size(size) {
                             specs.push((seed.to_string(), sz,
@@ -8516,12 +9124,28 @@ impl ConsensusEngine {
                         }
                     }
                 };
-                for u in pending_vals.iter().chain(att_proofs.iter()) {
-                    push_spec(u.get("seed").and_then(Value::as_str).unwrap_or(""),
+                for u in att_proofs.iter() {
+                    push_spec(&mut specs, u.get("seed").and_then(Value::as_str).unwrap_or(""),
                         u.get("new_size").map(value_as_i64).unwrap_or(0),
                         u.get("new_density").map(value_as_i64).unwrap_or(0),
                         u.get("turbulenceppm").map(value_as_i64).unwrap_or(0));
-                    push_spec(u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
+                    push_spec(&mut specs, u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
+                        u.get("parent_size").map(value_as_i64).unwrap_or(0),
+                        u.get("parent_density").map(value_as_i64).unwrap_or(0),
+                        u.get("parent_turbulence").map(value_as_i64).unwrap_or(0));
+                }
+                let mut pend_caught: Vec<&Value> = pending_vals.iter()
+                    .filter(|u| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
+                    .filter(|u| u.get("new_size").map(value_as_i64).unwrap_or(0) <= 40)
+                    .collect();
+                pend_caught.sort_by_key(|u| u.get("new_size").map(value_as_i64).unwrap_or(0));
+                for u in pend_caught {
+                    if specs.len() >= 160 { break; }
+                    push_spec(&mut specs, u.get("seed").and_then(Value::as_str).unwrap_or(""),
+                        u.get("new_size").map(value_as_i64).unwrap_or(0),
+                        u.get("new_density").map(value_as_i64).unwrap_or(0),
+                        u.get("turbulenceppm").map(value_as_i64).unwrap_or(0));
+                    push_spec(&mut specs, u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
                         u.get("parent_size").map(value_as_i64).unwrap_or(0),
                         u.get("parent_density").map(value_as_i64).unwrap_or(0),
                         u.get("parent_turbulence").map(value_as_i64).unwrap_or(0));
@@ -8532,13 +9156,14 @@ impl ConsensusEngine {
             }
             _stage_ms.push(("att_proofs_prewarm", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
             let valid_catch: std::collections::HashSet<usize> = pending_vals.iter().enumerate()
-                .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
+                .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
+                    && !(parent_immediate && !u.get("mut_epoch").is_some_and(|v| !v.is_null())))
                 .filter(|(_, u)| {
                     // SLOWPREP-13604: catch proof verify (maze
                     // regen/root) cached by exact entry; same
                     // pending set revalidated every prep round.
                     // PREP13667: failures cached per block too.
-                    let key = u.to_string();
+                    let key = format!("{}:{}:{}:{}:{}:{}", u.get("maze_id").and_then(Value::as_str).unwrap_or(""), u.get("new_size").map(value_as_i64).unwrap_or(0), u.get("caught_at_nonce").map(value_as_i64).unwrap_or(0), u.get("seed").and_then(Value::as_str).unwrap_or(""), u.get("parent_seed").and_then(Value::as_str).unwrap_or(""), u.get("mut_epoch").map(value_as_i64).unwrap_or(-1));
                     if self.proof_verify_cache.lock().contains(&key) { return true; }
                     if self.proof_verify_fail_cache.lock().get(&key) == Some(&block_id) { return false; }
                     let ok = self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok();
@@ -8563,6 +9188,18 @@ impl ConsensusEngine {
                 if pm.is_empty() || psz <= 0 { None } else { Some((pm, psz)) }
             }).collect();
             for (qi, u) in pending_updates.clone().iter().enumerate() {
+                // IMMEDIATE-MUT producer parity (node.py): pending
+                // static catches seal only in first immediate
+                // block; after parent immediate, quarantine
+                // entry-exact instead of aborting every round.
+                if parent_immediate && u.caught_at_nonce.is_some()
+                    && !u.extra.get("mut_epoch").is_some_and(|v| !v.is_null()) {
+                    if self.log_once(format!("mut_absent:{block_id}:{}", u.miner_id)) {
+                        warn!("[IMMEDIATE-MUT] block {block_id}: quarantining pending static catch for {} (no mut_epoch, parent already immediate)", &u.miner_id[..u.miner_id.len().min(16)]);
+                    }
+                    quarantine.push(u.clone()); quarantine_idx.insert(qi);
+                    continue;
+                }
                 if u.caught_at_nonce.is_none() {
                     let maze_key = u.maze_id.to_ascii_lowercase();
                     let psz = [
@@ -8582,25 +9219,24 @@ impl ConsensusEngine {
                             let k = if !u.maze_id.is_empty() { &u.maze_id } else { &u.miner_id };
                             gq.insert((k.to_ascii_lowercase(), u.new_size));
                         }
-                        // PREP13667: log-once per block/maze/size
-                        // (was 2286 lines in one 5000-line log);
-                        // quarantine summary still counts all.
-                        if self.prep_log_once.lock().insert(format!("import13595:{block_id}:{}:{}", u.maze_id.to_ascii_lowercase(), u.new_size)) {
+                        // Log-once per (height,miner,reason)
+                        // (IMPORT13595 was x2461 in log my9ua230).
+                        if self.log_once(format!("import13595:{block_id}:{}", u.miner_id)) {
                             warn!("[IMPORT13595] block {block_id}: dropping nonce-less growth {} {psz}->{} for {} before signing (deterministic-prior poison)", &u.maze_id[..u.maze_id.len().min(16)], u.new_size, u.miner_id);
                         }
-                        quarantine.push(u.clone());
+                        quarantine.push(u.clone()); quarantine_idx.insert(qi);
                         continue;
                     }
                 }
                 let miner_id = &u.miner_id;
-                if valid_maze_size(u.new_size).is_none() { quarantine.push(u.clone()); continue; }
+                if valid_maze_size(u.new_size).is_none() { quarantine.push(u.clone()); quarantine_idx.insert(qi); continue; }
                 // PREP13667: caught entries in valid_catch were
                 // just verified above with identical inputs
                 // (verify_maze_proof_entry == snap None). Reusing
                 // that verdict is exact; re-verifying every entry
                 // uncached was ~half the 131s prep.
                 if valid_catch.contains(&qi) { continue; }
-                let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); continue };
+                let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); quarantine_idx.insert(qi); continue };
                 if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", snap_att_map) {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
                         || candidate_ids.contains(miner_id)
@@ -8608,27 +9244,34 @@ impl ConsensusEngine {
                         // STUCK-HEIGHT-1: unproven candidate entry
                         // is poison, quarantine entry-exact + DB
                         // delete + retry, never abort forever.
-                        if self.prep_log_once.lock().insert(format!("stuck1:{block_id}:{}:{}", u.maze_id.to_ascii_lowercase(), u.new_size)) {
+                        if self.log_once(format!("stuck1:{block_id}:{miner_id}")) {
                             warn!("[STUCK-HEIGHT-1] block {block_id}: quarantining invalid candidate pending update for {miner_id}: {e}");
                         }
-                        quarantine.push(u.clone());
+                        quarantine.push(u.clone()); quarantine_idx.insert(qi);
                         continue;
                     }
-                    warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
-                    quarantine.push(u.clone());
+                    if self.log_once(format!("seal_quarantine:{block_id}:{miner_id}")) {
+                        warn!("[SEAL] block {block_id}: quarantining invalid pending update for {miner_id}: {e}");
+                    }
+                    quarantine.push(u.clone()); quarantine_idx.insert(qi);
                 }
             }
             // LOG6-3b: drop every nonce-less entry for a
             // quarantined maze at/above quarantined size too;
             // duplicates regenerated each round re-quarantined.
             if !quarantine.is_empty() {
-                let qbad: Vec<(String, i64)> = quarantine.iter()
-                    .filter(|u| u.caught_at_nonce.is_none())
-                    .map(|u| (u.maze_id.to_ascii_lowercase(), u.new_size)).collect();
-                for u in pending_updates.clone().iter() {
-                    if u.caught_at_nonce.is_none() && !quarantine.contains(u)
-                        && qbad.iter().any(|(m, sz)| m == &u.maze_id.to_ascii_lowercase() && u.new_size >= *sz) {
-                        quarantine.push(u.clone());
+                // O(n): maze -> min quarantined nonce-less size,
+                // index set instead of quarantine.contains scans.
+                let mut qbad: HashMap<String, i64> = HashMap::new();
+                for u in quarantine.iter().filter(|u| u.caught_at_nonce.is_none()) {
+                    let e = qbad.entry(u.maze_id.to_ascii_lowercase()).or_insert(u.new_size);
+                    *e = (*e).min(u.new_size);
+                }
+                for (qi, u) in pending_updates.clone().iter().enumerate() {
+                    if u.caught_at_nonce.is_none() && !quarantine_idx.contains(&qi)
+                        && qbad.get(&u.maze_id.to_ascii_lowercase())
+                            .is_some_and(|sz| u.new_size >= *sz) {
+                        quarantine.push(u.clone()); quarantine_idx.insert(qi);
                     }
                 }
             }
@@ -8638,9 +9281,13 @@ impl ConsensusEngine {
                 // 67 miners generate fresh invalid pending entries
                 // every second, so every retry quarantined again
                 // and signing was never reached (seed stuck 13530).
-                pending_updates.retain(|u| !quarantine.contains(u));
+                pending_updates = pending_updates.into_iter().enumerate()
+                    .filter(|(i, _)| !quarantine_idx.contains(i))
+                    .map(|(_, u)| u).collect();
+                let qkeys: HashSet<String> = quarantine.iter()
+                    .filter_map(|u| serde_json::to_string(u).ok()).collect();
                 self.pending_maze_updates.lock()
-                    .retain(|u| !quarantine.contains(u));
+                    .retain(|u| !serde_json::to_string(u).map(|k| qkeys.contains(&k)).unwrap_or(false));
                 let mut qminers: HashSet<String> = HashSet::new();
                 for qu in &quarantine { qminers.insert(qu.miner_id.clone()); }
                 // LOG-RELOOK-3: DB pending PK is (block_id,minerid),
@@ -8654,7 +9301,9 @@ impl ConsensusEngine {
                         let _ = self.db.delete_pending_maze_update(qm, block_id as i64 - 1);
                     }
                 }
-                warn!("[STALE-TIP-FIX3] block {block_id}: quarantined {} invalid pending entries, continuing seal round", quarantine.len());
+                if self.log_once(format!("stale_tip_fix3:{block_id}")) {
+                    warn!("[STALE-TIP-FIX3] block {block_id}: quarantined {} invalid pending entries, continuing seal round", quarantine.len());
+                }
             }
             // Drop invalid attestation proofs; R71 size check below
             // decides whether the round can still seal.
@@ -8770,6 +9419,15 @@ impl ConsensusEngine {
                     o.insert("goalx".into(), json!(u.goal[0]));
                     o.insert("goaly".into(), json!(u.goal[1]));
                     o.insert("goalz".into(), json!(u.goal[2]));
+                }
+            }
+            for pr in &selected_refresh {
+                let mid = pr.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                if mid.is_empty() || by_id.contains_key(mid) { continue; }
+                if let Ok(Some(r)) = self.db.get_maze_by_id(mid) {
+                    if r.size > MIN_MAZE_SIZE as i64 && !r.seed.is_empty() {
+                        by_id.insert(mid.to_string(), r.maze_state_entry());
+                    }
                 }
             }
             by_id.into_values().collect()
@@ -8888,12 +9546,9 @@ impl ConsensusEngine {
         let snap = crate::state::bal_case_transform(&snap, "all"); // CASE-CANON-1 canonical producer root
         let state_root = state_root_from_snapshot(&snap);
 
-        // NO-ISOLATED-1 producer (URGENT-STALL13758): seal exactly
-        // the refresh set selection/derived used (REFRESH-POISON-1
-        // validated, wall-TTL bounded, evict-only-on-seal); la
-        // advances only with proof or win; plain mn parity with
-        // base sealed blocks (NO composite). Pre-activation: write
-        // la/wp/mn, no maze_refresh field (removed below, as base).
+        // NO-ISOLATED-1 IMMEDIATE producer: seal exactly the
+        // refresh set derived() used; la advances only with
+        // proof or win; wp first-bind via proof/winner only.
         let parent_owners_ld: HashMap<String, String> = parent_block_once.as_ref()
             .and_then(|parent| parent.get("maze_state")).and_then(Value::as_array)
             .map(|ms| ms.iter().filter_map(|e| {
@@ -8902,9 +9557,10 @@ impl ConsensusEngine {
                 if mid.is_empty() || owner.is_empty() { None }
                 else { Some((mid.to_ascii_lowercase(), owner.to_string())) }
             }).collect()).unwrap_or_default();
-        let parent_live = parent_block_once.as_ref()
-            .map(|parent| effective_live_fields(parent, &parent_owners_ld)).unwrap_or_default();
-        let refresh_proofs: Vec<Value> = if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+        let (parent_live, _parent_proofs) = parent_block_once.as_ref()
+            .map(|parent| effective_live_fields(parent, &parent_owners_ld))
+            .unwrap_or_default();
+        let refresh_proofs: Vec<Value> = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT {
             selected_refresh.clone()
         } else { Vec::new() };
         let refreshed_keys: HashSet<String> = selected_refresh_map.keys().cloned().collect();
@@ -8914,29 +9570,27 @@ impl ConsensusEngine {
                 let k = c.maze_id.to_ascii_lowercase();
                 let (pla, pwp, pmn) = parent_live.get(&k).cloned().unwrap_or((0, String::new(), 0));
                 let proof = selected_refresh_map.get(&k);
-                let proof_nonce = proof.and_then(|v| v.get("move_nonce")).and_then(Value::as_u64).unwrap_or(0);
+                // Candidate mn carries the COMPOSITE (node.py
+                // lottery sealing, both branches); mn_floor below
+                // carries it on via mn_floor_for. Legacy sealed
+                // plain-nonce mn (<2^32) compares below any
+                // growthcount>=1 composite.
+                let proof_mn = refresh_mn(proof);
+                let proof_pub = proof.and_then(|v| v.get("pub")).and_then(Value::as_str).unwrap_or("").to_string();
                 let is_refreshed = refreshed_keys.contains(&k);
-                let la = if is_refreshed || c.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) {
-                    block_id
-                } else if pla == 0 {
-                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT { NO_ISOLATED_ACTIVATION_HEIGHT } else { block_id }
-                } else { pla };
-                let wp = if !pwp.is_empty() { pwp } else if is_refreshed || block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
-                    proof.and_then(|v| v.get("pub")).and_then(Value::as_str).map(|x| x.to_string())
-                        .or_else(|| {
-                            let mid = resolve_minerid(&c.maze_id);
-                            self.db.get_miner(&mid).ok().flatten().map(|m| m.pub_key)
-                        }).unwrap_or_default()
-                } else { String::new() };
-                let mn = if is_refreshed { proof_nonce.max(pmn) } else { pmn };
+                let is_winner = c.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id);
+                let la = if is_refreshed || is_winner { block_id }
+                    else if parent_live.contains_key(&k) { pla }
+                    else { block_id.saturating_sub(1) };
+                let wp = if !pwp.is_empty() { pwp }
+                    else if !proof_pub.is_empty() { proof_pub }
+                    else if is_winner { c.maze_id.clone() } else { String::new() };
+                let mn = if is_refreshed { proof_mn.max(pmn) } else { pmn };
                 json!({"maze_id": c.maze_id, "size": c.size, "weight": c.weight as i64,
                        "la": la, "wp": wp, "mn": mn})
             })
             .collect();
 
-        // MN-FLOOR (plain mn): dropped candidates' last sealed
-        // plain nonce, carried deterministically; verify exact on
-        // urgent (mn_floor-carrying) blocks.
         let mn_floor_json: Value = if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
             let cand_keys: HashSet<String> = candidates.iter()
                 .map(|c| c.maze_id.to_ascii_lowercase()).collect();
@@ -9073,6 +9727,22 @@ impl ConsensusEngine {
             return Ok(None);
         }
         self.append_block(&sealed, false)?;
+        // CADENCE-1 own-seal pacing (node.py seal path): next prep
+        // starts a lead before sealed_ts+BLOCK_TIME, lead = cycle
+        // EMA capped [1, min(15, 0.4*BLOCK_TIME)] (append_block set
+        // the static-lead tip time; import keeps that). EMA itself
+        // updates after this seal (note_produce_cycle in prod loop),
+        // so this uses the previous cycle's EMA, as Python does.
+        {
+            let now = unix_now_f64();
+            let lead = self.produce_prep_lead();
+            let bts = sealed.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+            *self.next_block_time.write() = if bts != 0.0 {
+                (now + 0.5).max(bts + BLOCK_TIME as f64 - lead)
+            } else {
+                now + BLOCK_TIME as f64 - lead
+            };
+        }
         let _ = self.state.save_snapshot_row(
             candidate.block_id,
             sealed.get("state_root").and_then(Value::as_str).unwrap_or(""),
@@ -9758,6 +10428,47 @@ pub fn verify_pog_move_sig(
     sig_hex: &str,
 ) -> bool {
     let payload = move_auth_bytes(miner_id, maze_id, growthcount, move_nonce, direction);
+    verify_signature_bytes(pub_hex, &payload, sig_hex)
+}
+
+/// MUTATION-13800: canonical `MCXPOGMOVEV2` auth bytes. Same fields
+/// as V1 plus exactly `mut_epoch` + `mut_entropy_height` (miner-code
+/// canonical keys); canonical JSON sorts keys. V1 stays accepted.
+pub fn move_auth_bytes_v2(
+    miner_id: &str,
+    maze_id: &str,
+    growthcount: u64,
+    move_nonce: u64,
+    direction: &str,
+    mut_epoch: u64,
+    mut_entropy_height: u64,
+) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "domain": "MCXPOGMOVEV2",
+        "chainid": CHAIN_ID,
+        "minerid": miner_id,
+        "mazeid": maze_id,
+        "mazeversion": growthcount,
+        "movenonce": move_nonce,
+        "direction": direction,
+        "mut_epoch": mut_epoch,
+        "mut_entropy_height": mut_entropy_height,
+    });
+    canonical_json_bytes(&payload)
+}
+
+pub fn verify_pog_move_sig_v2(
+    pub_hex: &str,
+    miner_id: &str,
+    maze_id: &str,
+    growthcount: u64,
+    move_nonce: u64,
+    direction: &str,
+    mut_epoch: u64,
+    mut_entropy_height: u64,
+    sig_hex: &str,
+) -> bool {
+    let payload = move_auth_bytes_v2(miner_id, maze_id, growthcount, move_nonce, direction, mut_epoch, mut_entropy_height);
     verify_signature_bytes(pub_hex, &payload, sig_hex)
 }
 
@@ -11179,6 +11890,28 @@ impl Database {
         let out = map.get(maze_id).copied();
         *self.proven_scan_cache.write() = Some((upto_id, tip_hash, map));
         out
+    }
+
+    /// PARENT-ROOT-1 (Python `_proven_parent_params` DB walk):
+    /// sealed block proofs below `upto_id`, at most 2000 blocks
+    /// back, LIKE-prefiltered on the parent root, newest first,
+    /// LIMIT 25. Returns (block_id, proof_json).
+    pub fn proofs_like_root(&self, root_lower: &str, upto_id: u64) -> Vec<(i64, String)> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, proof FROM blocks WHERE id < ?1 AND id >= ?2 \
+             AND proof LIKE ?3 ORDER BY id DESC LIMIT 25",
+        ) else {
+            return Vec::new();
+        };
+        let like = format!("%{root_lower}%");
+        let Ok(mapped) = stmt.query_map(
+            params![upto_id as i64, upto_id.saturating_sub(2000) as i64, like],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ) else {
+            return Vec::new();
+        };
+        mapped.filter_map(|r| r.ok()).collect()
     }
 
     /// STATE-ROOT-LOCAL-2: newest sealed maze_attestation (last win)
@@ -14909,7 +15642,7 @@ pub mod maze {
 use crate::crypto::{constant_time_eq, keccak256, sha256, sha256_hex};
 use crate::types::{
     GC_DRAW_DENSITY_PPM, GC_DRAW_SIZE, GC_DRAW_TURB_PPM, GROWTH_DIFFICULTY_EXP, MAX_MAZE_SIZE,
-    MIN_MAZE_SIZE, POW_BASE_DIFFICULTY,
+    MIN_MAZE_SIZE, MUT_P_CLOSE_PPM, MUT_P_OPEN_PPM, POW_BASE_DIFFICULTY,
 };
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -16032,6 +16765,151 @@ pub fn generate_maze_pure(
     _turb_ppm: u32,
 ) -> Result<MazeData, String> {
     generate_maze_hex(seed_hex, size, density_ppm)
+}
+
+/// MUTATION-13800 local articulation pre-check (sim_mutation.py
+/// `local_keeps_connected`): the open neighbours of (x,y,z) must be
+/// pairwise connected via paths of <= 2 steps avoiding the cell
+/// itself, on the current (partially mutated) flat grid.
+fn mut_local_keeps_connected(flat: &[u8], size: usize, x: usize, y: usize, z: usize) -> bool {
+    const DIRS: [(i32, i32, i32); 6] = [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)];
+    let s = size as i32;
+    let idx = |x: i32, y: i32, z: i32| ((z * s + y) * s + x) as usize;
+    let mut nbrs: Vec<(i32, i32, i32)> = Vec::with_capacity(6);
+    for (dx, dy, dz) in DIRS {
+        let n = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+        if n.0 >= 0 && n.1 >= 0 && n.2 >= 0 && n.0 < s && n.1 < s && n.2 < s
+            && flat[idx(n.0, n.1, n.2)] == 0 {
+            nbrs.push(n);
+        }
+    }
+    if nbrs.len() <= 1 { return true; }
+    let mut seen: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut q: VecDeque<((i32, i32, i32), u32)> = VecDeque::new();
+    seen.insert(nbrs[0]);
+    q.push_back((nbrs[0], 0));
+    while let Some(((cx, cy, cz), d)) = q.pop_front() {
+        if d >= 2 { continue; }
+        for (dx, dy, dz) in DIRS {
+            let n = (cx + dx, cy + dy, cz + dz);
+            if n == (x as i32, y as i32, z as i32) || seen.contains(&n) { continue; }
+            if n.0 >= 0 && n.1 >= 0 && n.2 >= 0 && n.0 < s && n.1 < s && n.2 < s
+                && flat[idx(n.0, n.1, n.2)] == 0 {
+                seen.insert(n);
+                q.push_back((n, d + 1));
+            }
+        }
+    }
+    nbrs.iter().all(|n| seen.contains(n))
+}
+
+/// MUTATION-13800 frozen epoch maze: pure function of (base maze,
+/// maze seed bytes, entropy hash bytes, epoch, growthcount,
+/// protected_z, start, goal). Exact shared spec with node.py:
+/// seed64 = u64be(keccak("MCXMUTV1"||seed||entropy||epoch u64be||
+/// growthcount u64be||protected_z u32be)[..8]) or the golden-ratio
+/// constant when zero; xorshift64* stream, rand_ppm = out % 1e6;
+/// iterate z,y,x skipping the protected plane and start/goal cells
+/// (no draw); wall opens when rand < MUT_P_OPEN_PPM, open closes
+/// when rand < MUT_P_CLOSE_PPM and the local articulation pre-check
+/// passes. Start/goal are forced open (protected cells: the miner
+/// may stand on a mutation-opened cell at epoch start, and a fled
+/// goal may sit on one; follower verify requires both open).
+/// Solvability: BFS start->goal, unreachable reverts every closure
+/// of the epoch (openings-only epoch).
+pub fn frozen_mutation_maze(
+    base: &MazeData,
+    seed_bytes: &[u8],
+    entropy_hash_bytes: &[u8],
+    epoch: u64,
+    growthcount: u64,
+    protected_z: i32,
+    start: (i32, i32, i32),
+    goal: (i32, i32, i32),
+) -> MazeData {
+    let size = base.size;
+    let mut flat = base.flat.clone();
+    let cell = |flat: &mut [u8], c: (i32, i32, i32)| {
+        if c.0 >= 0 && c.1 >= 0 && c.2 >= 0
+            && (c.0 as usize) < size && (c.1 as usize) < size && (c.2 as usize) < size {
+            flat[(c.2 as usize * size + c.1 as usize) * size + c.0 as usize] = 0;
+        }
+    };
+    cell(&mut flat, start);
+    cell(&mut flat, goal);
+    let mut pre = Vec::with_capacity(8 + seed_bytes.len() + entropy_hash_bytes.len() + 20);
+    pre.extend_from_slice(b"MCXMUTV1");
+    pre.extend_from_slice(seed_bytes);
+    pre.extend_from_slice(entropy_hash_bytes);
+    pre.extend_from_slice(&epoch.to_be_bytes());
+    pre.extend_from_slice(&growthcount.to_be_bytes());
+    pre.extend_from_slice(&(protected_z as u32).to_be_bytes());
+    let h = keccak256(&pre);
+    let mut x = u64::from_be_bytes(h[..8].try_into().unwrap());
+    if x == 0 { x = 0x9e3779b97f4a7c15; }
+    let mut closures: Vec<usize> = Vec::new();
+    for z in 0..size {
+        if z as i32 == protected_z { continue; }
+        for y in 0..size {
+            for xx in 0..size {
+                let c = (xx as i32, y as i32, z as i32);
+                if c == start || c == goal { continue; }
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                let rand_ppm = x.wrapping_mul(2685821657736338717) % 1_000_000;
+                let i = (z * size + y) * size + xx;
+                if flat[i] != 0 {
+                    if rand_ppm < MUT_P_OPEN_PPM { flat[i] = 0; }
+                } else if rand_ppm < MUT_P_CLOSE_PPM
+                    && mut_local_keeps_connected(&flat, size, xx, y, z) {
+                    flat[i] = 1;
+                    closures.push(i);
+                }
+            }
+        }
+    }
+    let root = compute_maze_root(&flat);
+    let mut frozen = MazeData::new(size, flat, root, hex::encode(root));
+    let inb = |c: (i32, i32, i32)| c.0 >= 0 && c.1 >= 0 && c.2 >= 0
+        && (c.0 as usize) < size && (c.1 as usize) < size && (c.2 as usize) < size;
+    let reachable = inb(start) && inb(goal) && (start == goal || frozen.bfs_path(
+        (start.0 as usize, start.1 as usize, start.2 as usize),
+        (goal.0 as usize, goal.1 as usize, goal.2 as usize),
+    ).is_some());
+    if !reachable && !closures.is_empty() {
+        for i in closures { frozen.flat[i] = 0; }
+        let root = compute_maze_root(&frozen.flat);
+        frozen.root = root;
+        frozen.root_hex = hex::encode(root);
+    }
+    frozen
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    #[test]
+    fn frozen_deterministic_protected_plane_and_solvable() {
+        let seed = [7u8; 32];
+        let base = generate_maze(&seed, 12, 500_000).unwrap();
+        let ent = [9u8; 32];
+        let a = frozen_mutation_maze(&base, &seed, &ent, 3, 2, 4, (0, 0, 4), (11, 11, 11));
+        let b = frozen_mutation_maze(&base, &seed, &ent, 3, 2, 4, (0, 0, 4), (11, 11, 11));
+        assert_eq!(a.flat, b.flat);
+        // protected plane z=4 unchanged except forced-open start
+        for y in 0..12 { for x in 0..12 {
+            if (x, y) != (0, 0) {
+                assert_eq!(a.flat[(4 * 12 + y) * 12 + x], base.flat[(4 * 12 + y) * 12 + x]);
+            }
+        }}
+        assert!(!a.is_wall(0, 0, 4));
+        assert!(!a.is_wall(11, 11, 11));
+        assert!(a.bfs_path((0, 0, 4), (11, 11, 11)).is_some());
+        // different epoch -> different stream (almost surely)
+        let c = frozen_mutation_maze(&base, &seed, &ent, 4, 2, 4, (0, 0, 4), (11, 11, 11));
+        assert_ne!(a.flat, c.flat);
+    }
 }
 
 /// Deterministic wall mutation matching upstream `mutate_maze_walls`.
@@ -20040,11 +20918,17 @@ where
     if remote_sid != session_id_hex {
         return Err("handshake session_id mismatch".to_string());
     }
-    // EXPIRY-IMMEDIATE build gate: outdated peer nodes kicked
-    // (rejoin after update); miner connections unaffected.
-    let remote_marker = remote_hello.get("build_marker").and_then(Value::as_str).unwrap_or("");
-    if remote_marker != crate::types::BUILD_MARKER {
-        return Err(format!("peer build gate: remote marker {remote_marker:?} != {:?} - disconnecting outdated node", crate::types::BUILD_MARKER));
+    // BUILD-GATE before genesis learn (see node.py).
+    let remote_marker = remote_hello.get("build_marker").and_then(Value::as_str);
+    if !crate::types::build_gate_ok(remote_marker) {
+        static BUILD_GATE_REJECTIONS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = BUILD_GATE_REJECTIONS.fetch_add(1, Ordering::AcqRel) + 1;
+        warn!("[BUILD-GATE] rejected peer: build_marker={remote_marker:?} required={:?} rejections={n} (disconnect, no ban; update and rejoin)", crate::types::BUILD_MARKER);
+        return Err(format!(
+            "BUILD-GATE outdated peer build_marker={remote_marker:?} required={:?}",
+            crate::types::BUILD_MARKER
+        ));
     }
 
     // 6. Verify genesis compatibility or learn genesis
@@ -20443,8 +21327,8 @@ impl P2pManager {
         }
         warn!("[LOG-RELOOK-1] sign relay host unknown for {miner_id} - broadcasting MSG_SIGN_REQ to {} peers", self.peer_count());
         // Fast-fail: zero enqueued deliveries is a failed relay,
-        // not a signing wait. MSG_SIGN_REQ is fanout-exempt in
-        // broadcast_message (ALL peers, not random 3/8).
+        // not a 15s signing wait. MSG_SIGN_REQ is fanout-exempt
+        // in broadcast_message (ALL peers, not random 3/8).
         (self.broadcast_message(MSG_SIGN_REQ, payload, None) > 0, false)
     }
 
@@ -21802,6 +22686,16 @@ impl P2pManager {
                             self.adjust_peer_score(&peer, -2);
                             self.mark_rejected_block(&bhash);
                             self.unmark_seen_block(&bhash);
+                            // BUILD-GATE spoof (see node.py).
+                            let bmarker = block.get("build_marker")
+                                .or_else(|| block.get("build"))
+                                .and_then(Value::as_str);
+                            if !crate::types::build_gate_ok(bmarker) {
+                                self.disconnect_peer(&peer.address, &format!(
+                                    "rejected block {bid} build_marker={bmarker:?} required={:?}",
+                                    crate::types::BUILD_MARKER));
+                                return;
+                            }
                         }
                         "disconnected" | "ignored" => {
                             // Python SYNC-SLOW-1: server caps batches at
@@ -23401,16 +24295,9 @@ impl P2pManager {
         mrow.node_id = host_id.to_string();
         mrow.block_signing_pub = Some(bsp.to_string());
         let _ = self.db.upsert_miner(&mrow);
-        // FOREIGN-CAP-1: cap gossip-claimed size at catch-proven
-        // size from sealed walk, never poisonable proof store.
-        {
-            let proven = self.db.proven_update_size(maze_id, self.consensus.height()).unwrap_or(0);
-            let cap = proven.max(MIN_MAZE_SIZE as i64);
-            if row.size > cap {
-                info!("[FOREIGN-CAP-1] {} claimed size {} capped to proven {}", &miner_id[..miner_id.len().min(16)], row.size, cap);
-                row.size = cap;
-            }
-        }
+        // FOREIGN-INGRESS-1: store validated actual row (see
+        // node.py); capping stored size destroyed catch tie /
+        // candidate ingress. Candidate size is chain-derived.
         let _ = self.db.upsert_maze(&row);
         if let Some(catch_obj) = obj.get("catch").filter(|v| v.is_object()) {
             let csz = catch_obj.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
@@ -23420,6 +24307,10 @@ impl P2pManager {
                 if let Ok(pj) = serde_json::to_string(catch_obj) {
                     let _ = self.db.upsert_maze_proof(maze_id, csz, &pj, self.consensus.height() as i64);
                 }
+                // FOREIGN-INGRESS-1: queue for sealing by any
+                // producer (Python _r50_apply_catch_record parity);
+                // proof-store alone never seals maze_state.
+                self.consensus.queue_foreign_catch(catch_obj);
             }
         }
         {
@@ -23459,6 +24350,61 @@ impl P2pManager {
         if self.miner_hub.is_connected(miner_id) {
             return;
         }
+        // NO-ISOLATED refresh ingress (Python parity): cache a
+        // verified signed gossip move even with no local maze row /
+        // snapshot merge failure, so any producer can seal refresh
+        // for non-hosted live miners within expiry. Selection
+        // still gates owner + bound pub.
+        if let (Some(mn), Some(gc)) = (
+            req.get("move_nonce").and_then(Value::as_u64),
+            req.get("growthcount").and_then(Value::as_u64),
+        ) {
+            let local_row = self.db.get_maze_by_id(maze_id).ok().flatten()
+                .or_else(|| self.db.get_maze_for_miner(miner_id, maze_id).ok().flatten());
+            if local_row.as_ref().is_none_or(|r| r.minerid == miner_id) {
+                let mut pubs: Vec<String> = Vec::new();
+                if let Ok(Some(mrow)) = self.db.get_miner(miner_id) {
+                    if !mrow.pub_key.is_empty() { pubs.push(mrow.pub_key.clone()); }
+                    if let Some(bsp) = &mrow.block_signing_pub {
+                        if !bsp.is_empty() && !pubs.contains(bsp) { pubs.push(bsp.clone()); }
+                    }
+                }
+                for cand in [req.get("pub").and_then(Value::as_str), Some(maze_id)] {
+                    if let Some(pk) = cand {
+                        if !pk.is_empty() && !pubs.iter().any(|p| p == pk) {
+                            pubs.push(pk.to_string());
+                        }
+                    }
+                }
+                let me = req.get("mut_epoch").and_then(Value::as_u64);
+                let eh = req.get("mut_entropy_height").and_then(Value::as_u64);
+                let used = pubs.iter().find(|pk| {
+                    crate::crypto::verify_pog_move_sig(pk, miner_id, maze_id, gc, mn, direction, sig)
+                        || match (me, eh) {
+                            (Some(m), Some(e)) => m == mn.saturating_sub(1) / crate::types::MUT_EPOCH_MOVES
+                                && crate::crypto::verify_pog_move_sig_v2(pk, miner_id, maze_id, gc, mn, direction, m, e, sig),
+                            _ => false,
+                        }
+                }).cloned();
+                if let Some(pk) = used {
+                    let key_maze = local_row.as_ref().map(|r| r.maze_id.clone())
+                        .unwrap_or_else(|| maze_id.to_string());
+                    let mut refresh = json!({
+                        "maze_id": key_maze, "signed_maze_id": maze_id,
+                        "miner_id": miner_id, "pub": pk,
+                        "growthcount": gc, "move_nonce": mn,
+                        "direction": direction, "signature": sig,
+                    });
+                    if let (Some(m), Some(e)) = (me, eh) {
+                        if let Some(o) = refresh.as_object_mut() {
+                            o.insert("mut_epoch".to_string(), json!(m));
+                            o.insert("mut_entropy_height".to_string(), json!(e));
+                        }
+                    }
+                    self.consensus.note_live_refresh(refresh);
+                }
+            }
+        }
         // Snapshot merge path matching upstream R51-F2
         if let (Some(row_val), Some(mn)) = (req.get("row"), req.get("move_nonce").and_then(Value::as_u64)) {
             if let (Ok(snap_row), Ok(Some(local_row))) = (
@@ -23477,7 +24423,13 @@ impl P2pManager {
                         .get("growthcount")
                         .and_then(Value::as_u64)
                         .unwrap_or(local_row.growthcount.max(0) as u64);
-                    if crate::crypto::verify_pog_move_sig(&pk, miner_id, maze_id, gc, mn, direction, sig)
+                    if (crate::crypto::verify_pog_move_sig(&pk, miner_id, maze_id, gc, mn, direction, sig)
+                        || match (req.get("mut_epoch").and_then(Value::as_u64),
+                                  req.get("mut_entropy_height").and_then(Value::as_u64)) {
+                            (Some(me), Some(eh)) => me == mn.saturating_sub(1) / crate::types::MUT_EPOCH_MOVES
+                                && crate::crypto::verify_pog_move_sig_v2(&pk, miner_id, maze_id, gc, mn, direction, me, eh, sig),
+                            _ => false,
+                        })
                         && snap_row.movenonce >= local_row.movenonce
                         && snap_row.maze_id == local_row.maze_id
                         && snap_row.minerid == local_row.minerid
@@ -23493,11 +24445,19 @@ impl P2pManager {
                         let _ = self.db.upsert_maze(&merged);
                         // NO-ISOLATED-1: verified signed move is a
                         // liveness refresh any producer can seal.
-                        self.consensus.note_live_refresh(json!({
-                            "maze_id": maze_id, "miner_id": miner_id, "pub": pk,
+                        let mut refresh = json!({
+                            "maze_id": local_row.maze_id, "signed_maze_id": maze_id, "miner_id": miner_id, "pub": pk,
                             "growthcount": gc, "move_nonce": mn,
                             "direction": direction, "signature": sig,
-                        }));
+                        });
+                        if let (Some(me), Some(eh)) = (req.get("mut_epoch").and_then(Value::as_u64),
+                                                       req.get("mut_entropy_height").and_then(Value::as_u64)) {
+                            if let Some(o) = refresh.as_object_mut() {
+                                o.insert("mut_epoch".to_string(), json!(me));
+                                o.insert("mut_entropy_height".to_string(), json!(eh));
+                            }
+                        }
+                        self.consensus.note_live_refresh(refresh);
                         if let Some(catch_obj) = req.get("catch").filter(|v| v.is_object()) {
                             let csz = catch_obj.get("new_size").map(crate::state::value_as_i64).unwrap_or(0);
                             if csz > MIN_MAZE_SIZE as i64
@@ -23619,6 +24579,15 @@ impl P2pManager {
 
     fn is_bootstrap_ip(&self, ip: &str) -> bool {
         self.bootstrap_ips.read().contains(ip)
+    }
+
+    /// BUILD-GATE disconnect: remove + close, NO ban record
+    /// (peer rejoins after update+sync).
+    pub fn disconnect_peer(&self, address: &str, reason: &str) {
+        if let Some(p) = self.peers.write().remove(address) {
+            warn!("[BUILD-GATE] disconnecting peer {address}: {reason}");
+            p.close();
+        }
     }
 
     fn adjust_peer_score(&self, peer: &PeerHandle, delta: i32) {
@@ -26875,6 +27844,7 @@ fn state_root_maze_case_match_core(
     reward: i64,
     inserted_maze_entries: &BTreeMap<String, Value>,
     inserted_att_candidates: &BTreeMap<String, Vec<Value>>,
+    maze_removal_keys: &[String],
 ) -> CaseRootMatch {
     // SNAP-MAZE-1: producer snapshot includes maze:{id} only when its
     // local DB held the attested row; a snapshot-joined follower may
@@ -26882,7 +27852,8 @@ fn state_root_maze_case_match_core(
     // Accept exact sealed root under either inclusion of those
     // block-carried entries (values fixed by block); other keys exact.
     let base = state_root_case_match(snapshot, sealed_root, winner_wallet, reward);
-    if base.matched || (inserted_maze_entries.is_empty() && inserted_att_candidates.is_empty()) {
+    if base.matched || (inserted_maze_entries.is_empty() && inserted_att_candidates.is_empty()
+        && maze_removal_keys.is_empty()) {
         return base;
     }
     // Casing-flex: all-lowercase bal/tok + lowercase winner means
@@ -27006,6 +27977,30 @@ fn state_root_maze_case_match_core(
             return m;
         }
     }
+    // STATE-ROOT-LOCAL-4: removal subsets of importer-local
+    // maze/mazeatt keys (all, singles, subsets when bounded).
+    let rm: Vec<&String> = maze_removal_keys.iter()
+        .filter(|k| snapshot.contains_key(*k)).collect();
+    if !rm.is_empty() {
+        let mut rm_masks: Vec<u64> = Vec::new();
+        if rm.len() <= 10 {
+            rm_masks.extend(1..(1u64 << rm.len()));
+        } else {
+            rm_masks.push(u64::MAX);
+            for i in 0..rm.len().min(63) { rm_masks.push(1u64 << i); }
+        }
+        for mask in rm_masks {
+            let mut v = snapshot.clone();
+            for (i, k) in rm.iter().enumerate() {
+                if (rm.len() > 10 && mask == u64::MAX) || (mask >> i) & 1 == 1 {
+                    v.remove(*k);
+                }
+            }
+            if let Some(m) = check(&v, "maze-local-remove") {
+                return m;
+            }
+        }
+    }
     base
 }
 
@@ -27016,6 +28011,25 @@ fn state_root_maze_case_match_core(
 /// blocks/evidence it never received. Try adding derived epoch
 /// candidates and/or removing locally-backfilled epoch keys on
 /// top of maze/att acceptance; exact sealed root still required.
+/// STATE-ROOT-LOCAL-4 (see node.py): snapshot maze/mazeatt keys
+/// whose id is absent from block maze_state (producer committed
+/// set) -- importer-local attested rows producer never held.
+pub fn maze_local_removal_keys(
+    block: &Value,
+    snapshot: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    let ms: std::collections::HashSet<String> = block.get("maze_state")
+        .and_then(Value::as_array).map(|ms| ms.iter().filter_map(|e| {
+            e.get("maze_id").and_then(Value::as_str).map(|m| m.to_ascii_lowercase())
+        }).collect()).unwrap_or_default();
+    snapshot.keys().filter(|k| {
+        if let Some(id) = k.strip_prefix("maze:") {
+            !ms.contains(&id.to_ascii_lowercase())
+        } else if let Some(id) = k.strip_prefix("mazeatt:") {
+            !ms.contains(&id.to_ascii_lowercase())
+        } else { false }
+    }).cloned().collect()
+}
 pub fn state_root_maze_case_match(
     snapshot: &BTreeMap<String, Value>,
     sealed_root: &str,
@@ -27026,6 +28040,22 @@ pub fn state_root_maze_case_match(
     inserted_epoch_candidates: &BTreeMap<String, Value>,
     epoch_removal_keys: &[String],
     skip_core: bool,
+) -> CaseRootMatch {
+    state_root_maze_case_match_rm(snapshot, sealed_root, winner_wallet, reward,
+        inserted_maze_entries, inserted_att_candidates,
+        inserted_epoch_candidates, epoch_removal_keys, skip_core, &[])
+}
+pub fn state_root_maze_case_match_rm(
+    snapshot: &BTreeMap<String, Value>,
+    sealed_root: &str,
+    winner_wallet: &str,
+    reward: i64,
+    inserted_maze_entries: &BTreeMap<String, Value>,
+    inserted_att_candidates: &BTreeMap<String, Vec<Value>>,
+    inserted_epoch_candidates: &BTreeMap<String, Value>,
+    epoch_removal_keys: &[String],
+    skip_core: bool,
+    maze_removal_keys: &[String],
 ) -> CaseRootMatch {
     let epoch_add: BTreeMap<String, Value> = inserted_epoch_candidates
         .iter()
@@ -27062,6 +28092,13 @@ pub fn state_root_maze_case_match(
         }
         variants.push(("epoch-add-remove".to_string(), v));
     }
+    let maze_rm: Vec<String> = maze_removal_keys.iter()
+        .filter(|k| snapshot.contains_key(*k)).cloned().collect();
+    if !maze_rm.is_empty() {
+        let mut v = snapshot.clone();
+        for k in &maze_rm { v.remove(k); }
+        variants.push(("maze-local-remove".to_string(), v));
+    }
     if !skip_core {
         variants.push(("core".to_string(), snapshot.clone()));
     }
@@ -27073,6 +28110,7 @@ pub fn state_root_maze_case_match(
             reward,
             inserted_maze_entries,
             inserted_att_candidates,
+            &maze_rm,
         );
         if m.matched {
             return CaseRootMatch {
@@ -27750,6 +28788,7 @@ pub fn apply_state_snapshot(
 
     // SYNC-SLOW-1: preserve local maze progress across snapshot wipe
     let preserved: HashMap<String, (String,i32,i32,i32,i64,i64,i64,i64,i32,i32,i32,i64,i64,String,i64)> = db.get_all_mazes().unwrap_or_default().into_iter().map(|r| (r.maze_id.clone(), (r.minerid.clone(), r.posx, r.posy, r.posz, r.movenonce, r.consecutivewallhits, r.turbulenceppm, r.growthcount, r.ghostx.unwrap_or(0), r.ghosty.unwrap_or(0), r.ghostz.unwrap_or(0), r.knowledge, r.lastgoalheight, r.mazeroot.clone(), r.lastknowledgeheight))).collect();
+    let preserved_full: Vec<crate::types::MazeRow> = db.get_all_mazes().unwrap_or_default();
     db.with_transaction(|conn| {
         for table in [
             "balances",
@@ -27931,6 +28970,23 @@ pub fn apply_state_snapshot(
                     pres.map(|p| p.13.clone()).unwrap_or_default(), pres.map(|p| p.14).unwrap_or(0),
                 ])
                 .map_err(|e| db_err("insert minermazes", e))?;
+            }
+        }
+        {
+            // FOREIGN-INGRESS-7 (node.py parity)
+            let mut stmt = conn.prepare(
+                "INSERT OR REPLACE INTO minermazes (maze_id, minerid, size, walldensityppm, seed, posx, posy, posz, goalx, goaly, goalz, movenonce, consecutivewallhits, turbulenceppm, growthcount, knowledge, lastgoalheight, lastactiveheight, mazeroot, invitedguest, guestlock, lastknowledgeheight, createdat, updatedat, ghostx, ghosty, ghostz) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,0,?20,?21,?22,?23,?24,?25)",
+            ).map_err(|e| db_err("prepare preserved minermazes", e))?;
+            for r in &preserved_full {
+                if mazes.iter().any(|(mid,_)| mid == &r.maze_id) || r.seed.is_empty() { continue; }
+                stmt.execute(rusqlite::params![
+                    r.maze_id, r.minerid, r.size, r.walldensityppm, r.seed,
+                    r.posx, r.posy, r.posz, r.goalx, r.goaly, r.goalz,
+                    r.movenonce, r.consecutivewallhits, r.turbulenceppm,
+                    r.growthcount, r.knowledge, r.lastgoalheight,
+                    r.lastactiveheight, r.mazeroot, r.lastknowledgeheight,
+                    r.createdat, r.updatedat, r.ghostx, r.ghosty, r.ghostz,
+                ]).map_err(|e| db_err("insert preserved minermazes", e))?;
             }
         }
         {
@@ -28764,7 +29820,7 @@ pub mod types {
 //! Core protocol constants and data structures matching upstream
 //! `upstream_munex_node/node.py` (commit `ca29155`, `64.3-PoSW`, `CHAIN_ID = 6621`).
 
-use crate::crypto::verify_pog_move_sig;
+use crate::crypto::{verify_pog_move_sig, verify_pog_move_sig_v2};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -28774,7 +29830,15 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "urgent-stall13758";
+pub const BUILD_MARKER: &str = "no-isolated-mutation-immediate";
+/// BUILD-GATE (see node.py): P2P hello build_marker must equal
+/// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
+/// Miner WS unaffected. Marker is a claim only; consensus
+/// verify enforces, rejected non-current-marker block
+/// disconnects the sender.
+pub fn build_gate_ok(marker: Option<&str>) -> bool {
+    marker == Some(BUILD_MARKER)
+}
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
@@ -28782,7 +29846,7 @@ pub const BUILD_MARKER: &str = "urgent-stall13758";
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
 pub const LEGACY_BUILD_MARKERS: [&str; 20] = [
-    "expiry-immediate-rank15",
+    "no-isolated-mutation-13800",
     "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
@@ -29061,62 +30125,110 @@ pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
 // 3600 exact. All update, mixed builds fork on takeover blocks.
 pub const SIGNING_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13540;
 pub const SIGNING_TAKEOVER_SEC: f64 = 900.0;
-// ISSUE6 (Johnny, heights 13612-13621 avg 358s, takeover rank3
-// at parent+903/900/1164): rank slot 300s + takeover 900s means
-// three dead/unhosted/missing-minerid winners burn 15min before
-// a hosted takeover is even legal. Consensus timing change,
-// activation-gated: from 13700 rank slot 60s and takeover at
-// parent+240s (rank4). Before 13700: 300/900 exact, no change.
-// All update before 13700; mixed builds fork on rank/takeover
-// blocks at/after activation. Winner still in exact derived
-// set, signature/attestation unchanged.
-pub const ISSUE6_ACTIVATION_HEIGHT: u64 = 13700;
-pub const ISSUE6_RANK_SLOT_SEC: f64 = 60.0;
-pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
-// NO-ISOLATED-1 (Xaver 2026-12-30: no isolated node environments,
-// fast blocks, p2p sync working): chain-carried eligible set never
-// expired (483 candidates vs 88 online live 13683; dead large mazes
-// block the draw, rank escalates to hosted-first takeover, and a
-// miner hosted only on one live node signs/takeovers
-// disproportionately: Johnny 20/60, 11/17). Deterministic liveness:
-// candidate carries la (last active height), wp (move-signing pub
-// bound pre-activation), mn (last refresh move nonce). Refresh
-// evidence is a miner-signed move (old miners already sign moves;
-// no miner update) sealed in maze_refresh, nonce monotonic vs mn,
-// sig verified against wp, owner must match maze_state. Winner
-// attestation also refreshes. Maze_updates do NOT refresh (unsigned
-// geometry, producer-fabricable from public seed). From activation
-// 14000: candidates with effective la older than 128 blocks drop
-// from derived_eligible; size-6 maze_state re-entry only with a
-// valid parent refresh; empty fallback is parent winner only.
-// Takeover selection abolished from 14000 (winner_index == rank
-// enforced in verify): rank cycles every 60s (issue6) and foreign
-// relay is immediate, so no producer-hosted preference remains.
-// Weight size^3-125, draw, open mining unchanged. All update
-// before 14000; mixed builds fork at/after activation.
-// EXPIRY-IMMEDIATE (Xaver 2026-12-30): activation 13712,
-// expiry 16 blocks, rank slot 15s, takeover abolished,
-// outdated peer build kicked at handshake.
-pub const NO_ISOLATED_ACTIVATION_HEIGHT: u64 = 13712;
-pub const LIVE_EXPIRY_BLOCKS: u64 = 16;
-pub const EXPIRY_RANK_SLOT_SEC: f64 = 15.0;
-pub const MAX_MAZE_REFRESH: usize = 128;
+// IMMEDIATE-ON-INSTALL, HISTORICAL GATE 13712 (see node.py):
+// live height crossing 13712 now, not a future wait; gate only
+// so fresh-history import verifies pre-change blocks (<13712
+// exact old 300s rank/takeover/derived/commitment). >=13712
+// rank=floor((ts-parent_ts)/15) mod n (Xaver ~15s fallback):
+// sealable age45-59 is rank3 (target parent+50), dead rank3
+// burns only to parent+60, then +1 per 15s. Prep+relay can
+// cross a slot; sealed ts fixes rank. Future ts cap now+120
+// >=13712 bounds stamp-ahead to <=8
+// slots. Mixed builds fork/reject >=13712, all update now; a
+// block >=13712 sealed on old code before install rejects on
+// fresh-history import (snapshot joiners unaffected).
+pub const ISSUE6_ACTIVATION_HEIGHT: u64 = 13712;
+pub const ISSUE6_RANK_SLOT_SEC: f64 = 15.0;
 /// FAST-FAIL sign windows (see node.py): broadcast/host-unknown
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
-/// policy only; verify/rank unchanged.
+/// policy only; verify/rank (age//15 at seal ts) unchanged.
 pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 5;
 pub const SIGN_RELAY_WINDOW_SEC: u64 = 10;
 pub const SIGN_LOCAL_WINDOW_SEC: u64 = 10;
+pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
+// NO-ISOLATED-1 (see node.py): chain-carried liveness from
+// 13712. la/wp/mn transition-sealed before, exact from 13712;
+// maze_refresh sealed from 13712; expiry 16 (refresh cap
+// 128/block vs ~90 live; 16 keeps dead ~13min at 50s);
+// takeover abolished >=13712. Genesis/bootstrap unchanged
+// (verify inside GLOBAL-ELIGIBLE >=13320 branch only).
+pub const NO_ISOLATED_ACTIVATION_HEIGHT: u64 = 13712;
+pub const LIVE_EXPIRY_BLOCKS: u64 = 16;
+// MUTATION-IMMEDIATE: frozen epoch maze, epoch state starts at
+// the first move on new code; old miners V1 degraded
+// (wall_hit_solved adoption/replan). Mixed builds disagree.
+pub const MUTATION_ACTIVATION_HEIGHT: u64 = 0;
+pub const MUT_EPOCH_MOVES: u64 = 16;
+pub const MUT_P_OPEN_PPM: u64 = 20000;
+pub const MUT_P_CLOSE_PPM: u64 = 36000;
+pub const MUT_ENTROPY_LAG: u64 = 2;
+pub const MAX_MAZE_REFRESH: usize = 128;
 // REFRESH-STARVE-1 (node.py): refresh cache TTL is WALL-CLOCK from
-// receipt (2*BLOCK_TIME), not height; selection never evicts, only
-// a sealed/imported block evicts its proofs (evict_sealed_refresh).
+// receipt (~2 blocks), not height; selection never evicts, only a
+// sealed/imported block evicts its proofs (evict_sealed_refresh).
 pub const REFRESH_CACHE_TTL_SEC: f64 = 2.0 * BLOCK_TIME as f64;
-// Grace floor: la written pre-activation (or missing) counts as at
-// least activation-112, so dead drop by activation+16 while live
-// miners get the pre-activation window plus 16 blocks to refresh.
-pub fn live_effective_la(la: u64) -> u64 {
-    la.max(NO_ISOLATED_ACTIVATION_HEIGHT - (LIVE_EXPIRY_BLOCKS - 16))
+// CADENCE-1 (node.py): start producer prep this long before
+// tip+BLOCK_TIME so interval ~= BLOCK_TIME, not BLOCK_TIME+cycle.
+// Sealed ts/rank rules unchanged. Adaptive EMA lead at own seal
+// is capped [1, min(15, 0.4*BLOCK_TIME)] (produce_prep_lead).
+pub const PRODUCE_PREP_LEAD_SEC: f64 =
+    if BLOCK_TIME as f64 * 0.3 < 15.0 { BLOCK_TIME as f64 * 0.3 } else { 15.0 };
+/// Python int() for a proof field under `_refresh_mn`'s
+/// `int((proof or {}).get(k, 0) or 0)`: missing/falsy -> 0,
+/// bool true -> 1, float truncates, numeric string parses,
+/// non-empty array/object -> None (int() raises, mn = 0).
+fn refresh_field_int(v: Option<&Value>) -> Option<i64> {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Some(0),
+        Some(Value::Bool(true)) => Some(1),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() { Some(i) }
+            else if let Some(u) = n.as_u64() { i64::try_from(u).ok().or(Some(i64::MAX)) }
+            else if let Some(f) = n.as_f64() {
+                if f == 0.0 { Some(0) }
+                else if f.is_finite() { Some(f.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64) }
+                else { None }
+            } else { None }
+        }
+        Some(Value::String(st)) => {
+            if st.is_empty() { return Some(0); }
+            let t = st.trim();
+            let (sign, digits) = match t.strip_prefix('-') {
+                Some(d) => (-1i64, d),
+                None => (1i64, t.strip_prefix('+').unwrap_or(t)),
+            };
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit() || c == '_') {
+                return None;
+            }
+            digits.replace('_', "").parse::<i64>().ok().map(|v| sign * v)
+                .or(Some(if sign < 0 { i64::MIN } else { i64::MAX }))
+        }
+        Some(Value::Array(a)) if a.is_empty() => Some(0),
+        Some(Value::Object(o)) if o.is_empty() => Some(0),
+        Some(_) => None,
+    }
 }
+/// Composite refresh nonce (growthcount<<32)|move_nonce
+/// (node.py _refresh_mn, exact). Old miners restart move_nonce
+/// per maze version, so a plain move_nonce can never again
+/// exceed the sealed mn floor; growthcount is signed in both
+/// V1/V2 move auth and monotonic per maze, so the composite is
+/// the replay order. Legacy sealed mn (<2^32, plain nonce)
+/// compares below any growthcount>=1 composite. Candidate
+/// mn/mn_floor carry the composite; mixed builds fork.
+pub fn refresh_mn(proof: Option<&Value>) -> u64 {
+    let (Some(gc), Some(nonce)) = (
+        refresh_field_int(proof.and_then(|p| p.get("growthcount"))),
+        refresh_field_int(proof.and_then(|p| p.get("move_nonce"))),
+    ) else { return 0 };
+    if !(0..=0xFFFF_FFFF).contains(&gc) || !(0..=0xFFFF_FFFF).contains(&nonce) {
+        return 0;
+    }
+    ((gc as u64) << 32) | nonce as u64
+}
+// No grace floor; eff la = la. From 13712 la absent/0 drops
+// unless refreshed in that block or parent winner.
+pub fn live_effective_la(la: u64) -> u64 { la }
 /// Parent candidate live fields: maze_lower -> (la, wp, mn).
 pub fn candidate_live_fields(parent: &Value) -> std::collections::HashMap<String, (u64, String, u64)> {
     let mut out = std::collections::HashMap::new();
@@ -29132,18 +30244,27 @@ pub fn candidate_live_fields(parent: &Value) -> std::collections::HashMap<String
     }
     out
 }
-/// Valid maze_refresh proofs in a block: maze_lower -> (plain nonce, pub).
-/// Sig is the miner's existing signed-move signature; wp binding and
-/// monotonic plain nonce (vs candidate mn / mn_floor) make
-/// replay/hoarding bounded to one window. NO composite mn:
-/// plain-nonce parity with base sealed blocks.
-/// REFRESH-POISON-1 first-bind: when wp is unbound and bound is
-/// supplied, pub must equal maze_id or be in bound[maze] (pubs
-/// bound to the owner miner_id in the checker's miner row);
-/// an attacker key in neither is rejected where bound is known.
-/// bound None / maze absent = checker has no miner row, the sealed
-/// candidate wp + signed proof is the producer's binding
-/// assertion; wp immutable once bound.
+/// Python int(pr.get(k, 0)) in _valid_refresh_proofs: missing -> 0,
+/// null/garbage -> None (proof skipped), float truncates, numeric
+/// string parses, bool -> 0/1. No `or 0` here, unlike _refresh_mn.
+fn proof_int_field(v: Option<&Value>) -> Option<i64> {
+    match v {
+        None => Some(0),
+        Some(Value::Null) => None,
+        Some(Value::String(st)) if st.is_empty() => None,
+        other => refresh_field_int(other),
+    }
+}
+/// Valid maze_refresh proofs in a block: maze_lower -> (composite mn, pub).
+/// IMMEDIATE wp first-bind (see node.py): stock PC miners sign
+/// moves with the wallet key, maze_id is the separate maze pub.
+/// First-bind only for pub == maze_id or pub in bound[maze]
+/// (pubs bound to owner miner_id in checker's miner row);
+/// attacker key in neither rejected where bound is known.
+/// bound None / maze absent = checker has no miner row, sealed
+/// candidate wp + signed proof is producer's binding assertion;
+/// wp immutable once bound. Composite mn monotonic vs effective
+/// mn (parent-proof mn included) so replay never refreshes twice.
 pub fn valid_refresh_proofs(block: &Value,
     live: &std::collections::HashMap<String, (u64, String, u64)>,
     owners: &std::collections::HashMap<String, String>,
@@ -29157,16 +30278,25 @@ pub fn valid_refresh_proofs(block: &Value,
         let pubk = pr.get("pub").and_then(Value::as_str).unwrap_or("");
         let dir = pr.get("direction").and_then(Value::as_str).unwrap_or("");
         let sig = pr.get("signature").and_then(Value::as_str).unwrap_or("");
-        let nonce = pr.get("move_nonce").and_then(Value::as_u64).unwrap_or(0);
-        let gc = pr.get("growthcount").and_then(Value::as_u64).unwrap_or(0);
-        if mid.is_empty() || miner.is_empty() || pubk.is_empty() || sig.is_empty() || nonce == 0 { continue; }
+        // node.py: int(move_nonce)/int(growthcount), raise -> skip
+        // (null/string-garbage proof never validates); nonce<=0 skip.
+        let (Some(nonce_i), Some(gc_i)) = (
+            proof_int_field(pr.get("move_nonce")),
+            proof_int_field(pr.get("growthcount")),
+        ) else { continue };
+        if mid.is_empty() || miner.is_empty() || pubk.is_empty() || sig.is_empty() || nonce_i <= 0 { continue; }
+        let nonce = nonce_i as u64;
+        let gc = gc_i.max(0) as u64;
         let key = mid.to_ascii_lowercase();
         if out.contains_key(&key) { continue; }
         if let Some(owner) = owners.get(&key) {
             if miner != owner { continue; }
         }
-        let Some((_la, wp, mn)) = live.get(&key) else { continue };
-        if nonce <= *mn { continue; }
+        let (_la, wp, live_mn) = live.get(&key).cloned().unwrap_or((0, String::new(), 0));
+        // Composite vs sealed floor (node.py _valid_refresh_proofs):
+        // mn==0 (growthcount/nonce out of u32 range) never valid.
+        let mn = refresh_mn(Some(pr));
+        if mn == 0 || mn <= live_mn { continue; }
         if !wp.is_empty() {
             if !wp.eq_ignore_ascii_case(pubk) { continue; }
         } else if !pubk.eq_ignore_ascii_case(mid) {
@@ -29174,24 +30304,34 @@ pub fn valid_refresh_proofs(block: &Value,
                 if !bound_set.contains(&pubk.to_ascii_lowercase()) { continue; }
             }
         }
-        if !verify_pog_move_sig(pubk, miner, mid, gc, nonce, dir, sig) { continue; }
-        out.insert(key, (nonce, pubk.to_string()));
+        // Signed maze id may differ from candidate/row maze_id
+        // (stock miner signs its wallet pub); bound to maze_id or pub.
+        let signed_mid = pr.get("signed_maze_id").and_then(Value::as_str).unwrap_or(mid);
+        if !signed_mid.eq_ignore_ascii_case(mid) && !signed_mid.eq_ignore_ascii_case(pubk) {
+            continue;
+        }
+        // MUTATION-13800: V2 refresh proof binds mut_epoch, which
+        // must be the epoch of the signed move ((nonce-1)/16).
+        // node.py: mut_entropy_height defaults 0 when absent.
+        let sig_ok = match (pr.get("mut_epoch").and_then(Value::as_u64),
+                            pr.get("mut_entropy_height").and_then(Value::as_u64)) {
+            (Some(me), eh) => me == nonce.saturating_sub(1) / MUT_EPOCH_MOVES
+                && verify_pog_move_sig_v2(pubk, miner, signed_mid, gc, nonce, dir, me, eh.unwrap_or(0), sig),
+            (None, _) => verify_pog_move_sig(pubk, miner, signed_mid, gc, nonce, dir, sig),
+        };
+        if !sig_ok { continue; }
+        out.insert(key, (mn, pubk.to_string()));
     }
     out
 }
-/// Parent candidate la/wp/mn plus parent mn_floor and
-/// parent-block refresh proofs for mazes dropped from the
-/// parent candidate set (Python _effective_live_fields exact,
-/// plain mn): floor entry la defaults to parent id, a proof
-/// sealed in the parent becomes mn/wp floor (la at least
-/// parent id) so it cannot refresh twice. On a base-sealed
-/// parent (no mn_floor, proofs only for parent candidates)
-/// this is exactly candidate_live_fields, so historical
-/// >=13712 la/wp/mn verification is unchanged.
+/// Parent candidate la/wp/mn plus parent-block refresh proofs
+/// for dropped mazes (re-entry + replay floor). See node.py.
 pub fn effective_live_fields(parent: &Value,
     owners: &std::collections::HashMap<String, String>)
-    -> std::collections::HashMap<String, (u64, String, u64)> {
+    -> (std::collections::HashMap<String, (u64, String, u64)>,
+        std::collections::HashMap<String, (u64, String)>) {
     let mut live = candidate_live_fields(parent);
+    // MN-FLOOR (see node.py): dropped candidates' last sealed mn.
     if let Some(floor) = parent.get("lottery_draw").and_then(|l| l.get("mn_floor")).and_then(Value::as_object) {
         let pid0 = parent.get("id").and_then(Value::as_u64).unwrap_or(0);
         for (fk, fv) in floor {
@@ -29203,16 +30343,15 @@ pub fn effective_live_fields(parent: &Value,
     }
     let proofs = valid_refresh_proofs(parent, &live, owners, None);
     let pid = parent.get("id").and_then(Value::as_u64).unwrap_or(0);
-    for (k, (proof_nonce, pubk)) in &proofs {
+    for (k, (proof_mn, pubk)) in &proofs {
         let (la, wp, mn) = live.get(k).cloned().unwrap_or((0, String::new(), 0));
-        live.insert(k.clone(), (la.max(pid), if wp.is_empty() { pubk.clone() } else { wp }, mn.max(*proof_nonce)));
+        live.insert(k.clone(), (la.max(pid), if wp.is_empty() { pubk.clone() } else { wp }, mn.max(*proof_mn)));
     }
-    live
+    (live, proofs)
 }
 pub fn mn_floor_for(parent: &Value, current_cand_keys: &std::collections::HashSet<String>)
     -> std::collections::HashMap<String, u64> {
     // See node.py _mn_floor_for: deterministic, verify exact.
-    // Values are plain move nonces (base candidate mn parity).
     let mut out = std::collections::HashMap::new();
     let ld = parent.get("lottery_draw");
     let mut keep: std::collections::HashSet<String> = parent.get("maze_state")
@@ -29244,8 +30383,7 @@ pub fn mn_floor_for(parent: &Value, current_cand_keys: &std::collections::HashSe
     out
 }
 pub fn rank_slot_sec(height: u64) -> f64 {
-    if height >= NO_ISOLATED_ACTIVATION_HEIGHT { EXPIRY_RANK_SLOT_SEC }
-    else if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
+    if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
 }
 pub fn stale_takeover_threshold(height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_TAKEOVER_SEC }
@@ -29267,21 +30405,24 @@ pub fn future_parent_recovery_ok_m(height: u64, ts: f64, parent_ts: Option<f64>,
             && ts < pts)
 }
 pub fn next_block_time_for_tip(now: f64, tip_ts: f64) -> f64 {
+    // CADENCE-1 (node.py _next_block_time_for_tip): prep starts
+    // PRODUCE_PREP_LEAD_SEC before tip+BLOCK_TIME; stale/future
+    // tip seals now; never more than BLOCK_TIME ahead.
     if tip_ts <= 0.0 || now - tip_ts > 600.0 || tip_ts > now + FUTURE_PARENT_SKEW_SEC - SPACING_MIN {
         now
     } else {
-        (tip_ts + BLOCK_TIME as f64).max(now).min(now + BLOCK_TIME as f64)
+        (tip_ts + BLOCK_TIME as f64 - PRODUCE_PREP_LEAD_SEC).max(now).min(now + BLOCK_TIME as f64)
     }
 }
 pub fn clamp_next_block_time(now: f64, candidate: f64) -> f64 {
     candidate.max(now).min(now + BLOCK_TIME as f64)
 }
 pub fn stale_takeover_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
-    // Takeover abolished >=13712 (combined): rank wraps every
-    // 15s instead; winner_index == rank enforced in verify.
-    // <13712 exact old rule, historical takeover blocks import.
+    // Takeover abolished >=13712; <13712 exact old rule so
+    // historical takeover blocks still import (see node.py).
     if height >= NO_ISOLATED_ACTIVATION_HEIGHT { return false; }
-    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT && ts >= parent_ts + stale_takeover_threshold(height)
+    height >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+        && ts >= parent_ts + stale_takeover_threshold(height)
 }
 pub fn stale_takeover_ts_ok(height: u64, ts: f64, parent_ts: f64) -> bool {
     // ALL-CAUSES-3 + LOG5: peer chain 13530-13536 sealed hours after
@@ -29412,7 +30553,7 @@ pub fn eligible_commitment_live(cands: &[Value]) -> String {
     lines.sort();
     crate::crypto::sha256_hex(lines.join("\n").as_bytes())
 }
-pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMap<String, (String, i64)> {
+pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Value>) -> std::collections::HashMap<String, (String, i64)> {
     // GLOBAL-ELIGIBLE-2: chain-carried set, never local DB rows.
     let mut out: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
     if let Some(cands) = parent.get("lottery_draw").and_then(|l| l.get("candidates")).and_then(Value::as_array) {
@@ -29475,11 +30616,18 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
     }
     // NO-ISOLATED-1: parent refresh/winner activity + expiry.
     let parent_id = parent.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let live = candidate_live_fields(parent);
-    let refreshed = valid_refresh_proofs(parent, &live, &owners, None);
+    // IMMEDIATE expiry 16, eff la = la; current-block refresh
+    // keeps live candidates on first new-code block (see node.py).
+    let (live, parent_proofs) = effective_live_fields(parent, &owners);
+    let mut refreshed = parent_proofs;
+    if let Some(current) = current_block {
+        for (k, v) in valid_refresh_proofs(current, &live, &owners, None) {
+            refreshed.insert(k, v);
+        }
+    }
     let winner_mid = parent.get("maze_attestation").and_then(|a| a.get("maze_id"))
         .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-    if height > NO_ISOLATED_ACTIVATION_HEIGHT {
+    if height >= NO_ISOLATED_ACTIVATION_HEIGHT {
         out.retain(|k, _v| {
             if refreshed.contains_key(k) || *k == winner_mid { return true; }
             // New entry via parent maze_update (not a parent
@@ -29496,13 +30644,13 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
     if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT {
         for (k, mid) in &sealed_proof {
             if !out.contains_key(k) && !shrunk_out.contains(k)
-                && (height <= NO_ISOLATED_ACTIVATION_HEIGHT || refreshed.contains_key(k)) {
+                && (height < NO_ISOLATED_ACTIVATION_HEIGHT || refreshed.contains_key(k)) {
                 out.insert(k.clone(), (mid.clone(), MIN_MAZE_SIZE as i64 + 1));
             }
         }
     }
     if out.is_empty() {
-        if height > NO_ISOLATED_ACTIVATION_HEIGHT {
+        if height >= NO_ISOLATED_ACTIVATION_HEIGHT {
             // NO-ISOLATED-1: no resurrection of the dead set; the
             // parent winner (signed, therefore live at parent) is
             // the deterministic bootstrap candidate.
@@ -29530,22 +30678,22 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
     out
 }
 pub fn global_rank(ts: f64, parent_ts: f64, n: usize, height: u64) -> usize {
-    // RANK-WRAP-13758 (combined rank logic, plain-mn urgent):
-    // >=13712 floor((ts-parent_ts)/15) mod n, no rank cap at
-    // n-1 and no 240s takeover-threshold wait: a dead capped
-    // winner burns one 15s slot, then rank advances/wraps.
-    // Sealable age45-59 is rank3 (mod n). <13712 exact old
-    // formula (300s slot, 60s at 13700..13711, cap until the
-    // height's takeover threshold) for historical import.
+    // >=13712 floor((ts-parent_ts)/15) mod n (see node.py):
+    // sealable age45-59 rank3, dead burns to parent+60 only.
+    // <13712 exact old formula for historical import.
     if n <= 1 { return 0; }
-    if height >= NO_ISOLATED_ACTIVATION_HEIGHT {
+    if height >= ISSUE6_ACTIVATION_HEIGHT {
         if ts <= parent_ts { return 0; }
-        return (((ts - parent_ts) / EXPIRY_RANK_SLOT_SEC) as usize) % n;
+        return (((ts - parent_ts) / ISSUE6_RANK_SLOT_SEC) as usize) % n;
     }
     let slot = rank_slot_sec(height);
     if ts <= parent_ts + slot { return 0; }
     let raw = 1 + ((ts - parent_ts - slot) / slot) as usize;
-    if stale_takeover_ok(height, ts, parent_ts) { raw % n } else { raw.min(n - 1) }
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT
+        && ts >= parent_ts + stale_takeover_threshold(height) {
+        return raw % n;
+    }
+    raw.min(n - 1)
 }
 pub const BLOCK_FUTURE_SKEW: u64 = 600;
 pub const BLOCK_MAX_FORWARD_GAP: u64 = 30 * 24 * 3600;
@@ -32923,6 +34071,11 @@ fn value_as_u64(v: &Value) -> Option<u64> {
 /// to send is accepted by PC/web but is not the Python contract, and
 /// sending both would break the ESP first-`"maze"`-key scan.)
 fn build_maze_grid_json(state: &WsAppState, maze: &MazeRow) -> Value {
+    // MUTATION-13800: wire maze is the frozen epoch maze when epoch
+    // state exists (wall_hit_solved adoption path for old miners).
+    if let Some(md) = state.consensus.effective_maze_for_row(maze) {
+        return json!({ "open": md.open_list(), "size": md.size });
+    }
     let sz = maze.size.max(5) as usize;
     let dens = maze.walldensityppm.max(0) as u32;
     let turb = maze.turbulenceppm.max(0) as u32;
@@ -32936,6 +34089,13 @@ fn build_maze_grid_json(state: &WsAppState, maze: &MazeRow) -> Value {
             "size": md.size,
         }),
         Err(_) => Value::Null,
+    }
+}
+
+/// MUTATION-13800 additive mut_* fields on acks/init/state.
+fn insert_mut_ack_fields(state: &WsAppState, obj: &mut serde_json::Map<String, Value>, maze: &MazeRow) {
+    for (k, v) in state.consensus.mut_fields_for_row(maze) {
+        obj.insert(k, v);
     }
 }
 
@@ -32974,11 +34134,11 @@ fn insert_maze_wire_ack(
     let sz = maze.size.max(5) as usize;
     let dens = maze.walldensityppm.max(0) as u32;
     let turb = maze.turbulenceppm.max(0) as u32;
-    match state
-        .consensus
-        .maze_cache
-        .get_or_generate(&maze.seed, sz, dens, turb)
-    {
+    let md_res = match state.consensus.effective_maze_for_row(maze) {
+        Some(md) => Ok(md),
+        None => state.consensus.maze_cache.get_or_generate(&maze.seed, sz, dens, turb),
+    };
+    match md_res {
         Ok(md) => {
             let n = md.size;
             let mut planes: Vec<Value> = Vec::with_capacity(n);
@@ -33087,6 +34247,9 @@ fn maze_in_use_reply() -> Value {
 }
 
 fn build_maze_bits_b64(state: &WsAppState, maze: &MazeRow) -> Option<String> {
+    if let Some(md) = state.consensus.effective_maze_for_row(maze) {
+        return Some(md.pack_bits_base64());
+    }
     let sz = maze.size.max(5) as usize;
     let dens = maze.walldensityppm.max(0) as u32;
     let turb = maze.turbulenceppm.max(0) as u32;
@@ -33115,11 +34278,11 @@ fn encode_ctm_batch_ack_bin(state: &WsAppState, outcome: &BatchMoveOutcome) -> V
         let sz = r.size.max(5) as usize;
         let dens = r.walldensityppm.max(0) as u32;
         let turb = r.turbulenceppm.max(0) as u32;
-        state
+        state.consensus.effective_maze_for_row(r).or_else(|| state
             .consensus
             .maze_cache
             .get_or_generate(&r.seed, sz, dens, turb)
-            .ok()
+            .ok())
     } else {
         None
     };
@@ -33229,6 +34392,7 @@ fn build_maze_init_payload(
         // density_ppm/turb_ppm are what PC/ESP/web self-draw reads in
         // maze_init; without them density defaults to 500000.
         insert_maze_aliases(obj, maze);
+        insert_mut_ack_fields(state, obj, maze);
         obj.insert("max_path_length".to_string(), Value::from(1_000_000_000i64));
         obj.insert("step_interval".to_string(), Value::from(0.0));
         obj.insert("required_knowledge".to_string(), Value::from(10));
@@ -33267,6 +34431,7 @@ fn build_maze_state_payload(
         // walldensityppm/turbulenceppm/mazeroot are what PC/ESP
         // self-draw reads in maze_state.
         insert_maze_aliases(obj, maze);
+        insert_mut_ack_fields(state, obj, maze);
         insert_maze_wire(state, obj, maze, compact);
     }
     json!({
@@ -33637,10 +34802,14 @@ async fn handle_miner_ws(
                                         "new_movenonce": r.movenonce,
                                     },
                                 });
+                                if let Some(obj) = ack.as_object_mut() {
+                                    insert_mut_ack_fields(&state, obj, r);
+                                }
                                 if outcome.caught || outcome.shrink {
                                     if let Some(obj) = ack.as_object_mut() {
                                         insert_maze_wire_ack(&state, obj, r, ctm_compact);
                                         insert_maze_aliases(obj, r);
+                                        insert_mut_ack_fields(&state, obj, r);
                                         obj.insert(
                                             "start".to_string(),
                                             json!([r.posx, r.posy, r.posz]),
@@ -34278,6 +35447,11 @@ async fn handle_miner_ws(
                 );
             }
 
+            "miner_drawing" => {
+                // Python parity: logged only, eligibility unchanged.
+                // Missing handler returned Unknown message type,
+                // miner state-sync refused + reconnect loop (v3 m3).
+            }
             "draw_response" => {
                 send_val(
                     &out_tx,
@@ -34365,6 +35539,8 @@ async fn handle_miner_ws(
                     .or_else(|| val.get("movenonce"))
                     .or_else(|| val.get("nonce"))
                     .and_then(value_as_u64);
+                let mut_epoch = val.get("mut_epoch").and_then(value_as_u64);
+                let mut_entropy_height = val.get("mut_entropy_height").and_then(value_as_u64);
 
                 if mid.is_empty() || mzid.is_empty() {
                     send_val(
@@ -34398,7 +35574,7 @@ async fn handle_miner_ws(
                 let consensus = Arc::clone(&state.consensus);
                 let build_gossip = state.p2p.peer_count() > 0;
                 let res = tokio::task::spawn_blocking(move || {
-                    consensus.process_move_with_gossip(&mid, &mzid, &direction, &sig, move_nonce, build_gossip)
+                    consensus.process_move_with_gossip(&mid, &mzid, &direction, &sig, move_nonce, build_gossip, mut_epoch, mut_entropy_height)
                 })
                 .await;
 
@@ -34535,6 +35711,13 @@ async fn handle_miner_ws(
                                     }
                                 }
                             }
+                            if let Some(obj) = ack.as_object_mut() {
+                                if let Some(resp) = outcome.response.as_object() {
+                                    for (k, v) in resp.iter().filter(|(k, _)| k.starts_with("mut_")) {
+                                        obj.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
                             send_val(&out_tx, &ack);
                         } else if !outcome.accepted && resp_type == "error" {
                             let msg = outcome
@@ -34633,9 +35816,26 @@ async fn handle_miner_ws(
                                     }
                                 }
                             }
+                            if let Some(obj) = ack.as_object_mut() {
+                                if let Some(resp) = outcome.response.as_object() {
+                                    for (k, v) in resp.iter().filter(|(k, _)| k.starts_with("mut_")) {
+                                        obj.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
                             send_val(&out_tx, &ack);
                         } else {
-                            send_val(&out_tx, &outcome.response);
+                            // wall_hit etc: additive mut_* from epoch state
+                            let mut resp = outcome.response.clone();
+                            if let Ok(Some(cur_row)) = state.consensus.get_maze_hot_or_db(
+                                bound_miner_id.as_deref().unwrap_or(""),
+                                bound_maze_id.as_deref().unwrap_or(""),
+                            ) {
+                                if let Some(obj) = resp.as_object_mut() {
+                                    insert_mut_ack_fields(&state, obj, &cur_row);
+                                }
+                            }
+                            send_val(&out_tx, &resp);
                         }
                         if !flush_outbound(&mut ws_sink, &mut out_rx).await {
                             break;
@@ -34803,10 +36003,14 @@ async fn handle_miner_ws(
                                 "new_movenonce": r.movenonce,
                             },
                         });
+                        if let Some(obj) = ack.as_object_mut() {
+                            insert_mut_ack_fields(&state, obj, r);
+                        }
                         if outcome.caught || outcome.shrink {
                             if let Some(obj) = ack.as_object_mut() {
                                 insert_maze_wire_ack(&state, obj, r, ctm_compact);
                                 insert_maze_aliases(obj, r);
+                                insert_mut_ack_fields(&state, obj, r);
                                 obj.insert(
                                     "start".to_string(),
                                     json!([r.posx, r.posy, r.posz]),
@@ -34890,6 +36094,7 @@ async fn handle_miner_ws(
                                 obj.insert("growthcount".to_string(), json!(cur_row.growthcount));
                                 insert_maze_wire_ack(&state, obj, &cur_row, ctm_compact);
                                 insert_maze_aliases(obj, &cur_row);
+                                insert_mut_ack_fields(&state, obj, &cur_row);
                                 obj.insert(
                                     "start".to_string(),
                                     json!([cur_row.posx, cur_row.posy, cur_row.posz]),
@@ -36398,6 +37603,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         prod_consensus.note_producer_gate("no_hosted_miners");
                         continue;
                     }
+                    // CADENCE-1: produce cycle = prep start (this
+                    // tick, at/after next_block_time) to sealed;
+                    // waiting ticks return no candidate and the
+                    // start resets, so waits never enter the EMA
+                    // (node.py produce_block wrapper, ok only).
+                    let _cycle_t0 = std::time::Instant::now();
                     let peer_max = prod_p2p.peer_max_height();
                     let peer_count = prod_p2p.peer_count();
                     let pc = Arc::clone(&prod_consensus);
@@ -36485,10 +37696,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     // ISSUE6-4: relay winner gets 15s (host either
                     // has it connected and answers fast, or never);
                     // local hosted keeps 30s PQC/hash window.
-                    // URGENT-STALL13758 sign windows 5/10/10:
-                    // broadcast/host-unknown relay 5s, host-known
-                    // relay 10s, local hosted 10s (producer policy;
-                    // verify/rank unchanged).
                     let _sign_secs = if cand.block_id >= 13540 && _relay_sent && !_relay_host_known {
                         crate::types::SIGN_BROADCAST_WINDOW_SEC
                     } else if cand.block_id >= 13540 && _relay_sent {
@@ -36530,6 +37737,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }).await;
                     match finalized {
                         Ok(Ok(Some(sealed))) => {
+                            prod_consensus.note_produce_cycle(_cycle_t0.elapsed().as_secs_f64());
                             let new_h = prod_consensus.height();
                             prod_health.record_block();
                             prod_seed.invalidate_snapshot_cache();
