@@ -611,8 +611,17 @@ ISSUE6_TAKEOVER_SEC = 240
 # Candidate la/wp/mn, signed-move refresh sealed in maze_refresh,
 # expiry 128 blocks from activation 14000, takeover abolished from
 # activation (winner_index == rank). Weight/draw unchanged.
-NO_ISOLATED_ACTIVATION_HEIGHT = 14000
-LIVE_EXPIRY_BLOCKS = 128
+# EXPIRY-IMMEDIATE (Xaver 2026-12-30 16:39 SGT placeholder:
+# push expiry now, do not draw/count offline tickets, before
+# multi-node sealing fixes): activation 13712 (immediate on
+# install; live ~13702 at order), expiry 16 blocks, rank slot
+# 15s from activation, takeover abolished, outdated peer build
+# kicked at handshake (rejoin after update; miners unaffected).
+# Transition: la floor = activation, live refresh window
+# activation..activation+16, dead drop at activation+17.
+NO_ISOLATED_ACTIVATION_HEIGHT = 13712
+LIVE_EXPIRY_BLOCKS = 16
+EXPIRY_RANK_SLOT_SEC = 15
 MAX_MAZE_REFRESH = 128
 def _live_effective_la(la):
     return max(int(la or 0), NO_ISOLATED_ACTIVATION_HEIGHT - (LIVE_EXPIRY_BLOCKS - 16))
@@ -649,7 +658,7 @@ def _valid_refresh_proofs(block, live, owners):
         if owners.get(_k) and _miner != owners[_k]:
             continue
         _ent = live.get(_k)
-        if not _ent or not _ent[1] or _ent[1].lower() != _pub.lower() or _nonce <= _ent[2]:
+        if not _ent or (_ent[1] and _ent[1].lower() != _pub.lower()) or _nonce <= _ent[2]:
             continue
         _msg = canonical_json_bytes({"domain": "MCXPOGMOVEV1", "chainid": CHAIN_ID,
             "minerid": _miner, "mazeid": _mid, "mazeversion": _gc,
@@ -662,6 +671,8 @@ def _eligible_commitment_live(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}:{int(c.get('la',0) or 0)}:{str(c.get('wp','') or '').lower()}:{int(c.get('mn',0) or 0)}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _rank_slot_sec(height):
+    if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
+        return EXPIRY_RANK_SLOT_SEC
     return ISSUE6_RANK_SLOT_SEC if int(height) >= ISSUE6_ACTIVATION_HEIGHT else GLOBAL_RANK_SLOT_SEC
 def _stale_takeover_threshold(height):
     if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
@@ -1089,10 +1100,11 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "no-isolated-expiry-14000"
+BUILD_MARKER = "expiry-immediate-rank15"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
     "slowprep-cache-bootstrap-13604",
@@ -31499,7 +31511,7 @@ class PoSWConsensus:
                     logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
-            if (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
+            if block_id < NO_ISOLATED_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # R48-FIX5-1: resolve every candidate's miner once, then
                 # read the recent-winner window (last 20 blocks) a single
                 # time. _r48_recent maps miner_id -> height of its most
@@ -32274,7 +32286,7 @@ class PoSWConsensus:
                     _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
                     if int(_proof.get("move_nonce", 0) or 0) <= _pmn:
                         continue
-                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and (not _pwp or _pwp.lower() != str(_proof.get("pub", "")).lower()):
+                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and _pwp and _pwp.lower() != str(_proof.get("pub", "")).lower():
                         continue
                     _owner = _owners_map.get(_k) or str(_lrow.get("minerid", "") or "")
                     if _owner and str(_proof.get("miner_id", "")) != _owner:
@@ -32287,7 +32299,7 @@ class PoSWConsensus:
                     _proof = _refresh_cache.get(_k) or {}
                     _is_ref = _k in _refreshed_keys
                     _la = int(block_id) if (_is_ref or _mid == str(winner)) else (_pla if _pla else (NO_ISOLATED_ACTIVATION_HEIGHT if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else int(block_id)))
-                    _wp = _pwp or (str(_proof.get("pub", "") or "") if block_id < NO_ISOLATED_ACTIVATION_HEIGHT else "")
+                    _wp = _pwp or (str(_proof.get("pub", "") or "") if (_is_ref or block_id < NO_ISOLATED_ACTIVATION_HEIGHT) else "")
                     _mn = max(_pmn, int(_proof.get("move_nonce", 0) or 0)) if _is_ref else _pmn
                     _ld_cands.append({"maze_id": _mid, "size": int(_lrow.get("size", 0)), "weight": int(_lw), "la": int(_la), "wp": _wp, "mn": int(_mn)})
                 _ld_widx = None
@@ -33765,6 +33777,7 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         "p2p_port": P2P_PORT,
         "genesis_hash": _node_genesis_hash,
         "fork_id": FORK_ID,
+        "build_marker": BUILD_MARKER,
     }
     if not _node_genesis_hash:
         hello_dict["want_genesis"] = True
@@ -33799,6 +33812,11 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         return None
 
     if remote_hello.get("session_id") != session_id.hex():
+        return None
+    # EXPIRY-IMMEDIATE build gate: outdated peer nodes kicked
+    # (rejoin after update); miner connections unaffected.
+    if str(remote_hello.get("build_marker", "") or "") != BUILD_MARKER:
+        logger.warning(f"[P2P] Peer build gate: remote marker={remote_hello.get('build_marker')!r} != {BUILD_MARKER!r} - disconnecting outdated node")
         return None
 
     # Peer address for logging (must be before genesis check)
@@ -41256,8 +41274,8 @@ class MicroCoreNode:
                             if _pwp and _wp.lower() != _pwp.lower():
                                 logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp changed - rejecting")
                                 return False
-                            if not _pwp and _wp:
-                                logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp first-bind after activation - rejecting")
+                            if not _pwp and _wp and not (_proof and _wp.lower() == _proof[1].lower()):
+                                logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 candidate {_k} wp first-bind without valid proof - rejecting")
                                 return False
             _ld_rem = sorted(_ld_pos, key=lambda p: str(p[1].get("maze_id", "")))
             _ld_rem_w = sum(_w for _w, _ in _ld_rem)

@@ -4062,13 +4062,9 @@ impl ConsensusEngine {
                         if !pwp.is_empty() && !wp.eq_ignore_ascii_case(pwp) {
                             return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp changed"));
                         }
-                        if pwp.is_empty() && !wp.is_empty() {
-                            // First bind only with a valid proof in
-                            // this block (proof pub must match wp);
-                            // valid_proofs requires parent wp, so a
-                            // first-bind proof cannot validate here:
-                            // wp must have been bound pre-activation.
-                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp first-bind after activation"));
+                        if pwp.is_empty() && !wp.is_empty()
+                            && !proof.is_some_and(|x| wp.eq_ignore_ascii_case(&x.1)) {
+                            return Err(format!("block {block_id}: NO-ISOLATED-1 candidate {k} wp first-bind without valid proof"));
                         }
                     }
                 }
@@ -8682,7 +8678,7 @@ impl ConsensusEngine {
                 if nonce <= pmn { continue; }
                 let proof_pub = proof.get("pub").and_then(Value::as_str).unwrap_or("");
                 if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT
-                    && (pwp.is_empty() || !pwp.eq_ignore_ascii_case(proof_pub)) { continue; }
+                    && !pwp.is_empty() && !pwp.eq_ignore_ascii_case(proof_pub) { continue; }
                 // Owner must match resolved minerid.
                 if proof.get("miner_id").and_then(Value::as_str).unwrap_or("") != resolve_minerid(&c.maze_id) { continue; }
                 refreshed_keys.insert(k);
@@ -8704,7 +8700,7 @@ impl ConsensusEngine {
                 } else if pla == 0 {
                     if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT { NO_ISOLATED_ACTIVATION_HEIGHT } else { block_id }
                 } else { pla };
-                let wp = if !pwp.is_empty() { pwp } else if block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
+                let wp = if !pwp.is_empty() { pwp } else if is_refreshed || block_id < NO_ISOLATED_ACTIVATION_HEIGHT {
                     proof.and_then(|v| v.get("pub")).and_then(Value::as_str).map(|x| x.to_string())
                         .or_else(|| {
                             let mid = resolve_minerid(&c.maze_id);
@@ -19804,6 +19800,12 @@ where
     if remote_sid != session_id_hex {
         return Err("handshake session_id mismatch".to_string());
     }
+    // EXPIRY-IMMEDIATE build gate: outdated peer nodes kicked
+    // (rejoin after update); miner connections unaffected.
+    let remote_marker = remote_hello.get("build_marker").and_then(Value::as_str).unwrap_or("");
+    if remote_marker != crate::types::BUILD_MARKER {
+        return Err(format!("peer build gate: remote marker {remote_marker:?} != {:?} - disconnecting outdated node", crate::types::BUILD_MARKER));
+    }
 
     // 6. Verify genesis compatibility or learn genesis
     let remote_genesis = remote_hello
@@ -28527,14 +28529,15 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "no-isolated-expiry-14000";
+pub const BUILD_MARKER: &str = "expiry-immediate-rank15";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 18] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 19] = [
+    "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
     "slowprep-cache-bootstrap-13604",
@@ -28845,8 +28848,12 @@ pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
 // relay is immediate, so no producer-hosted preference remains.
 // Weight size^3-125, draw, open mining unchanged. All update
 // before 14000; mixed builds fork at/after activation.
-pub const NO_ISOLATED_ACTIVATION_HEIGHT: u64 = 14000;
-pub const LIVE_EXPIRY_BLOCKS: u64 = 128;
+// EXPIRY-IMMEDIATE (Xaver 2026-12-30): activation 13712,
+// expiry 16 blocks, rank slot 15s, takeover abolished,
+// outdated peer build kicked at handshake.
+pub const NO_ISOLATED_ACTIVATION_HEIGHT: u64 = 13712;
+pub const LIVE_EXPIRY_BLOCKS: u64 = 16;
+pub const EXPIRY_RANK_SLOT_SEC: f64 = 15.0;
 pub const MAX_MAZE_REFRESH: usize = 128;
 // Grace floor: la written pre-activation (or missing) counts as at
 // least activation-112, so dead drop by activation+16 while live
@@ -28893,14 +28900,15 @@ pub fn valid_refresh_proofs(block: &Value,
             if miner != owner { continue; }
         }
         let Some((_la, wp, mn)) = live.get(&key) else { continue };
-        if wp.is_empty() || !wp.eq_ignore_ascii_case(pubk) || nonce <= *mn { continue; }
+        if (!wp.is_empty() && !wp.eq_ignore_ascii_case(pubk)) || nonce <= *mn { continue; }
         if !verify_pog_move_sig(pubk, miner, mid, gc, nonce, dir, sig) { continue; }
         out.insert(key, (nonce, pubk.to_string()));
     }
     out
 }
 pub fn rank_slot_sec(height: u64) -> f64 {
-    if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
+    if height >= NO_ISOLATED_ACTIVATION_HEIGHT { EXPIRY_RANK_SLOT_SEC }
+    else if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
 }
 pub fn stale_takeover_threshold(height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_TAKEOVER_SEC }
