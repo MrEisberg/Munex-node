@@ -601,7 +601,17 @@ STALE_TAKEOVER_SEC = 3600
 # 13530..13539 keep 3600 exact. All update, mixed fork.
 SIGNING_TAKEOVER_ACTIVATION_HEIGHT = 13540
 SIGNING_TAKEOVER_SEC = 900
+# ISSUE6 (see node.rs): consensus timing, activation 13700:
+# rank slot 300->60s, takeover parent+900 -> parent+240.
+# Before activation exact old timing. All update before 13700.
+ISSUE6_ACTIVATION_HEIGHT = 13700
+ISSUE6_RANK_SLOT_SEC = 60
+ISSUE6_TAKEOVER_SEC = 240
+def _rank_slot_sec(height):
+    return ISSUE6_RANK_SLOT_SEC if int(height) >= ISSUE6_ACTIVATION_HEIGHT else GLOBAL_RANK_SLOT_SEC
 def _stale_takeover_threshold(height):
+    if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
+        return ISSUE6_TAKEOVER_SEC
     return SIGNING_TAKEOVER_SEC if int(height) >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT else STALE_TAKEOVER_SEC
 # HEIGHT13539-FUTURE-PARENT (consensus, coordinated activation
 # height>=13540, all update, mixed builds fork): tip 13539 gate
@@ -667,10 +677,13 @@ def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _global_rank(ts, parent_ts, n, height=0):
-    if n <= 1 or ts <= parent_ts + GLOBAL_RANK_SLOT_SEC:
+    _slot = _rank_slot_sec(height)
+    if n <= 1 or ts <= parent_ts + _slot:
         return 0
-    _raw = 1 + int((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) // GLOBAL_RANK_SLOT_SEC)
-    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + STALE_TAKEOVER_SEC:
+    _raw = 1 + int((ts - parent_ts - _slot) // _slot)
+    # ISSUE6: wrap at the height's takeover threshold (was
+    # hardcoded 3600 in Python vs 900 in Rust - divergence).
+    if height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + _stale_takeover_threshold(height):
         return _raw % n
     return min(n - 1, _raw)
 def _stale_takeover_ok(height, ts, parent_ts):
@@ -1004,10 +1017,12 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "slowprep-cache-bootstrap-13604"
+BUILD_MARKER = "issue6-winner-signing-takeover-13700"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "slowprep-cache-bootstrap-13604",
+    "import13595-chainprior-catch",
     "final-takeover-marker-13530",
     "all-causes-union-swap-takeover-13530-13600",
     "leftovers-preserve25-transition13600-13530",
@@ -27541,6 +27556,38 @@ class PoSWConsensus:
                 _row["knowledge"] = _u["knowledge"]
             if "miner_id" in _u and _u["miner_id"]:
                 _row["minerid"] = _u["miner_id"]
+        # ISSUE6-3: carry parent maze_state entries for lottery
+        # candidates forward (see node.rs). Dropping them each
+        # block lost chain-carried minerid for 127/436 candidates.
+        try:
+            _parent = await self.block_repo.get_latest()
+        except Exception:
+            _parent = None
+        if isinstance(_parent, dict):
+            _cand_ids = {str(_c.get("maze_id", "")).lower()
+                         for _c in ((_parent.get("lottery_draw") or {}).get("candidates") or [])
+                         if isinstance(_c, dict)}
+            for _e in (_parent.get("maze_state") or []):
+                if not isinstance(_e, dict):
+                    continue
+                _mid = str(_e.get("maze_id") or "")
+                if not _mid or _mid.lower() not in _cand_ids:
+                    continue
+                if _mid in by_id:
+                    if not by_id[_mid].get("minerid") and _e.get("minerid"):
+                        by_id[_mid]["minerid"] = str(_e.get("minerid"))
+                    continue
+                by_id[_mid] = {
+                    "maze_id": _mid,
+                    "minerid": str(_e.get("minerid") or ""),
+                    "size": MIN_MAZE_SIZE,
+                    "walldensityppm": int(_e.get("walldensityppm") or 0),
+                    "seed": str(_e.get("seed") or ""),
+                    "goalx": int(_e.get("goalx") or 0),
+                    "goaly": int(_e.get("goaly") or 0),
+                    "goalz": int(_e.get("goalz") or 0),
+                }
+                order.append(_mid)
         return [by_id[_m] for _m in order]
 
     async def _ancestor_timestamps(self, block_id: int) -> list:
@@ -28580,11 +28627,11 @@ class PoSWConsensus:
         self._heal_reset_if_moved(block_id)
         self._heal_failures += 1
         if miner_id:
-            self._heal_cooldown[str(miner_id)] = time.monotonic() + 180.0
+            self._heal_cooldown[str(miner_id)] = time.monotonic() + 60.0  # ISSUE6: was 180
         logger.warning(
             f"[AUTO-HEAL] block {block_id} failure "
             f"#{self._heal_failures} ({reason})"
-            + (f" winner {str(miner_id)[:16]} cooldown 180s" if miner_id else ""))
+            + (f" winner {str(miner_id)[:16]} cooldown 60s" if miner_id else ""))
 
     def _heal_filter_candidates(self, block_id, rows):
         now = time.monotonic()
@@ -31038,6 +31085,21 @@ class PoSWConsensus:
                                 if str(_e.get("maze_id", "")).lower() == _k and _e.get("minerid"):
                                     _row["minerid"] = str(_e.get("minerid"))
                                     break
+                        if not _row.get("minerid"):
+                            # ISSUE6-1: parent maze_updates owner,
+                            # then connected miner whose signing
+                            # pub == maze_id (hosted here).
+                            for _u in ((latest or {}).get("maze_updates") or []):
+                                if str(_u.get("maze_id", "")).lower() == _k and _u.get("miner_id"):
+                                    _row["minerid"] = str(_u.get("miner_id"))
+                                    break
+                        if not _row.get("minerid"):
+                            for _cmid in list(self.node.miner_websockets.keys()):
+                                _cmrow = await self.miner_repo.get(_cmid)
+                                _csign = str((_cmrow or {}).get("block_signing_pub") or (_cmrow or {}).get("pub") or "")
+                                if _csign.lower() == _k:
+                                    _row["minerid"] = str(_cmid)
+                                    break
                         _rows.append(_row)
                     candidate_rows = _rows
             self._produce_stage = "candidates"
@@ -31325,11 +31387,12 @@ class PoSWConsensus:
                 # and broadcast MSG_SIGN_REQ to all peers; only the
                 # host can return the winner signature. Verify
                 # unchanged, no takeover.
-                if winner_miner_id and (now - prev_ts) > 180:
+                if winner_miner_id:
+                    # ISSUE6-2: relay immediately, was parent+180.
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
-                    self._set_gate(f"winner_unhosted_rank{rank}_age{int(now-prev_ts)}_relay_in{max(0,int(180-(now-prev_ts)))}_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}")
+                    self._set_gate(f"winner_no_minerid_rank{rank}_age{int(now-prev_ts)}_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}")
                     logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
                     self.node._next_block_time = time.time() + 5.0
                     return False

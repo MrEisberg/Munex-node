@@ -3153,15 +3153,16 @@ impl ConsensusEngine {
         *self.next_block_time.write() = unix_now_f64();
         self.note_producer_gate("watchdog_heal");
     }
-    /// ALL-CAUSES-2 failure exclusion cooldown (180s, mirrors
-    /// Python _heal_cooldown): a miner that timed out / was
+    /// ALL-CAUSES-2 failure exclusion cooldown (ISSUE6: 60s,
+    /// was 180s = half a rank slot; mirrors Python
+    /// _heal_cooldown): a miner that timed out / was
     /// unreachable / failed finalize is skipped by takeover+swap
     /// selection until expiry, next candidate tried instead.
     pub fn note_takeover_failure(&self, miner_id: &str) {
         let now = unix_now_f64();
         let mut cd = self.takeover_cooldown.lock();
         cd.retain(|_, until| *until > now);
-        cd.insert(miner_id.to_string(), now + 180.0);
+        cd.insert(miner_id.to_string(), now + 60.0);
     }
     fn takeover_cooldown_left(&self, miner_id: &str, now: f64) -> f64 {
         self.takeover_cooldown.lock().get(miner_id).copied().unwrap_or(0.0) - now
@@ -7388,7 +7389,10 @@ impl ConsensusEngine {
             *self.next_block_time.write() = now;
         }
         if now < self.next_block_time() {
-            self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s_last_{}", self.next_block_time() - now, now - parent_ts0, self.producer_gate()));
+            let prev_gate = self.producer_gate();
+            let prev_gate = prev_gate.split("_last_").next().unwrap_or("ok");
+            let prev_gate = if prev_gate.starts_with("waiting_next_block_time_") { "ok" } else { prev_gate };
+            self.note_producer_gate(&format!("waiting_next_block_time_{block_id}_wait{:.0}s_parent_age{:.0}s_last_{prev_gate}", self.next_block_time() - now, now - parent_ts0));
             return Ok(None);
         }
         if self.import_in_flight() && !stale_timeout {
@@ -7683,6 +7687,69 @@ impl ConsensusEngine {
         let mut rank = if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT { global_rank(stamped_ts, parent_ts, order.len(), block_id) } else { 0 };
         let mut winner_index = rank;
         let mut winner_cand = order[rank].clone();
+        // ISSUE6-1: candidate -> minerid resolution from EVERY
+        // source, built once. Live: 127/436 candidates had no
+        // maze_state minerid (entry dropped when not attested /
+        // no local row), so a drawn winner could not be relayed
+        // or hosted-matched and burned a whole 300s rank slot.
+        // Sources, weakest first: parent maze_state, parent
+        // maze_updates, DB maze rows, DB miner signing pub ==
+        // maze_id, connected miner->maze map, local candidate
+        // rows. Producer policy only; verify unchanged.
+        let cand_minerids: HashMap<String, String> = {
+            let mut m: HashMap<String, String> = HashMap::new();
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+                if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
+                    for e in ms {
+                        let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        let owner = e.get("minerid").and_then(Value::as_str).unwrap_or("");
+                        if !mid.is_empty() && !owner.is_empty() {
+                            m.insert(mid.to_ascii_lowercase(), owner.to_string());
+                        }
+                    }
+                }
+                if let Some(upds) = parent.get("maze_updates").and_then(Value::as_array) {
+                    for u in upds {
+                        let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        let owner = u.get("miner_id").and_then(Value::as_str).unwrap_or("");
+                        if !mid.is_empty() && !owner.is_empty() {
+                            m.insert(mid.to_ascii_lowercase(), owner.to_string());
+                        }
+                    }
+                }
+            }
+            for r in self.db.get_all_mazes().unwrap_or_default() {
+                if !r.minerid.is_empty() {
+                    m.insert(r.maze_id.to_ascii_lowercase(), r.minerid.clone());
+                }
+            }
+            for mn in self.db.get_all_miners().unwrap_or_default() {
+                let pubk = mn.effective_block_signing_pub();
+                if !pubk.is_empty() {
+                    m.entry(pubk.to_ascii_lowercase()).or_insert_with(|| mn.miner_id.clone());
+                }
+            }
+            for (miner_id, maze_id) in active_miner_mazes {
+                if !maze_id.is_empty() {
+                    m.insert(maze_id.to_ascii_lowercase(), miner_id.clone());
+                }
+            }
+            for (maze_id, r) in &rows_by_maze {
+                if !r.minerid.is_empty() {
+                    m.insert(maze_id.to_ascii_lowercase(), r.minerid.clone());
+                }
+            }
+            let _missing = candidates.iter()
+                .filter(|c| !m.contains_key(&c.maze_id.to_ascii_lowercase())).count();
+            if _missing > 0 && self.prep_log_once.lock()
+                .insert(format!("issue6-missing:{block_id}")) {
+                warn!("[ISSUE6-1] block {block_id}: {_missing}/{} candidates still no minerid after all-source resolution", candidates.len());
+            }
+            m
+        };
+        let resolve_minerid = |maze_id: &str| -> String {
+            cand_minerids.get(&maze_id.to_ascii_lowercase()).cloned().unwrap_or_default()
+        };
         // ALL-CAUSES-1/2 takeover+swap (see node.py): validated
         // selection, next candidate on failure, hosted-dead
         // trigger, transition swap construction <13600.
@@ -7690,13 +7757,7 @@ impl ConsensusEngine {
             let ac_stale = block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT
                 && now - parent_ts0 > crate::types::stale_takeover_threshold(block_id)
                 && stamped_ts >= parent_ts + crate::types::stale_takeover_threshold(block_id);
-            let winner_minerid0 = rows_by_maze.get(&winner_cand.maze_id).map(|r| r.minerid.clone())
-                .or_else(|| self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
-                    .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
-                        .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
-                            .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
-                        .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string()))))
-                .unwrap_or_default();
+            let winner_minerid0 = resolve_minerid(&winner_cand.maze_id);
             let mut winner_dead = false;
             if ac_stale {
                 if active_miner_ids.contains(&winner_minerid0) {
@@ -7719,7 +7780,7 @@ impl ConsensusEngine {
                 let mut _offs: Vec<usize> = (1..=order.len()).collect();
                 _offs.sort_by_key(|off| {
                     let cand = &order[(rank + off) % order.len()];
-                    let mid = rows_by_maze.get(&cand.maze_id).map(|r| r.minerid.clone()).unwrap_or_default();
+                    let mid = resolve_minerid(&cand.maze_id);
                     let hosted = active_miner_ids.contains(&mid)
                         && active_miner_mazes.get(&mid).map(|m| m.eq_ignore_ascii_case(&cand.maze_id)).unwrap_or(false);
                     if hosted { 0 } else { 1 }
@@ -7728,13 +7789,7 @@ impl ConsensusEngine {
                     let idx = (rank + off) % order.len();
                     let cand = order[idx].clone();
                     if cand.maze_id.eq_ignore_ascii_case(&winner_cand.maze_id) { continue; }
-                    let cand_minerid = rows_by_maze.get(&cand.maze_id).map(|r| r.minerid.clone())
-                        .or_else(|| self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
-                            .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
-                                .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
-                                    .map(|m| m.eq_ignore_ascii_case(&cand.maze_id)).unwrap_or(false)))
-                                .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string()))))
-                        .unwrap_or_default();
+                    let cand_minerid = resolve_minerid(&cand.maze_id);
                     match self.ac_validate(&cand.maze_id, &cand_minerid, cand.size, active_miner_ids, active_miner_mazes, now) {
                         Ok(live) => {
                             rows_by_maze.insert(cand.maze_id.clone(), live);
@@ -7795,7 +7850,7 @@ impl ConsensusEngine {
         // 30s (rank slot / cooldown expiry / takeover threshold
         // rechecked next round), gate names the wait.
         if block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT {
-            let _cd_mid = rows_by_maze.get(&winner_cand.maze_id).map(|r| r.minerid.clone()).unwrap_or_default();
+            let _cd_mid = resolve_minerid(&winner_cand.maze_id);
             let _cd_left = if _cd_mid.is_empty() { 0.0 } else { self.takeover_cooldown_left(&_cd_mid, now) };
             let _tk_left = (parent_ts0 + crate::types::stale_takeover_threshold(block_id)) - now;
             if _cd_left > 0.0 && _tk_left > 0.0 && winner_index == rank {
@@ -7831,11 +7886,8 @@ impl ConsensusEngine {
         let winner_minerid: String = match rows_by_maze.get(&winner_cand.maze_id) {
             Some(r) => r.minerid.clone(),
             None => {
-                let mid = self.db.get_block_by_id(block_id.saturating_sub(1)).ok().flatten()
-                    .and_then(|parent| parent.get("maze_state").and_then(Value::as_array)
-                        .and_then(|a| a.iter().find(|e| e.get("maze_id").and_then(Value::as_str)
-                            .map(|m| m.eq_ignore_ascii_case(&winner_cand.maze_id)).unwrap_or(false)))
-                        .and_then(|e| e.get("minerid").and_then(Value::as_str).map(|v| v.to_string())));
+                let _resolved = resolve_minerid(&winner_cand.maze_id);
+                let mid = if _resolved.is_empty() { None } else { Some(_resolved) };
                 match mid {
                     Some(mid) if !mid.is_empty() => {
                         warn!("[STALE-TIP-FIX4] draw winner {} rank {rank} no local maze row, minerid from parent maze_state - preparing sign relay (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
@@ -7856,13 +7908,12 @@ impl ConsensusEngine {
         // Foreign sign relay is producer policy, verify still
         // requires winner signature: relay at parent age >180s
         // (bounded by 30s sign window + 180s failure cooldown).
-        if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) && now - parent_ts0 <= 180.0 {
-            let _tk_in = (parent_ts0 + crate::types::stale_takeover_threshold(block_id) - now).max(0.0);
-            warn!("[GLOBAL-ELIGIBLE-1] draw winner {} rank {rank} not hosted here - deferring, relay_in={:.0}s takeover_in={_tk_in:.0}s (prep_ms={} cached={_draw_cached} candidates={})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], (180.0 - (now - parent_ts0)).max(0.0), _prep_t0.elapsed().as_millis(), candidates.len());
-            self.note_producer_gate(&format!("winner_unhosted_rank{rank}_parent_age{:.0}s_relay_in{:.0}s_takeover_in{_tk_in:.0}s", now - parent_ts0, (180.0 - (now - parent_ts0)).max(0.0)));
-            *self.next_block_time.write() = now + 5.0;
-            return Ok(None);
-        }
+        // ISSUE6-2: relay immediately (was parent+180). Winner
+        // is not hosted here; relay is the only signing path and
+        // delaying it is pure stall. Producer policy, winner
+        // signature still required by verify. Bounded by sign
+        // window + 60s failure cooldown; rank/takeover timing
+        // is the consensus part (activation 13700).
         if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT && !active_miner_ids.contains(&winner_minerid) {
             warn!("[SLOWPREP-RELAY] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing foreign sign relay (prep_ms={} cached={_draw_cached})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, _prep_t0.elapsed().as_millis());
             self.note_producer_gate(&format!("foreign_relay_rank{rank}_parent_age{:.0}s", now - parent_ts0));
@@ -8220,6 +8271,35 @@ impl ConsensusEngine {
             }
             for r in rows_by_maze.values() {
                 by_id.insert(r.maze_id.clone(), r.maze_state_entry());
+            }
+            // ISSUE6-3: carry parent maze_state entries for every
+            // candidate forward. Dropping non-attested/no-row
+            // candidate entries each block is how 127/436 lost
+            // their chain-carried minerid. Pending updates below
+            // override; resolved minerid enriches empty owners.
+            if let Ok(Some(parent)) = self.db.get_block_by_id(block_id.saturating_sub(1)) {
+                if let Some(ms) = parent.get("maze_state").and_then(Value::as_array) {
+                    let cand_ids: HashSet<String> = candidates.iter()
+                        .map(|c| c.maze_id.to_ascii_lowercase()).collect();
+                    for e in ms {
+                        let mid = e.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        if mid.is_empty() || !cand_ids.contains(&mid.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        by_id.entry(mid.to_string()).or_insert_with(|| e.clone());
+                    }
+                }
+            }
+            for (mid, entry) in by_id.iter_mut() {
+                let owner = entry.get("minerid").and_then(Value::as_str).unwrap_or("");
+                if owner.is_empty() {
+                    let resolved = resolve_minerid(mid);
+                    if !resolved.is_empty() {
+                        if let Some(o) = entry.as_object_mut() {
+                            o.insert("minerid".into(), json!(resolved));
+                        }
+                    }
+                }
             }
             for u in &pending_updates {
                 let mid = if !u.maze_id.is_empty() { u.maze_id.clone() } else { u.miner_id.clone() };
@@ -28061,14 +28141,16 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "slowprep-cache-bootstrap-13604";
+pub const BUILD_MARKER: &str = "issue6-winner-signing-takeover-13700";
 /// SNAP-HIST-13539: build markers whose producer sealed hash-bound
 /// build/build_marker into blocks that pre-denylist DB inserts then
 /// DROPPED (whitelist proof). Those legacy rows serve mutated and
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 14] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 16] = [
+    "slowprep-cache-bootstrap-13604",
+    "import13595-chainprior-catch",
     "final-takeover-marker-13530",
     "all-causes-union-swap-takeover-13530-13600",
     "leftovers-preserve25-transition13600-13530",
@@ -28341,8 +28423,24 @@ pub const STALE_TAKEOVER_SEC: f64 = 3600.0;
 // 3600 exact. All update, mixed builds fork on takeover blocks.
 pub const SIGNING_TAKEOVER_ACTIVATION_HEIGHT: u64 = 13540;
 pub const SIGNING_TAKEOVER_SEC: f64 = 900.0;
+// ISSUE6 (Johnny, heights 13612-13621 avg 358s, takeover rank3
+// at parent+903/900/1164): rank slot 300s + takeover 900s means
+// three dead/unhosted/missing-minerid winners burn 15min before
+// a hosted takeover is even legal. Consensus timing change,
+// activation-gated: from 13700 rank slot 60s and takeover at
+// parent+240s (rank4). Before 13700: 300/900 exact, no change.
+// All update before 13700; mixed builds fork on rank/takeover
+// blocks at/after activation. Winner still in exact derived
+// set, signature/attestation unchanged.
+pub const ISSUE6_ACTIVATION_HEIGHT: u64 = 13700;
+pub const ISSUE6_RANK_SLOT_SEC: f64 = 60.0;
+pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
+pub fn rank_slot_sec(height: u64) -> f64 {
+    if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_RANK_SLOT_SEC } else { GLOBAL_RANK_SLOT_SEC }
+}
 pub fn stale_takeover_threshold(height: u64) -> f64 {
-    if height >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT { SIGNING_TAKEOVER_SEC } else { STALE_TAKEOVER_SEC }
+    if height >= ISSUE6_ACTIVATION_HEIGHT { ISSUE6_TAKEOVER_SEC }
+    else if height >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT { SIGNING_TAKEOVER_SEC } else { STALE_TAKEOVER_SEC }
 }
 // HEIGHT13539-FUTURE-PARENT (see node.py): activation >=13540,
 // parent_ts > now+555 (spacing minimum beyond now+600 skew) only,
@@ -28575,8 +28673,9 @@ pub fn derived_eligible(parent: &Value, height: u64) -> std::collections::HashMa
     out
 }
 pub fn global_rank(ts: f64, parent_ts: f64, n: usize, height: u64) -> usize {
-    if n <= 1 || ts <= parent_ts + GLOBAL_RANK_SLOT_SEC { return 0; }
-    let raw = 1 + ((ts - parent_ts - GLOBAL_RANK_SLOT_SEC) / GLOBAL_RANK_SLOT_SEC) as usize;
+    let slot = rank_slot_sec(height);
+    if n <= 1 || ts <= parent_ts + slot { return 0; }
+    let raw = 1 + ((ts - parent_ts - slot) / slot) as usize;
     if stale_takeover_ok(height, ts, parent_ts) { raw % n } else { raw.min(n - 1) }
 }
 pub const BLOCK_FUTURE_SKEW: u64 = 600;
@@ -35455,6 +35554,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let rx = prod_hub.register_sign_waiter(&cand.winner_miner_id);
+                    let mut _relay_sent = false;
                     let mut sent = prod_hub.send_json_to_miner(
                         &cand.winner_miner_id,
                         &json!({
@@ -35478,6 +35578,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             "height": cand.block_id,
                         })).unwrap_or_default();
                         sent = prod_p2p.send_foreign_sign_req(&cand.winner_miner_id, payload);
+                        _relay_sent = sent;
                         if sent {
                             warn!("[STALE-TIP-FIX2] relayed sign request block #{} winner={} to foreign host", cand.block_id, cand.winner_miner_id);
                         }
@@ -35505,7 +35606,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     // Log my90tezt: 38 timeouts at 5s; miner must
                     // canonical-hash a 276-candidate block + PQC-sign
                     // while mining. 5s (candidate13540) starved it.
-                    let _sign_secs = if cand.block_id >= 13540 { 30 } else { 5 };
+                    // ISSUE6-4: relay winner gets 15s (host either
+                    // has it connected and answers fast, or never);
+                    // local hosted keeps 30s PQC/hash window.
+                    let _sign_secs = if cand.block_id >= 13540 && _relay_sent { 15 }
+                        else if cand.block_id >= 13540 { 30 } else { 5 };
                     let _sign_t0 = std::time::Instant::now();
                     let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
                     let signed_block = match signed_msg {
