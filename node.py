@@ -623,6 +623,26 @@ NO_ISOLATED_ACTIVATION_HEIGHT = 13712
 LIVE_EXPIRY_BLOCKS = 16
 EXPIRY_RANK_SLOT_SEC = 15
 MAX_MAZE_REFRESH = 128
+# URGENT-STALL13758 sign fail-fast (ported from combined-14000):
+# broadcast/host-unknown relay 5s, host-known relay 10s, local
+# hosted 10s. Producer policy only; verify/rank unchanged. (Base
+# was a flat 5s for every candidate.)
+SIGN_BROADCAST_WINDOW_SEC = 5
+SIGN_RELAY_WINDOW_SEC = 10
+SIGN_LOCAL_WINDOW_SEC = 10
+# REFRESH-STARVE-1 (ported from combined-14000): refresh cache
+# TTL is WALL-CLOCK from receipt (~2 blocks), not height.
+# Selection no longer evicts; only a sealed block evicts its
+# proofs (see _evict_sealed_refresh), so a failed signing/reprep
+# round re-selects the same proofs. A hoarded proof still cannot
+# drip-feed la after death: it expires REFRESH_CACHE_TTL_SEC
+# after receipt and mn_floor blocks replay.
+REFRESH_CACHE_TTL_SEC = 2 * BLOCK_TIME
+# RANK-WRAP-13712 (ported from combined-14000): signing-failure
+# heal cooldown post-gate is 10s (< one 15s rank slot, was 60s =
+# 4 slots), so a live winner that failed once is eligible again
+# by its next rank cycle. Producer policy only; <13712 keeps 60s.
+HEAL_COOLDOWN_POST_GATE_SEC = 10.0
 def _live_effective_la(la):
     return max(int(la or 0), NO_ISOLATED_ACTIVATION_HEIGHT - (LIVE_EXPIRY_BLOCKS - 16))
 def _candidate_live_fields(parent):
@@ -666,6 +686,85 @@ def _valid_refresh_proofs(block, live, owners):
         if not verify_signature_bytes(_pub, _msg, _sig):
             continue
         out[_k] = (_nonce, _pub)
+    return out
+def _effective_live_fields(parent, owners=None):
+    """Parent candidate la/wp/mn plus parent mn_floor and
+    parent-block refresh proofs for mazes dropped from the
+    parent candidate set: a dropped candidate's last sealed mn
+    stays its replay floor, and a proof sealed in the parent
+    becomes its mn/wp floor so it cannot refresh twice.
+    URGENT-STALL13758: mn is the PLAIN move_nonce exactly as
+    base expiry-immediate sealed it. The combined-14000
+    composite (growthcount<<32)|move_nonce is deliberately NOT
+    ported: verify would expect composite mn and reject every
+    already-sealed >=13712 block carrying plain mn (and any
+    refresh proof in it). On a base-sealed parent (no mn_floor,
+    refresh proofs only for parent candidates) this returns
+    exactly _candidate_live_fields(parent), so historical
+    >=13712 verification is unchanged. Returns (live, proofs)."""
+    live = _candidate_live_fields(parent)
+    # MN-FLOOR: dropped candidates' last sealed mn, chain-carried
+    # in parent lottery_draw.mn_floor. Without it a cached proof
+    # replayed after expiry drop (mn floor vanished with the
+    # candidate) and resurrected the dead maze every expiry+1
+    # blocks (combined closed test: dead la 25->43->61).
+    if isinstance(parent, dict):
+        _floor = ((parent.get("lottery_draw") or {}).get("mn_floor") or {})
+        if isinstance(_floor, dict):
+            try:
+                _pid0 = int(parent.get("id", 0) or 0)
+            except Exception:
+                _pid0 = 0
+            for _fk, _fv in _floor.items():
+                try:
+                    _fmn = int(_fv or 0)
+                except Exception:
+                    continue
+                _k = str(_fk).lower()
+                _la, _wp, _mn = live.get(_k, (_pid0, "", 0))
+                live[_k] = (_la, _wp, max(_mn, _fmn))
+    if owners is None:
+        owners = {}
+        if isinstance(parent, dict):
+            for _e in (parent.get("maze_state") or []):
+                if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid"):
+                    owners[str(_e["maze_id"]).lower()] = str(_e["minerid"])
+    proofs = _valid_refresh_proofs(parent, live, owners)
+    try:
+        _pid = int((parent or {}).get("id", 0) or 0)
+    except Exception:
+        _pid = 0
+    for _k, (_nonce, _pub) in proofs.items():
+        _la, _wp, _mn = live.get(_k, (0, "", 0))
+        live[_k] = (max(_la, _pid), _wp or _pub, max(_mn, _nonce))
+    return live, proofs
+def _mn_floor_for(parent, current_cand_keys):
+    """Chain-carried mn floor for dropped candidates: max of
+    parent mn_floor and parent candidate mn, for mazes not in
+    the current candidate set but still in parent maze_state
+    (only those can re-enter). Deterministic from parent +
+    current candidate keys; verify recomputes exact when the
+    field is present (absent = legacy base-sealed block)."""
+    out = {}
+    if not isinstance(parent, dict):
+        return out
+    _ld = parent.get("lottery_draw") or {}
+    _keep = {str(_e.get("maze_id", "")).lower() for _e in (parent.get("maze_state") or [])
+             if isinstance(_e, dict) and _e.get("maze_id")}
+    _src = {}
+    if isinstance(_ld.get("mn_floor"), dict):
+        for _k, _v in _ld["mn_floor"].items():
+            try: _src[str(_k).lower()] = int(_v or 0)
+            except Exception: pass
+    for _c in (_ld.get("candidates") or []):
+        if isinstance(_c, dict) and _c.get("maze_id"):
+            _k = str(_c["maze_id"]).lower()
+            try: _src[_k] = max(_src.get(_k, 0), int(_c.get("mn", 0) or 0))
+            except Exception: pass
+            _keep.add(_k)
+    for _k, _v in _src.items():
+        if _k not in current_cand_keys and _k in _keep and _v > 0:
+            out[_k] = _v
     return out
 def _eligible_commitment_live(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}:{int(c.get('la',0) or 0)}:{str(c.get('wp','') or '').lower()}:{int(c.get('mn',0) or 0)}" for c in cands)
@@ -742,8 +841,27 @@ def _eligible_commitment(cands):
     lines = sorted(f"{str(c.get('maze_id','')).lower()}:{int(c.get('size',0))}:{int(c.get('weight',0))}" for c in cands)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 def _global_rank(ts, parent_ts, n, height=0):
+    # RANK-WRAP-13712 (ported from combined-14000): >=13712 rank
+    # is a pure function of parent age at the sealed ts,
+    # floor((ts-parent_ts)/15) mod n, never capped at n-1.
+    # Spacing parent+45 unchanged: sealable ages 45-59 are rank
+    # 3 mod n (target parent+50), 60-74 rank 4 mod n, then +1
+    # per 15s, so a dead winner burns at most one 15s slot past
+    # target instead of capping at n-1 until the parent+240
+    # takeover wrap (mini-test run3: ~240s live stalls while the
+    # capped-rank winner was offline). Takeover abolished
+    # >=13712: winner_index == rank, verify-enforced below.
+    # <13712: exact prior formula (300s slot, 60s from 13700,
+    # cap n-1, wrap only at the takeover threshold) so
+    # historical blocks verify unchanged.
+    if n <= 1:
+        return 0
+    if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
+        if ts <= parent_ts:
+            return 0
+        return int((ts - parent_ts) // EXPIRY_RANK_SLOT_SEC) % n
     _slot = _rank_slot_sec(height)
-    if n <= 1 or ts <= parent_ts + _slot:
+    if ts <= parent_ts + _slot:
         return 0
     _raw = 1 + int((ts - parent_ts - _slot) // _slot)
     # ISSUE6: wrap at the height's takeover threshold (was
@@ -752,6 +870,10 @@ def _global_rank(ts, parent_ts, n, height=0):
         return _raw % n
     return min(n - 1, _raw)
 def _stale_takeover_ok(height, ts, parent_ts):
+    # RANK-WRAP-13712: takeover abolished >=13712; <13712 exact
+    # old rule so historical takeover blocks still import.
+    if int(height) >= NO_ISOLATED_ACTIVATION_HEIGHT:
+        return False
     return height >= STALE_TAKEOVER_ACTIVATION_HEIGHT and ts >= parent_ts + _stale_takeover_threshold(height)
 def _stale_takeover_ts_ok(height, ts, parent_ts):
     # ALL-CAUSES-3: median clamp M+7200 can sit below parent+3600
@@ -1100,10 +1222,11 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "expiry-immediate-rank15"
+BUILD_MARKER = "urgent-stall13758"
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "expiry-immediate-rank15",
     "no-isolated-expiry-14000",
     "prep13667-verify-cache-ghost-fresh",
     "issue6-winner-signing-takeover-13700",
@@ -28017,15 +28140,21 @@ class PoSWConsensus:
                     _lr = getattr(self, "_live_refresh", None)
                     if _lr is None:
                         _lr = self._live_refresh = {}
-                    _old = int((_lr.get(str(row.get("maze_id") or maze_id).lower()) or {}).get("move_nonce", 0) or 0)
+                    _lrk = str(row.get("maze_id") or maze_id).lower()
+                    _old = int((_lr.get(_lrk) or {}).get("move_nonce", 0) or 0)
                     if int(move_nonce) > _old:
+                        _lra = getattr(self, "_live_refresh_at", None)
+                        if _lra is None:
+                            _lra = self._live_refresh_at = {}
                         if len(_lr) > 8192:
-                            _lr.clear()
-                        _lr[str(row.get("maze_id") or maze_id).lower()] = {
+                            _lr.clear(); _lra.clear()
+                        _lr[_lrk] = {
                             "maze_id": str(row.get("maze_id") or maze_id), "miner_id": miner_id,
                             "pub": _used_pub, "growthcount": int(row["growthcount"]),
                             "move_nonce": int(move_nonce), "direction": direction,
                             "signature": signature}
+                        # REFRESH-STARVE-1: wall-clock receipt for TTL.
+                        _lra[_lrk] = time.time()
             except Exception:
                 pass
             if maze_id in self._pending_pow:
@@ -28738,12 +28867,13 @@ class PoSWConsensus:
     def _heal_note_failure(self, block_id, miner_id=None, reason=""):
         self._heal_reset_if_moved(block_id)
         self._heal_failures += 1
+        _cd_sec = HEAL_COOLDOWN_POST_GATE_SEC if int(block_id) >= NO_ISOLATED_ACTIVATION_HEIGHT else 60.0
         if miner_id:
-            self._heal_cooldown[str(miner_id)] = time.monotonic() + 60.0  # ISSUE6: was 180
+            self._heal_cooldown[str(miner_id)] = time.monotonic() + _cd_sec  # RANK-WRAP-13712: 10s post-gate, 60s before (was 180)
         logger.warning(
             f"[AUTO-HEAL] block {block_id} failure "
             f"#{self._heal_failures} ({reason})"
-            + (f" winner {str(miner_id)[:16]} cooldown 60s" if miner_id else ""))
+            + (f" winner {str(miner_id)[:16]} cooldown {_cd_sec:.0f}s" if miner_id else ""))
 
     def _heal_filter_candidates(self, block_id, rows):
         now = time.monotonic()
@@ -30515,6 +30645,10 @@ class PoSWConsensus:
         self.node.blocks.append(block)
         self.node.height = block_id + 1
         self.node.last_hash = block["hash"]
+        # REFRESH-STARVE-1: evict only on seal (see
+        # _evict_sealed_refresh); a newer proof received during
+        # signing stays cached for the next block.
+        self._evict_sealed_refresh(block)
         self.node._next_block_time = time.time() + BLOCK_TIME
         self._height_last_advanced = time.time()
         if winner_miner_id:
@@ -30846,6 +30980,54 @@ class PoSWConsensus:
         except Exception:
             return False
 
+    def _evict_sealed_refresh(self, block):
+        """REFRESH-STARVE-1: evict cached refresh proofs only
+        when a block sealing them lands (own seal or import),
+        and only at/below the sealed plain move_nonce -- a newer
+        proof received during signing stays cached. Selection
+        and failed reprep never evict."""
+        try:
+            _lr = getattr(self, "_live_refresh", None)
+            if not _lr or not isinstance(block, dict):
+                return
+            _lra = getattr(self, "_live_refresh_at", None)
+            for _pr in (block.get("maze_refresh") or []):
+                if not isinstance(_pr, dict):
+                    continue
+                _k = str(_pr.get("maze_id", "") or "").lower()
+                if _k in _lr and int((_lr.get(_k) or {}).get("move_nonce", 0) or 0) <= int(_pr.get("move_nonce", 0) or 0):
+                    _lr.pop(_k, None)
+                    if _lra is not None:
+                        _lra.pop(_k, None)
+        except Exception:
+            pass
+
+    def _recache_selected_refresh(self):
+        """REFRESH-STARVE-1 re-cache on reprep/signing failure:
+        selection never evicts, so selected proofs normally stay
+        cached for the next round; if one was evicted meanwhile
+        (e.g. a competing block sealed it), put it back with its
+        ORIGINAL receipt time -- TTL is not extended, so a dead
+        miner's proof still expires REFRESH_CACHE_TTL_SEC after
+        receipt and mn_floor/nonce checks block replay."""
+        try:
+            _lr = getattr(self, "_live_refresh", None)
+            if _lr is None:
+                _lr = self._live_refresh = {}
+            _lra = getattr(self, "_live_refresh_at", None)
+            if _lra is None:
+                _lra = self._live_refresh_at = {}
+            _sel_at = getattr(self, "_live_refresh_selected_at", {}) or {}
+            for _pr in (getattr(self, "_live_refresh_proofs", []) or []):
+                if not isinstance(_pr, dict):
+                    continue
+                _k = str(_pr.get("maze_id", "") or "").lower()
+                if _k and _k not in _lr:
+                    _lr[_k] = _pr
+                    _lra[_k] = float(_sel_at.get(_k, 0) or 0) or time.time()
+        except Exception:
+            pass
+
     def _set_gate(self, gate):
         # ALL-CAUSES-5: every producer return sets the gate.
         self.node._producer_gate = str(gate)
@@ -30979,7 +31161,7 @@ class PoSWConsensus:
             _pts0 = float((latest or {}).get('ts', 0) or 0)
         except (TypeError, ValueError):
             _pts0 = 0.0
-        if (block_id >= STALE_TAKEOVER_ACTIVATION_HEIGHT and _pts0
+        if (STALE_TAKEOVER_ACTIVATION_HEIGHT <= block_id < NO_ISOLATED_ACTIVATION_HEIGHT and _pts0
                 and now - _pts0 > STALE_TAKEOVER_SEC
                 and not _block_timestamp_ok(_stamped_ts, _anc_ts, height=block_id, parent_ts=_pts0)
                 and not (_pts0 + STALE_TAKEOVER_SEC <= float(_stamped_ts) <= _pts0 + 7200)):
@@ -31483,10 +31665,25 @@ class PoSWConsensus:
                 if not _ac_taken:
                     self._set_gate(f"no_hosted_derived_{block_id}")
                     logger.warning(f"[ALL-CAUSES-1] block {block_id}: stale parent age {now-prev_ts:.0f}s, no valid hosted derived/swap candidate (hosted={len(self.node.miner_websockets)} derived={len(passing)}) - deferring/broadcast path")
+            # RANK-WRAP-13712 cooldown wait (ported from
+            # combined-14000): post-gate wait at most until the
+            # next 15s rank boundary by parent age, never toward
+            # a takeover threshold that no longer exists; rank
+            # then advances by age and a live candidate seals.
+            if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
+                _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
+                _age = max(0.0, now - float(prev_ts))
+                _slot_left = (float(prev_ts) + (int(_age // EXPIRY_RANK_SLOT_SEC) + 1) * EXPIRY_RANK_SLOT_SEC) - now
+                if _cd_left > 0 and _slot_left > 0:
+                    _wait = max(1.0, min(_cd_left, _slot_left, 10.0))
+                    logger.warning(f"[RANK-WRAP-13712] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, next rank slot in {_slot_left:.0f}s - waiting {_wait:.0f}s")
+                    self._set_gate(f"signing_cooldown_{block_id}_wait{_wait:.0f}s_next_rank_in{_slot_left:.0f}s")
+                    self.node._next_block_time = time.time() + _wait
+                    return False
             # CANDIDATE13540 cooldown wait (see node.rs): winner in
             # signing-failure cooldown, takeover not yet allowed:
-            # bounded 30s wait, no reprepare loop.
-            if block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
+            # bounded 30s wait, no reprepare loop. <13712 only now.
+            elif block_id >= SIGNING_TAKEOVER_ACTIVATION_HEIGHT and winner_miner_id and not _r50_foreign_winner:
                 _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
                 _tk_left = (float(prev_ts) + _stale_takeover_threshold(block_id)) - now
                 if _cd_left > 0 and _tk_left > 0:
@@ -31507,8 +31704,9 @@ class PoSWConsensus:
                     _log_relook_broadcast = True
                     logger.warning(f"[LOG-RELOOK-1] draw winner {str(winner)[:16]} rank {rank} host unknown, parent age {now - prev_ts:.0f}s - staging for broadcast sign relay")
                 else:
-                    self._set_gate(f"winner_no_minerid_rank{rank}_age{int(now-prev_ts)}_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}")
-                    logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, rank capped {len(passing)-1})")
+                    _tk_suffix = "" if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else f"_takeover_in{max(0,int(float(prev_ts)+_stale_takeover_threshold(block_id)-now))}"
+                    self._set_gate(f"winner_no_minerid_rank{rank}_age{int(now-prev_ts)}{_tk_suffix}")
+                    logger.info(f"[GLOBAL-ELIGIBLE-1] draw winner {str(winner)[:16]} rank {rank} not hosted here - deferring, no takeover (parent age {max(0.0, now - prev_ts):.0f}s, candidates {len(passing)})")
                     self.node._next_block_time = time.time() + 5.0
                     return False
             if block_id < NO_ISOLATED_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
@@ -31654,6 +31852,15 @@ class PoSWConsensus:
                 self._heal_prune_pending(_heal_keep)
                 self._cancel_obsolete_prewarm()
             _r70_pend_snap = list(self._pending_maze_updates or [])
+            # GROWTH-QUARANTINE-1: growth without catch proof,
+            # once dropped, stays quarantined (maze,new_size)
+            # so re-queued copies never re-enter a seal round.
+            _gq = getattr(self, "_growth_quarantine", None)
+            if _gq:
+                _r70_pend_snap = [_u for _u in _r70_pend_snap if not (
+                    isinstance(_u, dict) and _u.get("caught_at_nonce") is None
+                    and (str(_u.get("maze_id") or _u.get("miner_id") or "").lower(),
+                         _valid_maze_size(_u.get("new_size"))) in _gq)]
             # SEAL-STALL-4 (log 2026-12-21 __11, seed stuck 2369 on
             # 2df08fe5): pending also carries updates for ~63 OFFLINE
             # miners whose last maze ballooned to size 49-67 before
@@ -32163,6 +32370,15 @@ class PoSWConsensus:
                             if _r69_e is _u:
                                 del self._pending_maze_updates[_r69_j]
                                 break
+                        # GROWTH-QUARANTINE-1: remember the drop so
+                        # a re-queued copy is filtered before the
+                        # next seal round instead of re-poisoning it.
+                        _gq = getattr(self, "_growth_quarantine", None)
+                        if _gq is None:
+                            _gq = self._growth_quarantine = set()
+                        if len(_gq) > 8192:
+                            _gq.clear()
+                        _gq.add((_umid.lower(), _ns))
                         try:
                             await self.node.db.execute_dml(
                                 "DELETE FROM pending_maze_updates WHERE minerid = ? AND block_id > ?",
@@ -32271,13 +32487,27 @@ class PoSWConsensus:
             # V10: the draw is ALWAYS built below (no no-lottery path).
             if True:
                 _ld_cands = []
-                _parent_live = _candidate_live_fields(latest) if latest else {}
-                _refresh_cache = dict(getattr(self, "_live_refresh", {}) or {})
                 _owners_map = {str(_e["maze_id"]).lower(): str(_e["minerid"]) for _e in ((latest or {}).get("maze_state") or []) if isinstance(_e, dict) and _e.get("maze_id") and _e.get("minerid")}
-                _refreshed_keys = set()
+                _parent_live, _parent_proofs = _effective_live_fields(latest, _owners_map) if latest else ({}, {})
+                _parent_cand_keys = {str(_c.get("maze_id", "")).lower() for _c in ((latest or {}).get("lottery_draw") or {}).get("candidates") or [] if isinstance(_c, dict)}
+                # REFRESH-STARVE-1: wall-clock TTL ~2 blocks from
+                # receipt; selection does NOT evict live proofs
+                # (only sealing does, _evict_sealed_refresh), it
+                # only prunes TTL-expired ones. A failed
+                # signing/reprep round re-selects the same proofs.
+                _now_sel = time.time()
+                _at_sel = dict(getattr(self, "_live_refresh_at", {}) or {})
+                _refresh_cache = {_k: _v for _k, _v in dict(getattr(self, "_live_refresh", {}) or {}).items()
+                                  if _now_sel - float(_at_sel.get(_k, 0) or 0) <= REFRESH_CACHE_TTL_SEC}
+                for _k in list(getattr(self, "_live_refresh", {}) or {}):
+                    if _k not in _refresh_cache:
+                        self._live_refresh.pop(_k, None)
+                        if hasattr(self, "_live_refresh_at"):
+                            self._live_refresh_at.pop(_k, None)
+                _cand_proofs = []
                 _sorted_pos = sorted(_pos, key=lambda p: str(p[1].get("maze_id", "")))
                 for (_lw, _lrow) in sorted(_sorted_pos, key=lambda p: _parent_live.get(str(p[1].get("maze_id", "")).lower(), (0, "", 0))[0]):
-                    if len(_refreshed_keys) >= MAX_MAZE_REFRESH:
+                    if len(_cand_proofs) >= MAX_MAZE_REFRESH * 4:
                         break
                     _k = str(_lrow.get("maze_id", "")).lower()
                     _proof = _refresh_cache.get(_k)
@@ -32291,12 +32521,59 @@ class PoSWConsensus:
                     _owner = _owners_map.get(_k) or str(_lrow.get("minerid", "") or "")
                     if _owner and str(_proof.get("miner_id", "")) != _owner:
                         continue
-                    _refreshed_keys.add(_k)
-                self._live_refresh_proofs = [_refresh_cache[_k] for _k in _refreshed_keys] if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else []
+                    _cand_proofs.append(_proof)
+                # REFRESH-POISON-1: sanitize exactly as verify
+                # will judge -- dedupe by proof maze_id (cache key
+                # may differ), proof maze must be a parent
+                # candidate (base verify requires its live entry),
+                # then _valid_refresh_proofs checks signature over
+                # the proof's own maze_id, plain nonce > mn floor,
+                # bound wp and owner. An invalid proof is dropped
+                # here, never seals and poisons self-verify every
+                # round (live 13758). Producer policy only; verify
+                # itself is unchanged for sealed blocks.
+                _dedup_sel = {}
+                for _pr in _cand_proofs:
+                    _pk = str(_pr.get("maze_id", "") or "").lower()
+                    if _pk and _pk not in _dedup_sel and _pk in _parent_cand_keys:
+                        _dedup_sel[_pk] = _pr
+                # First-bind (wp empty) producer guard: only seal a
+                # proof whose pub is the maze_id or bound to the
+                # owner in this node's miner row, when that row is
+                # known. Unknown row (foreign miner) is not a
+                # rejection -- verify's first-bind rule applies.
+                for _pk, _pr in list(_dedup_sel.items()):
+                    if _parent_live.get(_pk, (0, "", 0))[1]:
+                        continue
+                    _pub_sel = str(_pr.get("pub", "") or "")
+                    if _pub_sel.lower() == _pk:
+                        continue
+                    _own_sel = _owners_map.get(_pk) or str(_pr.get("miner_id", "") or "")
+                    _mr_sel = None
+                    if _own_sel:
+                        try:
+                            _mr_sel = await self.miner_repo.get(_own_sel)
+                        except Exception:
+                            _mr_sel = None
+                    if _mr_sel:
+                        _bound_sel = {str(_mr_sel.get(_f, "") or "").lower() for _f in ("pub", "block_signing_pub")} - {""}
+                        if _pub_sel.lower() not in _bound_sel:
+                            del _dedup_sel[_pk]
+                _valid_sel = _valid_refresh_proofs({"maze_refresh": list(_dedup_sel.values())}, _parent_live, _owners_map)
+                _selected_refresh = [_pr for _pk, _pr in _dedup_sel.items() if _pk in _valid_sel][:MAX_MAZE_REFRESH]
+                _refresh_map = {str(_pr.get("maze_id", "")).lower(): _pr for _pr in _selected_refresh}
+                _refreshed_keys = set(_refresh_map.keys())
+                self._live_refresh_proofs = list(_selected_refresh) if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else []
+                self._live_refresh_selected_at = {_k: float(_at_sel.get(_k, 0) or 0) or _now_sel for _k in _refreshed_keys}
+                # REFRESH-STARVE-1: no evict here. Proofs stay
+                # cached until a block sealing them lands
+                # (_evict_sealed_refresh) or wall TTL expires, so
+                # reprep after signing failure reuses them
+                # (_recache_selected_refresh on the failure paths).
                 for (_lw, _lrow) in _sorted_pos:
                     _mid = str(_lrow.get("maze_id", "")); _k = _mid.lower()
                     _pla, _pwp, _pmn = _parent_live.get(_k, (0, "", 0))
-                    _proof = _refresh_cache.get(_k) or {}
+                    _proof = _refresh_map.get(_k) or {}
                     _is_ref = _k in _refreshed_keys
                     _la = int(block_id) if (_is_ref or _mid == str(winner)) else (_pla if _pla else (NO_ISOLATED_ACTIVATION_HEIGHT if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else int(block_id)))
                     _wp = _pwp or (str(_proof.get("pub", "") or "") if (_is_ref or block_id < NO_ISOLATED_ACTIVATION_HEIGHT) else "")
@@ -32309,10 +32586,16 @@ class PoSWConsensus:
                         break
                 if _ld_widx is None:
                     logger.warning(f"[PoSW] Lottery winner {str(winner)[:16]} not in passing for block {block_id} - skipping seal")
+                    self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                     self._heal_note_failure(block_id, winner_miner_id, "winner not in passing")
                     self.node._next_block_time = time.time() + 5.0
                     return False
                 _lottery_draw = {"candidates": _ld_cands, "rank": int(rank), "winner_index": int(_ld_widx), "takeover": bool(int(_ld_widx) != int(rank)), "eligible_commitment": (_eligible_commitment_live(_ld_cands) if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT else _eligible_commitment(_ld_cands)), "eligible_count": len(_ld_cands)}
+                if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
+                    # MN-FLOOR (plain mn): carry dropped
+                    # candidates' last sealed mn so a cached proof
+                    # cannot replay-resurrect them after expiry.
+                    _lottery_draw["mn_floor"] = _mn_floor_for(latest, {str(_c.get("maze_id", "")).lower() for _c in _ld_cands})
             # TX-LOCK-RELEASE-1 Stage 1: stage the candidate inside a transaction,
             # then roll it back. The staged data (unsigned block, state root, txs)
             # is kept in memory; the DB is left unchanged and the lock is released,
@@ -32447,6 +32730,7 @@ class PoSWConsensus:
                     self.node._block_sign_futures.pop(winner_miner_id, None)
                     self.node._late_sign_hold.pop(block_id, None)
                     logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
+                    self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                     self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
                     await _rollback_producer_credit()
                     self.node._next_block_time = time.time() + 5.0
@@ -32473,7 +32757,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + 5  # CANDIDATE13540 5s every candidate, cooldown redraw -> takeover at parent+900
+                _ss3_deadline = time.monotonic() + (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)  # URGENT-STALL13758 fail-fast broadcast5/relay10/local10
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -32564,6 +32848,7 @@ class PoSWConsensus:
                 else:
                     logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
                 self._set_gate(f"signing_timeout_{block_id}_winner{winner_miner_id[:16]}")
+                self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                 self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
                 # LOG6-4: redraw immediately, next hosted candidate.
@@ -32573,6 +32858,7 @@ class PoSWConsensus:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._late_sign_hold.pop(block_id, None)
                 logger.error(f"[PoSW] Error receiving signed block from {winner_miner_id[:16]}: {e} — skipping block {block_id}")
+                self._recache_selected_refresh()  # REFRESH-STARVE-1 reprep re-cache
                 # MINER-MEDIUM-3: a transport/transient error is not a
                 # refusal - no slash. A delivered timeout is slashed
                 # at redraw (R48-FIX4-TIMEOUT-1), not here either.
@@ -35315,6 +35601,11 @@ class P2PNode:
                                                 "growthcount": int(req.get("growthcount", g_local.get("growthcount", 0))),
                                                 "move_nonce": int(req["move_nonce"]),
                                                 "direction": g_dir, "signature": g_sig}
+                                            # REFRESH-STARVE-1: wall-clock receipt for TTL.
+                                            _lra = getattr(self.node.consensus, "_live_refresh_at", None)
+                                            if _lra is None:
+                                                _lra = self.node.consensus._live_refresh_at = {}
+                                            _lra[_gk] = time.time()
                                     except Exception:
                                         pass
                                     try:
@@ -41248,7 +41539,12 @@ class MicroCoreNode:
                     if not isinstance(_refresh_arr, list) or len(_refresh_arr) > MAX_MAZE_REFRESH:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 maze_refresh oversize - rejecting")
                         return False
-                    _parent_live = _candidate_live_fields(_gpar)
+                    # MN-FLOOR: effective live = parent candidates
+                    # + parent mn_floor + parent refresh proofs
+                    # (plain mn). On a base-sealed parent this is
+                    # exactly _candidate_live_fields, so already-
+                    # sealed >=13712 blocks verify unchanged.
+                    _parent_live, _parent_proofs = _effective_live_fields(_gpar, _chain_owners)
                     _valid_proofs = _valid_refresh_proofs(block, _parent_live, _chain_owners)
                     _seen_refresh = set()
                     for _pr in _refresh_arr:
@@ -41257,6 +41553,25 @@ class MicroCoreNode:
                             logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 invalid/duplicate maze_refresh {_k} - rejecting")
                             return False
                         _seen_refresh.add(_k)
+                    # MN-FLOOR (plain mn): exact recompute when the
+                    # field is present. Absent = legacy
+                    # expiry-immediate sealed block (>=13712 blocks
+                    # already on chain carry no mn_floor) -- accept
+                    # exactly as base did, or fresh import of the
+                    # sealed chain would reject them. Urgent
+                    # producers always seal it; an omitting block
+                    # is no worse than base, and the floor resumes
+                    # from the next urgent block's candidates.
+                    if "mn_floor" in _ld:
+                        _expect_floor = _mn_floor_for(_gpar, {str(_c.get("maze_id", "")).lower() for _c in _ld_cands if isinstance(_c, dict)})
+                        _sealed_floor = _ld.get("mn_floor")
+                        try:
+                            _sealed_floor_norm = {str(_k).lower(): int(_v or 0) for _k, _v in _sealed_floor.items()} if isinstance(_sealed_floor, dict) else None
+                        except Exception:
+                            _sealed_floor_norm = None
+                        if _sealed_floor_norm != _expect_floor:
+                            logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 mn_floor mismatch - rejecting")
+                            return False
                     for _c in _ld_cands:
                         _k = str(_c.get("maze_id", "")).lower()
                         if _c.get("la") is None or int(_c.get("la", 0)) > int(block.get("id", 0)):
@@ -45027,6 +45342,11 @@ class MicroCoreNode:
             self.blocks = self.blocks[-BLOCK_CACHE_MAX:]
         self.height = block['id'] + 1
         self.last_hash = block.get('hash', '')
+        # REFRESH-STARVE-1: sealed refresh proofs leave the cache
+        # on import too (evict only on seal, never on prep).
+        _cons = getattr(self, 'consensus', None)
+        if _cons is not None and hasattr(_cons, '_evict_sealed_refresh'):
+            _cons._evict_sealed_refresh(block)
         if getattr(self, 'health_checker', None) is not None:
             self.health_checker.last_block_time = time.time()
         # Apply GLOBAL_SHRINK_FACTOR from block (deterministic consensus value)
