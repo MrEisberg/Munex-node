@@ -680,7 +680,23 @@ STALL_BOUNDED_MARKER = "stall-bounded-wait-immediate"
 # pre-stamp 8 rank slots ahead to slot-shop; waiting in real
 # time still possible, bounded by cadence race.
 BIAS2_MARKER = "bias2-catchup6-immediate"
-BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER})
+# BIAS3-SIGNWINDOW (Xaver 2026-12-31 "I need this Fixed"): live
+# audit seed log myb2yovy heights 14603-14660: derivation caught
+# up (133 candidates, weight 703k) but genius winners sign in
+# ~13-33s (100 timeouts, 32 late signatures median 3-5s after
+# the 10s window) while local/custom signers reply instantly,
+# so wins transfer by sign latency, not weight (Johnny 51/90
+# =57% post-bias2, seed-sealed Johnny 0/26, imported ~all his).
+# Producer policy: local sign window 10->30s, relay 10->25s,
+# boundary grace 2->20s (stamped rank stays valid; verify rank
+# is from sealed ts). Consensus: future-ts cap now+30 -> now+10
+# iff PARENT marker is bias3, so a producer cannot stamp the
+# next rank slot early and seal a higher-rank own winner before
+# the lower-rank signature lands. Catch-up +6 retained on
+# bias3 parent. Immediate, parent-marker gated, no activation
+# height; bias2 parents keep cap+30 exact historical.
+BIAS3_MARKER = "bias3-signwindow-immediate"
+BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER})
 BIAS_CATCHUP_MAX_STEP = 3
 BIAS2_CATCHUP_MAX_STEP = 6
 # Markers whose blocks were sealed under mutation rules: absent
@@ -689,7 +705,7 @@ BIAS2_CATCHUP_MAX_STEP = 6
 # first mutation block keep the old allowance exact.
 MUTATION_ERA_MARKERS = frozenset(
     {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER,
-     STALL_BOUNDED_MARKER, BIAS2_MARKER})
+     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER})
 def _block_marker(block):
     if isinstance(block, dict):
         return str(block.get("build_marker") or block.get("build") or "")
@@ -705,9 +721,12 @@ def _rank_boundary_ts(parent_ts, rank, parent_marker, height=0):
         return float(parent_ts) + base + (int(rank) + 1) * ISSUE6_RANK_SLOT_SEC
     return float(parent_ts) + (int(rank) + 1) * _rank_slot_sec(height)
 def _bounded_sign_window(window, now, boundary_ts):
-    # Deadline aligned to rank boundary + 2s in-flight grace,
-    # at least 2s, never above the normal window.
-    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 2.0))
+    # BIAS3: deadline aligned to rank boundary + 20s grace (was
+    # 2s): genius sign latency 13-33s live, stamped rank stays
+    # valid, so waiting for the drawn winner beats transferring
+    # the block to a faster signer at a higher rank. At least
+    # 2s, never above the normal window.
+    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 20.0))
 def _unreachable_wait(now, boundary_ts):
     return max(0.5, min(15.0, float(boundary_ts) - float(now)))
 # FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
@@ -719,8 +738,8 @@ def _unreachable_wait(now, boundary_ts):
 # rank is not missed). Host-known relay 15s, local hosted 30s.
 # Producer policy only; verify/rank unchanged.
 SIGN_BROADCAST_WINDOW_SEC = 5
-SIGN_RELAY_WINDOW_SEC = 10
-SIGN_LOCAL_WINDOW_SEC = 10
+SIGN_RELAY_WINDOW_SEC = 25
+SIGN_LOCAL_WINDOW_SEC = 30
 ISSUE6_TAKEOVER_SEC = 240
 # NO-ISOLATED-1 (see node.rs): deterministic chain-carried
 # liveness from the same 13712 gate. Candidate la/wp/mn (sealed
@@ -1220,7 +1239,7 @@ def _derived_eligible(parent, height=0, current_block=None):
                 # proven, never down (shrink entries handle down).
                 if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
                     continue
-                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) == BIAS2_MARKER else BIAS_CATCHUP_MAX_STEP
+                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER) else BIAS_CATCHUP_MAX_STEP
                 _target = min(_sz, _base_sz + _cap)
                 if _target <= _prev_sz:
                     continue
@@ -1426,7 +1445,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "bias2-catchup6-immediate"
+BUILD_MARKER = "bias3-signwindow-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1445,6 +1464,7 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
     "stall-bounded-wait-immediate",
     "bias-catchup-rank0-immediate",
@@ -42493,7 +42513,7 @@ class MicroCoreNode:
                     if _ld_widx != _ld_rank or bool(_ld.get("takeover")):
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 takeover winner_index {_ld_widx} != rank {_ld_rank} - rejecting")
                         return False
-                    _future_cap = 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
+                    _future_cap = 10 if _block_marker(_gpar) == BIAS3_MARKER else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
                     if float(block.get("ts", 0)) > time.time() + _future_cap:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+{_future_cap} - rejecting")
                         return False
