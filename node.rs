@@ -3184,7 +3184,7 @@ impl ConsensusEngine {
     pub fn produce_prep_lead(&self) -> f64 {
         let lead = (*self.produce_cycle_ema.lock())
             .filter(|v| *v != 0.0).unwrap_or(PRODUCE_PREP_LEAD_SEC);
-        lead.max(1.0).min(30.0f64.min(BLOCK_TIME as f64 * 0.6))
+        lead.max(1.0).min(44.0f64.min(BLOCK_TIME as f64 * 0.88))
     }
     /// CADENCE-1 (node.py produce_block wrapper): after a successful
     /// own seal, fold the prep->seal cycle into the EMA (0.5/0.5);
@@ -4364,7 +4364,7 @@ impl ConsensusEngine {
                 if ld_widx != ld_rank || takeover_pre {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
                 }
-                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER || block_marker(&parent) == crate::types::SVFEPOCH_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
+                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER || block_marker(&parent) == crate::types::SVFEPOCH_MARKER || block_marker(&parent) == crate::types::RELAPSE_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
                 if block_ts > unix_now_f64() + future_cap {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+{future_cap}"));
                 }
@@ -24682,7 +24682,7 @@ impl P2pManager {
             return;
         }
 
-        match tokio::time::timeout(Duration::from_secs(24), rx).await { // SLOW-BLOCKS-2: host wait < producer relay window 25s (was 12, killed genius 13-33s relay signs)
+        match tokio::time::timeout(Duration::from_secs(39), rx).await { // SLOW-BLOCKS-2: host wait < producer relay window 25s (was 12, killed genius 13-33s relay signs)
             Ok(Ok(signed_block)) => {
                 if let Ok(bytes) = serde_json::to_vec(&json!({
                     "miner_id": miner_id,
@@ -24694,7 +24694,7 @@ impl P2pManager {
             }
             _ => {
                 self.miner_hub.cancel_sign_waiter(miner_id);
-                send_err("signing timeout (24s)", false);
+                send_err("signing timeout (39s)", false);
             }
         }
     }
@@ -28327,7 +28327,7 @@ pub fn epoch_addition_candidates(
     // not have held just-completed epoch root (snapshot path).
     // Exact root without that one key is the only extra variant;
     // new-marker parent inclusion is strict (no removal).
-    if parent_marker != crate::types::SVFEPOCH_MARKER
+    if parent_marker != crate::types::SVFEPOCH_MARKER && parent_marker != crate::types::RELAPSE_MARKER
         && block_id > 0 && block_id % crate::svf::SVF_EPOCH_BLOCKS == 0 {
         let key = format!("svfepoch:{}", block_id / crate::svf::SVF_EPOCH_BLOCKS - 1);
         if snapshot.contains_key(&key) && !removal.contains(&key) {
@@ -30059,7 +30059,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "svfepoch-boundary-immediate";
+pub const BUILD_MARKER: &str = "relapse-signlead-immediate";
 /// BUILD-GATE (see node.py): P2P hello build_marker must equal
 /// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
 /// Miner WS unaffected. Marker is a claim only; consensus
@@ -30074,7 +30074,8 @@ pub fn build_gate_ok(marker: Option<&str>) -> bool {
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 26] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 27] = [
+    "relapse-signlead-immediate",
     "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
@@ -30403,8 +30404,9 @@ pub const BIAS3_MARKER: &str = "bias3-signwindow-immediate";
 // completed root from verified history; stale evidence/roots
 // reconciled on snapshot/fork rollback. Bias3 rules retained.
 pub const SVFEPOCH_MARKER: &str = "svfepoch-boundary-immediate";
+pub const RELAPSE_MARKER: &str = "relapse-signlead-immediate"; // RELAPSE-1 lead44/sign44
 pub fn bias_rule_marker(marker: &str) -> bool {
-    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER || marker == SVFEPOCH_MARKER
+    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER || marker == SVFEPOCH_MARKER || marker == RELAPSE_MARKER
 }
 pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT || height == 0 {
@@ -30434,8 +30436,8 @@ pub fn mutation_era_marker(marker: &str) -> bool {
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
 /// policy only; verify/rank (age//15 at seal ts) unchanged.
 pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 5;
-pub const SIGN_RELAY_WINDOW_SEC: u64 = 25;
-pub const SIGN_LOCAL_WINDOW_SEC: u64 = 30;
+pub const SIGN_RELAY_WINDOW_SEC: u64 = 40; // RELAPSE-1 was 25
+pub const SIGN_LOCAL_WINDOW_SEC: u64 = 44; // RELAPSE-1 was 30
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
 // NO-ISOLATED-1 (see node.py): chain-carried liveness from
 // 13712. la/wp/mn transition-sealed before, exact from 13712;
@@ -30465,7 +30467,7 @@ pub const REFRESH_CACHE_TTL_SEC: f64 = 2.0 * BLOCK_TIME as f64;
 // SLOW-BLOCKS-1: lead 30s (was 15) so prep+sign overlap the
 // 45s spacing wait; finalize holds to stamped_ts-9 (future cap).
 pub const PRODUCE_PREP_LEAD_SEC: f64 =
-    if BLOCK_TIME as f64 * 0.6 < 30.0 { BLOCK_TIME as f64 * 0.6 } else { 30.0 };
+    if BLOCK_TIME as f64 * 0.88 < 44.0 { BLOCK_TIME as f64 * 0.88 } else { 44.0 };
 /// Python int() for a proof field under `_refresh_mn`'s
 /// `int((proof or {}).get(k, 0) or 0)`: missing/falsy -> 0,
 /// bool true -> 1, float truncates, numeric string parses,
@@ -30897,7 +30899,7 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
                     // new_size; move toward it, total cap base+3,
                     // never above proven, never down.
                     if sz != psz + 1 || psz < MIN_MAZE_SIZE as i64 || sz > 255 { continue; }
-                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER || block_marker(parent) == SVFEPOCH_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
+                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER || block_marker(parent) == SVFEPOCH_MARKER || block_marker(parent) == RELAPSE_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
                     let target = sz.min(base_sz + cap);
                     if target <= prev_sz { continue; }
                     sz = target;
