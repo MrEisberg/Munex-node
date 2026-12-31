@@ -703,7 +703,8 @@ BIAS3_MARKER = "bias3-signwindow-immediate"
 # Snapshot apply rebuilds evidence + completed root; stale
 # evidence/roots reconciled. Bias3 rules retained.
 SVFEPOCH_MARKER = "svfepoch-boundary-immediate"
-BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER})
+RELAPSE_MARKER = "relapse-signlead-immediate"  # RELAPSE-1: lead44/sign44, marker flip forces foreign host update
+BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER})
 BIAS_CATCHUP_MAX_STEP = 3
 BIAS2_CATCHUP_MAX_STEP = 6
 # Markers whose blocks were sealed under mutation rules: absent
@@ -712,7 +713,7 @@ BIAS2_CATCHUP_MAX_STEP = 6
 # first mutation block keep the old allowance exact.
 MUTATION_ERA_MARKERS = frozenset(
     {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER,
-     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER})
+     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER})
 def _block_marker(block):
     if isinstance(block, dict):
         return str(block.get("build_marker") or block.get("build") or "")
@@ -745,8 +746,8 @@ def _unreachable_wait(now, boundary_ts):
 # rank is not missed). Host-known relay 15s, local hosted 30s.
 # Producer policy only; verify/rank unchanged.
 SIGN_BROADCAST_WINDOW_SEC = 5
-SIGN_RELAY_WINDOW_SEC = 25
-SIGN_LOCAL_WINDOW_SEC = 30
+SIGN_RELAY_WINDOW_SEC = 40  # RELAPSE-1 was 25
+SIGN_LOCAL_WINDOW_SEC = 44  # RELAPSE-1 was 30: genius sign >30s live log myb8j8x3
 ISSUE6_TAKEOVER_SEC = 240
 # NO-ISOLATED-1 (see node.rs): deterministic chain-carried
 # liveness from the same 13712 gate. Candidate la/wp/mn (sealed
@@ -777,7 +778,7 @@ REFRESH_CACHE_TTL_SEC = 2 * BLOCK_TIME
 # 0.2s). Start prep this long before tip+BLOCK_TIME so the
 # seal lands on target; sealed ts/rank rules unchanged
 # (stamp max(now,parent+45), rank from sealed ts).
-PRODUCE_PREP_LEAD_SEC = min(30.0, BLOCK_TIME * 0.6)  # SLOW-BLOCKS-1 lead 30 (was 15), finalize holds to ts-9
+PRODUCE_PREP_LEAD_SEC = min(44.0, BLOCK_TIME * 0.88)  # RELAPSE-1 lead44: prep/sign overlap spacing  # SLOW-BLOCKS-1 lead 30 (was 15), finalize holds to ts-9
 def _refresh_mn(proof):
     """Composite refresh nonce (growthcount<<32)|move_nonce.
     Old miners restart move_nonce per maze version (apply_block
@@ -1246,7 +1247,7 @@ def _derived_eligible(parent, height=0, current_block=None):
                 # proven, never down (shrink entries handle down).
                 if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
                     continue
-                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER) else BIAS_CATCHUP_MAX_STEP
+                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER) else BIAS_CATCHUP_MAX_STEP
                 _target = min(_sz, _base_sz + _cap)
                 if _target <= _prev_sz:
                     continue
@@ -1452,7 +1453,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "svfepoch-boundary-immediate"
+BUILD_MARKER = "relapse-signlead-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1471,6 +1472,7 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "relapse-signlead-immediate",
     "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
@@ -31437,7 +31439,7 @@ class PoSWConsensus:
         # (adaptive: measured produce cycle, capped), so interval
         # ~= BLOCK_TIME instead of BLOCK_TIME + cycle.
         _lead = getattr(self, "_produce_cycle_ema", None) or PRODUCE_PREP_LEAD_SEC
-        _lead = max(1.0, min(float(_lead), min(30.0, BLOCK_TIME * 0.6)))
+        _lead = max(1.0, min(float(_lead), min(44.0, BLOCK_TIME * 0.88)))
         try:
             _bts = float(block.get("ts", 0) or 0)
         except Exception:
@@ -42605,7 +42607,7 @@ class MicroCoreNode:
                     if _ld_widx != _ld_rank or bool(_ld.get("takeover")):
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 takeover winner_index {_ld_widx} != rank {_ld_rank} - rejecting")
                         return False
-                    _future_cap = 10 if _block_marker(_gpar) in (BIAS3_MARKER, SVFEPOCH_MARKER) else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
+                    _future_cap = 10 if _block_marker(_gpar) in (BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER) else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
                     if float(block.get("ts", 0)) > time.time() + _future_cap:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+{_future_cap} - rejecting")
                         return False
@@ -46273,7 +46275,7 @@ class MicroCoreNode:
                             _bid7 = int(block['id'])
                             if _bid7 > 0 and _bid7 % SVF_EPOCH_BLOCKS == 0:
                                 _par7 = await self.block_repo.get_by_id(_bid7 - 1)
-                                if _block_marker(_par7) != SVFEPOCH_MARKER:
+                                if _block_marker(_par7) not in (SVFEPOCH_MARKER, RELAPSE_MARKER):
                                     _k7 = f"svfepoch:{_bid7 // SVF_EPOCH_BLOCKS - 1}"
                                     if _k7 in _post_snap and _k7 not in _epoch_rm:
                                         _epoch_rm.append(_k7)
@@ -46995,7 +46997,7 @@ class MicroCoreNode:
             await _resp(error="delivery to miner failed (dead socket)", delivery_failed=True)
             return
         try:
-            _signed = await asyncio.wait_for(_fut, timeout=24.0)  # SLOW-BLOCKS-2 host wait < relay window 25 (was 12)
+            _signed = await asyncio.wait_for(_fut, timeout=39.0)  # RELAPSE-1 host39<relay40; SLOW-BLOCKS-2 host wait < relay window 25 (was 12)
         except (asyncio.TimeoutError, TimeoutError):
             self._r50_relay_late[(_mid, _bid)] = {"peer_address": peer.address, "until": time.time() + 120}
             self._block_sign_futures.pop(_mid, None)
