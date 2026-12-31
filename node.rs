@@ -4364,7 +4364,7 @@ impl ConsensusEngine {
                 if ld_widx != ld_rank || takeover_pre {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
                 }
-                let future_cap = if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
+                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
                 if block_ts > unix_now_f64() + future_cap {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+{future_cap}"));
                 }
@@ -29933,7 +29933,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "bias2-catchup6-immediate";
+pub const BUILD_MARKER: &str = "bias3-signwindow-immediate";
 /// BUILD-GATE (see node.py): P2P hello build_marker must equal
 /// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
 /// Miner WS unaffected. Marker is a claim only; consensus
@@ -29948,7 +29948,8 @@ pub fn build_gate_ok(marker: Option<&str>) -> bool {
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 24] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 25] = [
+    "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
     "stall-bounded-wait-immediate",
     "bias-catchup-rank0-immediate",
@@ -30262,8 +30263,13 @@ pub const STALL_BOUNDED_MARKER: &str = "stall-bounded-wait-immediate";
 // exact on bias/stall parents; future ts cap now+30 on
 // bias2 parent. Straight-to-proven forgeable, cap rate-limits.
 pub const BIAS2_MARKER: &str = "bias2-catchup6-immediate";
+// BIAS3-SIGNWINDOW (see node.py): sign window local 30s / relay
+// 25s, boundary grace 20s (producer policy); future-ts cap
+// now+10 iff parent marker bias3 (consensus, parent-gated);
+// catch-up +6 retained on bias3 parent.
+pub const BIAS3_MARKER: &str = "bias3-signwindow-immediate";
 pub fn bias_rule_marker(marker: &str) -> bool {
-    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER
+    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER
 }
 pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT || height == 0 {
@@ -30274,7 +30280,7 @@ pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height
     }
 }
 pub fn bounded_sign_window(window: f64, now: f64, boundary_ts: f64) -> f64 {
-    (boundary_ts - now + 2.0).min(window).max(2.0)
+    (boundary_ts - now + 20.0).min(window).max(2.0)
 }
 pub fn unix_now_f64() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 pub fn unreachable_wait(now: f64, boundary_ts: f64) -> f64 {
@@ -30293,8 +30299,8 @@ pub fn mutation_era_marker(marker: &str) -> bool {
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
 /// policy only; verify/rank (age//15 at seal ts) unchanged.
 pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 5;
-pub const SIGN_RELAY_WINDOW_SEC: u64 = 10;
-pub const SIGN_LOCAL_WINDOW_SEC: u64 = 10;
+pub const SIGN_RELAY_WINDOW_SEC: u64 = 25;
+pub const SIGN_LOCAL_WINDOW_SEC: u64 = 30;
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
 // NO-ISOLATED-1 (see node.py): chain-carried liveness from
 // 13712. la/wp/mn transition-sealed before, exact from 13712;
@@ -30754,7 +30760,7 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
                     // new_size; move toward it, total cap base+3,
                     // never above proven, never down.
                     if sz != psz + 1 || psz < MIN_MAZE_SIZE as i64 || sz > 255 { continue; }
-                    let cap = if block_marker(parent) == BIAS2_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
+                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
                     let target = sz.min(base_sz + cap);
                     if target <= prev_sz { continue; }
                     sz = target;
