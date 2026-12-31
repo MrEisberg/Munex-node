@@ -2840,6 +2840,7 @@ pub struct SealCandidate {
     pub block_hash: String,
     pub snapshot: BTreeMap<String, Value>,
     pub created_at: f64,
+    pub rank_boundary_ts: f64,
     pub sealed_pending: Vec<PendingMazeUpdate>,
 }
 
@@ -4363,8 +4364,9 @@ impl ConsensusEngine {
                 if ld_widx != ld_rank || takeover_pre {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
                 }
-                if block_ts > unix_now_f64() + 120.0 {
-                    return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+120"));
+                let future_cap = if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
+                if block_ts > unix_now_f64() + future_cap {
+                    return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+{future_cap}"));
                 }
                 let raw_cands: Vec<Value> = ld.get("candidates").and_then(Value::as_array).cloned().unwrap_or_default();
                 if let Some(commit) = commit_v {
@@ -4547,7 +4549,7 @@ impl ConsensusEngine {
             // entries become proven actual sizes next block, so
             // EVERY catch entry must full-verify, not only the
             // last per miner. Old-marker blocks keep old rule.
-            if block_marker(block) == BIAS_CATCHUP_MARKER {
+            if crate::types::bias_rule_marker(block_marker(block)) {
                 for (i, u) in updates.iter().enumerate() {
                     if u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
                         && !valid_catch.contains(&i) {
@@ -8860,8 +8862,7 @@ impl ConsensusEngine {
             let _slot = if block_id >= crate::types::ISSUE6_ACTIVATION_HEIGHT {
                 crate::types::ISSUE6_RANK_SLOT_SEC
             } else { crate::types::GLOBAL_RANK_SLOT_SEC };
-            let _age = (now - parent_ts0).max(0.0);
-            let _slot_left = (parent_ts0 + ((_age / _slot) as u64 + 1) as f64 * _slot) - now;
+            let _slot_left = crate::types::rank_boundary_ts(parent_ts0, rank, &parent_marker, block_id) - now;
             if _cd_left > 0.0 && _slot_left > 0.0 && winner_index == rank {
                 let _wait = _cd_left.min(_slot_left).min(10.0).max(1.0);
                 warn!("[IMMEDIATE] block {block_id}: winner {} signing cooldown {:.0}s, next rank slot in {:.0}s - waiting {:.0}s", &_cd_mid[.._cd_mid.len().min(16)], _cd_left, _slot_left, _wait);
@@ -8908,7 +8909,7 @@ impl ConsensusEngine {
                     _ => {
                         warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row and no parent maze_state minerid - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
                         self.note_producer_gate(&format!("winner_no_minerid_{block_id}"));
-                        *self.next_block_time.write() = now + 5.0;
+                        *self.next_block_time.write() = now + crate::types::unreachable_wait(now, crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id));
                         return Ok(None);
                     }
                 }
@@ -8930,12 +8931,25 @@ impl ConsensusEngine {
             warn!("[SLOWPREP-RELAY] draw winner {} rank {rank} not hosted, parent age {:.0}s - preparing foreign sign relay (prep_ms={} cached={_draw_cached})", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0, _prep_t0.elapsed().as_millis());
             self.note_producer_gate(&format!("foreign_relay_rank{rank}_parent_age{:.0}s", now - parent_ts0));
         }
+        // STALL-BOUNDED-WAIT pre-check: winner not hosted and
+        // no peers => foreign relay cannot reach anyone (seed
+        // stall 14116 peers0, prep 14.3s burned per dead rank).
+        // Wait only to next rank boundary, no prep burned.
+        if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT
+            && !active_miner_ids.contains(&winner_minerid) && peer_count == 0 {
+            let _bnd = crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id);
+            let _wait = crate::types::unreachable_wait(now, _bnd);
+            warn!("[STALL-BOUNDED] block {block_id}: winner {} rank {rank} unreachable (not hosted, no peers) - waiting {_wait:.1}s to next rank boundary, no prep burned", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
+            self.note_producer_gate(&format!("winner_unreachable_wait_rank_{block_id}_rank{rank}_wait{_wait:.0}s"));
+            *self.next_block_time.write() = now + _wait;
+            return Ok(None);
+        }
         let Some(winner_miner) = self.db.get_miner(&winner_minerid)? else {
             warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_minerid[..winner_minerid.len().min(16)]);
             // ALL-CAUSES-6 missing miner row gate.
             self.note_producer_gate(&format!("winner_miner_row_missing_{block_id}"));
             self.note_takeover_failure(&winner_minerid);
-            *self.next_block_time.write() = now + 5.0;
+            *self.next_block_time.write() = now + crate::types::unreachable_wait(now, crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id));
             return Ok(None);
         };
 
@@ -9721,6 +9735,7 @@ impl ConsensusEngine {
             block_hash,
             snapshot: snap,
             created_at: now,
+            rank_boundary_ts: crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id),
             sealed_pending: pending_updates,
         }))
     }
@@ -29910,7 +29925,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "bias-catchup-rank0-immediate";
+pub const BUILD_MARKER: &str = "bias2-catchup6-immediate";
 /// BUILD-GATE (see node.py): P2P hello build_marker must equal
 /// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
 /// Miner WS unaffected. Marker is a claim only; consensus
@@ -29925,7 +29940,10 @@ pub fn build_gate_ok(marker: Option<&str>) -> bool {
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 21] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 24] = [
+    "bias2-catchup6-immediate",
+    "stall-bounded-wait-immediate",
+    "bias-catchup-rank0-immediate",
     "no-isolated-mutation-immediate",
     "no-isolated-mutation-13800",
     "no-isolated-expiry-14000",
@@ -30225,13 +30243,43 @@ pub const ISSUE6_RANK_SLOT_SEC: f64 = 15.0;
 // marker. Catch-up toward proven catch new_size cap base+3/block;
 // rank rebased floor(max(0,age-SPACING_MIN)/slot) mod n.
 pub const BIAS_CATCHUP_MARKER: &str = "bias-catchup-rank0-immediate";
+// STALL-BOUNDED-WAIT (see node.py): producer policy only,
+// verify/rank/draw unchanged. Bias rules iff parent marker in
+// bias_rule_marker set (new marker never drops catch-up/rank0).
+// Dead winner: pre-check before expensive prep, wait only to
+// next rank boundary; sign deadline boundary+2s grace. Bound
+// per dead rank = one 15s slot + 2s + cached reprep.
+pub const STALL_BOUNDED_MARKER: &str = "stall-bounded-wait-immediate";
+// BIAS2 (see node.py): cap +6 iff parent marker bias2, +3
+// exact on bias/stall parents; future ts cap now+30 on
+// bias2 parent. Straight-to-proven forgeable, cap rate-limits.
+pub const BIAS2_MARKER: &str = "bias2-catchup6-immediate";
+pub fn bias_rule_marker(marker: &str) -> bool {
+    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER
+}
+pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height: u64) -> f64 {
+    if height >= ISSUE6_ACTIVATION_HEIGHT || height == 0 {
+        let base = if bias_rule_marker(parent_marker) { SPACING_MIN } else { 0.0 };
+        parent_ts + base + (rank as f64 + 1.0) * ISSUE6_RANK_SLOT_SEC
+    } else {
+        parent_ts + (rank as f64 + 1.0) * rank_slot_sec(height)
+    }
+}
+pub fn bounded_sign_window(window: f64, now: f64, boundary_ts: f64) -> f64 {
+    (boundary_ts - now + 2.0).min(window).max(2.0)
+}
+pub fn unix_now_f64() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
+pub fn unreachable_wait(now: f64, boundary_ts: f64) -> f64 {
+    (boundary_ts - now).min(15.0).max(0.5)
+}
 pub const BIAS_CATCHUP_MAX_STEP: i64 = 3;
+pub const BIAS2_CATCHUP_MAX_STEP: i64 = 6;
 pub fn block_marker(block: &Value) -> &str {
     block.get("build_marker").or_else(|| block.get("build"))
         .and_then(Value::as_str).unwrap_or("")
 }
 pub fn mutation_era_marker(marker: &str) -> bool {
-    marker == "no-isolated-mutation-immediate" || marker == BIAS_CATCHUP_MARKER
+    marker == "no-isolated-mutation-immediate" || bias_rule_marker(marker)
 }
 /// FAST-FAIL sign windows (see node.py): broadcast/host-unknown
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
@@ -30676,7 +30724,7 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
     }
     let mut touched: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut shrunk_out: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let bias = block_marker(parent) == BIAS_CATCHUP_MARKER;
+    let bias = bias_rule_marker(block_marker(parent));
     if let Some(upds) = parent.get("maze_updates").and_then(Value::as_array) {
         for u in upds {
             let mid = u.get("maze_id").and_then(Value::as_str).unwrap_or("");
@@ -30698,7 +30746,8 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
                     // new_size; move toward it, total cap base+3,
                     // never above proven, never down.
                     if sz != psz + 1 || psz < MIN_MAZE_SIZE as i64 || sz > 255 { continue; }
-                    let target = sz.min(base_sz + BIAS_CATCHUP_MAX_STEP);
+                    let cap = if block_marker(parent) == BIAS2_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
+                    let target = sz.min(base_sz + cap);
                     if target <= prev_sz { continue; }
                     sz = target;
                 } else if psz != prev_sz || sz != prev_sz + 1 || sz > base_sz + 1 { continue; }
@@ -30789,7 +30838,7 @@ pub fn global_rank(ts: f64, parent_ts: f64, n: usize, height: u64, parent_marker
     if n <= 1 { return 0; }
     if height >= ISSUE6_ACTIVATION_HEIGHT {
         if ts <= parent_ts { return 0; }
-        if parent_marker == BIAS_CATCHUP_MARKER {
+        if bias_rule_marker(parent_marker) {
             return (((ts - parent_ts - SPACING_MIN).max(0.0)
                 / ISSUE6_RANK_SLOT_SEC) as usize) % n;
         }
@@ -37789,8 +37838,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         // LOG-RELOOK-4: no backoff here reprepared the
                         // same rank-cap candidate every 500ms (full
                         // pending validation + snapshot) forever.
-                        warn!("[LOG-RELOOK-4] block #{} winner {} unreachable local+relay - backing off 5s", cand.block_id, cand.winner_miner_id);
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _wait = crate::types::unreachable_wait(crate::types::unix_now_f64(), cand.rank_boundary_ts);
+                        warn!("[STALL-BOUNDED] block #{} winner {} unreachable local+relay - waiting {_wait:.1}s to next rank boundary", cand.block_id, cand.winner_miner_id);
+                        tokio::time::sleep(Duration::from_secs_f64(_wait)).await;
                         continue;
                     }
 
@@ -37815,8 +37865,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if cand.block_id >= 13540 {
                         crate::types::SIGN_LOCAL_WINDOW_SEC
                     } else { 5 };
+                    let _sign_window = if cand.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT {
+                        crate::types::bounded_sign_window(_sign_secs as f64, crate::types::unix_now_f64(), cand.rank_boundary_ts)
+                    } else { _sign_secs as f64 };
                     let _sign_t0 = std::time::Instant::now();
-                    let signed_msg = tokio::time::timeout(Duration::from_secs(_sign_secs), rx).await;
+                    let signed_msg = tokio::time::timeout(Duration::from_secs_f64(_sign_window), rx).await;
                     let signed_block = match signed_msg {
                         Ok(Ok(v)) => v,
                         _ => {
@@ -37826,7 +37879,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             prod_health.record_sign_timeout();
                             warn!(
                                 "[SEAL] signing timed out for block #{} winner={} after {}ms (window {}s)",
-                                cand.block_id, cand.winner_miner_id, _sign_t0.elapsed().as_millis(), _sign_secs
+                                cand.block_id, cand.winner_miner_id, _sign_t0.elapsed().as_millis(), _sign_window
                             );
                             continue;
                         }
