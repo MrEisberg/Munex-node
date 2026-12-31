@@ -777,7 +777,7 @@ REFRESH_CACHE_TTL_SEC = 2 * BLOCK_TIME
 # 0.2s). Start prep this long before tip+BLOCK_TIME so the
 # seal lands on target; sealed ts/rank rules unchanged
 # (stamp max(now,parent+45), rank from sealed ts).
-PRODUCE_PREP_LEAD_SEC = min(15.0, BLOCK_TIME * 0.3)
+PRODUCE_PREP_LEAD_SEC = min(30.0, BLOCK_TIME * 0.6)  # SLOW-BLOCKS-1 lead 30 (was 15), finalize holds to ts-9
 def _refresh_mn(proof):
     """Composite refresh nonce (growthcount<<32)|move_nonce.
     Old miners restart move_nonce per maze version (apply_block
@@ -31437,7 +31437,7 @@ class PoSWConsensus:
         # (adaptive: measured produce cycle, capped), so interval
         # ~= BLOCK_TIME instead of BLOCK_TIME + cycle.
         _lead = getattr(self, "_produce_cycle_ema", None) or PRODUCE_PREP_LEAD_SEC
-        _lead = max(1.0, min(float(_lead), min(15.0, BLOCK_TIME * 0.4)))
+        _lead = max(1.0, min(float(_lead), min(30.0, BLOCK_TIME * 0.6)))
         try:
             _bts = float(block.get("ts", 0) or 0)
         except Exception:
@@ -33776,6 +33776,11 @@ class PoSWConsensus:
             # by the live path (below) and the late-signature path (top
             # of produce_block), so a late signature goes through the
             # exact same checks as a live one.
+            # SLOW-BLOCKS-1: hold seal until stamped ts inside
+            # future cap (+10) after early prep/sign overlap.
+            _hold = float(_stamped_ts) - 9.0 - time.time()
+            if 0.0 < _hold < 40.0:
+                await asyncio.sleep(_hold)
             return await self._seal_signed_block(
                 block_id, prev_hash, winner_miner_id, maze_attestation,
                 _stamped_ts, computed_shrink_factor, _seal_wallet,
@@ -46990,11 +46995,11 @@ class MicroCoreNode:
             await _resp(error="delivery to miner failed (dead socket)", delivery_failed=True)
             return
         try:
-            _signed = await asyncio.wait_for(_fut, timeout=12.0)
+            _signed = await asyncio.wait_for(_fut, timeout=24.0)  # SLOW-BLOCKS-2 host wait < relay window 25 (was 12)
         except (asyncio.TimeoutError, TimeoutError):
             self._r50_relay_late[(_mid, _bid)] = {"peer_address": peer.address, "until": time.time() + 120}
             self._block_sign_futures.pop(_mid, None)
-            await _resp(error="signing timeout (delivered, miner silent 12 s)", delivery_failed=False)
+            await _resp(error="signing timeout (delivered, miner silent 24 s)", delivery_failed=False)
             return
         except Exception as _e:
             self._block_sign_futures.pop(_mid, None)
