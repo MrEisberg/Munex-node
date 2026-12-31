@@ -746,9 +746,11 @@ def _unreachable_wait(now, boundary_ts):
 # age//15 at seal ts, producer attempts ~3x per slot so a live
 # rank is not missed). Host-known relay 15s, local hosted 30s.
 # Producer policy only; verify/rank unchanged.
-SIGN_BROADCAST_WINDOW_SEC = 40  # LONG-BLOCKS-1 was 5: broadcast genius 33/70 timeouts log mybcbwe8
+SIGN_BROADCAST_WINDOW_SEC = 12  # PRESIGN-1 was 40: host-unknown = no fresh REG host / host peer disconnected, no evidence anyone can reply (6 burns blocks 15195-98 log mybvfcf3); host-known relay/local keep full genius window
 SIGN_RELAY_WINDOW_SEC = 40  # RELAPSE-1 was 25
 SIGN_LOCAL_WINDOW_SEC = 44  # RELAPSE-1 was 30: genius sign >30s live log myb8j8x3
+SIGN_REPEAT_TIMEOUT_WINDOW_SEC = 12  # PRESIGN-1: repeat full-window timeout within memory -> short window, first draw full
+SIGN_TIMEOUT_MEMORY_SEC = 180.0
 ISSUE6_TAKEOVER_SEC = 240
 # NO-ISOLATED-1 (see node.rs): deterministic chain-carried
 # liveness from the same 13712 gate. Candidate la/wp/mn (sealed
@@ -33674,6 +33676,12 @@ class PoSWConsensus:
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
                 _ss3_window = (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)
+                _sign_timeout_at = getattr(self.node, "_sign_timeout_at", None)
+                if _sign_timeout_at is None:
+                    _sign_timeout_at = self.node._sign_timeout_at = {}
+                if time.time() - float(_sign_timeout_at.get(str(winner_miner_id), 0) or 0) < SIGN_TIMEOUT_MEMORY_SEC:
+                    logger.warning(f"[PRESIGN-1] block {block_id} winner {winner_miner_id[:16]} timed out recently - short {SIGN_REPEAT_TIMEOUT_WINDOW_SEC}s window")
+                    _ss3_window = min(_ss3_window, SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
                 if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
                     _ss3_window = _bounded_sign_window(_ss3_window, time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
                 _ss3_deadline = time.monotonic() + _ss3_window  # STALL-BOUNDED boundary-aligned (rs parity)
@@ -33707,6 +33715,10 @@ class PoSWConsensus:
             except asyncio.TimeoutError as _sign_timeout_e:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._sign_timeout_total += 1
+                _sta = getattr(self.node, "_sign_timeout_at", None)
+                if _sta is None:
+                    _sta = self.node._sign_timeout_at = {}
+                _sta[str(winner_miner_id)] = time.time()
                 # R48-FIX4-TIMEOUT-1: no slash here. The block was
                 # delivered; the miner may still sign late (a frozen
                 # event loop can delay the reply past 60 s). The hold
