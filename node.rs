@@ -4364,7 +4364,7 @@ impl ConsensusEngine {
                 if ld_widx != ld_rank || takeover_pre {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
                 }
-                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
+                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER || block_marker(&parent) == crate::types::SVFEPOCH_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
                 if block_ts > unix_now_f64() + future_cap {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+{future_cap}"));
                 }
@@ -5576,6 +5576,35 @@ impl ConsensusEngine {
             }
         };
 
+        // ISSUE7: reconcile SVF evidence against verified history:
+        // drop stale rows above tip, upsert supplied history+tip
+        // (replacing fork rows), recompute any epoch fully covered
+        // (incl. epoch completing at tip, absent from snapshot).
+        let _ = self.db.delete_svf_evidence_after(height as i64);
+        {
+            let mut supplied: Vec<&Value> = history_blocks.iter().collect();
+            supplied.push(tip_block);
+            let mut epochs: std::collections::BTreeSet<u64> = Default::default();
+            for b in supplied {
+                if let Some(bid) = b.get("id").and_then(Value::as_u64) {
+                    if crate::svf::svf_active_at(bid) {
+                        if let Ok(ev) = compute_block_evidence(b, bid) {
+                            let eid = bid / SVF_EPOCH_BLOCKS;
+                            epochs.insert(eid);
+                            let _ = self.db.upsert_svf_evidence(eid as i64, bid as i64,
+                                &ev.block_hash, &ev.winner_pubkey, ev.attested_size as i64,
+                                &ev.attestation_weight.to_string(),
+                                i64::from(ev.growth_present), &hex::encode(ev.record_hash));
+                        }
+                    }
+                }
+            }
+            for eid in epochs {
+                // Only recompute when verified blocks cover epoch;
+                // partial epoch keeps snapshot root (authoritative).
+                let _ = crate::state::reconcile_svf_epoch_from_blocks(&self.db, eid);
+            }
+        }
         // Snapshot tip is authoritative for this window: drop any local
         // fork blocks above it so they cannot be served/imported later.
         let _ = self.db.delete_blocks_after(height);
@@ -14408,6 +14437,14 @@ impl Database {
         Ok(Self::rows_to_json(rows).into_iter().next())
     }
 
+    pub fn delete_svf_evidence_after(&self, height: i64) -> Result<(), String> {
+        self.exec_sql("DELETE FROM svf_evidence WHERE height > ?1", &[SqlVal::from(height)])?;
+        Ok(())
+    }
+    pub fn delete_svf_epoch_root(&self, epoch_id: i64) -> Result<(), String> {
+        self.exec_sql("DELETE FROM svf_epoch_roots WHERE epoch_id = ?1", &[SqlVal::from(epoch_id)])?;
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_svf_certificate(
         &self,
@@ -23020,6 +23057,18 @@ impl P2pManager {
                                             let _ = db.delete_blocks_after(common);
                                             let _ = db.rollback_maze_attestations_after(common as i64);
                                             let _ = db.rollback_maze_proofs_after(common as i64);
+                                            // ISSUE7: stale SVF evidence above fork
+                                            // point + straddling epoch roots go;
+                                            // completed epoch roots stay.
+                                            let _ = db.delete_svf_evidence_after(common as i64);
+                                            if let Ok(roots) = db.get_all_svf_epoch_roots() {
+                                                for er in roots {
+                                                    let eid = er.get("epoch_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+                                                    if eid >= 0 && ((eid as u64) + 1) * 100 - 1 > common {
+                                                        let _ = db.delete_svf_epoch_root(eid);
+                                                    }
+                                                }
+                                            }
                                             if let Ok(Some(snap_row)) = db.get_state_snapshot(common as i64) {
                                                 if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&snap_row.snapshot_data) {
                                                     let btree: BTreeMap<String, Value> = map.into_iter().collect();
@@ -28242,12 +28291,17 @@ pub fn epoch_addition_candidates(
     snapshot: &BTreeMap<String, Value>,
     block_id: u64,
 ) -> (BTreeMap<String, Value>, Vec<String>) {
+    // ISSUE7: parent marker decides boundary strictness.
+    let parent_marker = if block_id > 0 {
+        db.get_block_by_id(block_id - 1).ok().flatten()
+            .map(|b| crate::types::block_marker(&b).to_string()).unwrap_or_default()
+    } else { String::new() };
     backfill_svf_epoch_roots(db);
     let mut add: BTreeMap<String, Value> = BTreeMap::new();
     if let Ok(rows) = db.get_all_svf_epoch_roots() {
         for er in rows {
             let eid = er.get("epoch_id").map(value_as_i64).unwrap_or(-1);
-            if eid < 0 || (eid as u64) * crate::svf::SVF_EPOCH_BLOCKS >= block_id {
+            if eid < 0 || ((eid as u64) + 1) * crate::svf::SVF_EPOCH_BLOCKS > block_id {
                 continue;
             }
             let key = format!("svfepoch:{eid}");
@@ -28262,11 +28316,22 @@ pub fn epoch_addition_candidates(
             }
         }
     }
-    let removal: Vec<String> = backfilled_epoch_ids()
+    let mut removal: Vec<String> = backfilled_epoch_ids()
         .into_iter()
         .map(|eid| format!("svfepoch:{eid}"))
         .filter(|k| snapshot.contains_key(k))
         .collect();
+    // ISSUE7 historical boundary: old-marker parent, producer may
+    // not have held just-completed epoch root (snapshot path).
+    // Exact root without that one key is the only extra variant;
+    // new-marker parent inclusion is strict (no removal).
+    if parent_marker != crate::types::SVFEPOCH_MARKER
+        && block_id > 0 && block_id % crate::svf::SVF_EPOCH_BLOCKS == 0 {
+        let key = format!("svfepoch:{}", block_id / crate::svf::SVF_EPOCH_BLOCKS - 1);
+        if snapshot.contains_key(&key) && !removal.contains(&key) {
+            removal.push(key);
+        }
+    }
     (add, removal)
 }
 
@@ -28545,6 +28610,35 @@ pub fn persist_proven_mazeatts(
     }
 }
 
+/// ISSUE7: recompute one epoch's evidence+root from stored
+/// blocks only (each block hash is the stored row's hash; caller
+/// history was hash/phash verified). Returns true iff complete.
+pub fn reconcile_svf_epoch_from_blocks(db: &Database, epoch_id: u64) -> bool {
+    let lo = epoch_id * crate::svf::SVF_EPOCH_BLOCKS;
+    let mut recs: Vec<crate::svf::SvfBlockEvidence> = Vec::new();
+    for bid in lo..lo + crate::svf::SVF_EPOCH_BLOCKS {
+        match db.get_block_by_id(bid) {
+            Ok(Some(blk)) => match crate::svf::compute_block_evidence(&blk, bid) {
+                Ok(ev) => recs.push(ev),
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+    let root = match crate::svf::epoch_root_if_complete(&recs, epoch_id) {
+        Some(r) => r,
+        None => return false,
+    };
+    for ev in &recs {
+        let _ = db.upsert_svf_evidence(epoch_id as i64, ev.block_id as i64,
+            &ev.block_hash, &ev.winner_pubkey, ev.attested_size as i64,
+            &ev.attestation_weight.to_string(), i64::from(ev.growth_present),
+            &hex::encode(ev.record_hash));
+    }
+    db.upsert_svf_epoch_root(epoch_id as i64, &hex::encode(root),
+        crate::svf::SVF_EPOCH_BLOCKS as i64, 1).is_ok()
+}
+
 pub fn build_state_snapshot(
     db: &Database,
     block_id: u64,
@@ -28693,9 +28787,17 @@ pub fn build_state_snapshot(
         );
     }
 
+    // ISSUE7: at a boundary block derive just-completed epoch
+    // root from hash-verified stored blocks if missing (snapshot
+    // producer), so both producer paths seal the same root.
+    if block_id > 0 && block_id % crate::svf::SVF_EPOCH_BLOCKS == 0 {
+        let _ = reconcile_svf_epoch_from_blocks(db, block_id / crate::svf::SVF_EPOCH_BLOCKS - 1);
+    }
     for er in db.get_all_svf_epoch_roots()? {
         let eid = er.get("epoch_id").map(value_as_i64).unwrap_or(-1);
-        if eid < 0 {
+        // ISSUE7: only epochs first-committed by this block;
+        // stale/straddling roots never enter the snapshot.
+        if eid < 0 || ((eid as u64) + 1) * crate::svf::SVF_EPOCH_BLOCKS > block_id {
             continue;
         }
         snap.insert(
@@ -29364,6 +29466,28 @@ mod state_root_local3_tests {
             &bad, &sealed, "", 0, &ins, &cands, &epoch_add, &[], false);
         assert!(!m4.matched);
     }
+
+    #[test]
+    fn issue7_boundary_epoch_remove_only_with_removal_key() {
+        // Append follower snapshot includes svfepoch:146 at 14700;
+        // snapshot producer sealed without it (historical 14700).
+        let mut follower = snap();
+        follower.insert("svfepoch:146".to_string(), json!({"root": "ee", "count": 100}));
+        let sealed_without = state_root_from_snapshot(&snap());
+        let m = state_root_maze_case_match(&follower, &sealed_without, "", 0,
+            &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+            &["svfepoch:146".to_string()], false);
+        assert!(m.matched && m.label.contains("epoch-remove"), "{}", m.label);
+        // New-marker strict: no removal key -> mismatch stays FAIL.
+        let strict = state_root_maze_case_match(&follower, &sealed_without, "", 0,
+            &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &[], false);
+        assert!(!strict.matched);
+        // Inclusion variant exact-matches core.
+        let sealed_with = state_root_from_snapshot(&follower);
+        let core = state_root_maze_case_match(&follower, &sealed_with, "", 0,
+            &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &[], false);
+        assert!(core.matched);
+    }
 }
 
 }
@@ -29933,7 +30057,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "bias3-signwindow-immediate";
+pub const BUILD_MARKER: &str = "svfepoch-boundary-immediate";
 /// BUILD-GATE (see node.py): P2P hello build_marker must equal
 /// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
 /// Miner WS unaffected. Marker is a claim only; consensus
@@ -29948,7 +30072,8 @@ pub fn build_gate_ok(marker: Option<&str>) -> bool {
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 25] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 26] = [
+    "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
     "stall-bounded-wait-immediate",
@@ -30268,8 +30393,16 @@ pub const BIAS2_MARKER: &str = "bias2-catchup6-immediate";
 // now+10 iff parent marker bias3 (consensus, parent-gated);
 // catch-up +6 retained on bias3 parent.
 pub const BIAS3_MARKER: &str = "bias3-signwindow-immediate";
+// SVFEPOCH-BOUNDARY (issue #7, see node.py): epoch e completes at
+// block (e+1)*100-1; its root first commits in block (e+1)*100.
+// Old-marker parent: boundary block may include or exclude the
+// just-completed epoch (historical 14700 exact). New-marker
+// parent: inclusion strict. Snapshot apply rebuilds evidence +
+// completed root from verified history; stale evidence/roots
+// reconciled on snapshot/fork rollback. Bias3 rules retained.
+pub const SVFEPOCH_MARKER: &str = "svfepoch-boundary-immediate";
 pub fn bias_rule_marker(marker: &str) -> bool {
-    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER
+    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER || marker == SVFEPOCH_MARKER
 }
 pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT || height == 0 {
@@ -30760,7 +30893,7 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
                     // new_size; move toward it, total cap base+3,
                     // never above proven, never down.
                     if sz != psz + 1 || psz < MIN_MAZE_SIZE as i64 || sz > 255 { continue; }
-                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
+                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER || block_marker(parent) == SVFEPOCH_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
                     let target = sz.min(base_sz + cap);
                     if target <= prev_sz { continue; }
                     sz = target;
