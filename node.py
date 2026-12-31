@@ -734,7 +734,7 @@ def _bounded_sign_window(window, now, boundary_ts):
     # valid, so waiting for the drawn winner beats transferring
     # the block to a faster signer at a higher rank. At least
     # 2s, never above the normal window.
-    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 20.0))
+    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 35.0))
 def _unreachable_wait(now, boundary_ts):
     return max(0.5, min(15.0, float(boundary_ts) - float(now)))
 # FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
@@ -745,7 +745,7 @@ def _unreachable_wait(now, boundary_ts):
 # age//15 at seal ts, producer attempts ~3x per slot so a live
 # rank is not missed). Host-known relay 15s, local hosted 30s.
 # Producer policy only; verify/rank unchanged.
-SIGN_BROADCAST_WINDOW_SEC = 5
+SIGN_BROADCAST_WINDOW_SEC = 40  # LONG-BLOCKS-1 was 5: broadcast genius 33/70 timeouts log mybcbwe8
 SIGN_RELAY_WINDOW_SEC = 40  # RELAPSE-1 was 25
 SIGN_LOCAL_WINDOW_SEC = 44  # RELAPSE-1 was 30: genius sign >30s live log myb8j8x3
 ISSUE6_TAKEOVER_SEC = 240
