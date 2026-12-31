@@ -751,6 +751,8 @@ SIGN_RELAY_WINDOW_SEC = 40  # RELAPSE-1 was 25
 SIGN_LOCAL_WINDOW_SEC = 44  # RELAPSE-1 was 30: genius sign >30s live log myb8j8x3
 SIGN_REPEAT_TIMEOUT_WINDOW_SEC = 12  # PRESIGN-1: repeat full-window timeout within memory -> short window, first draw full
 SIGN_TIMEOUT_MEMORY_SEC = 180.0
+PRESIGN_K = 8  # SIGN-READY pipeline top-K max (producer policy, no consensus change)
+PRESIGN_PREP_BUDGET_SEC = 8.0  # adaptive K: stop adding variants past budget once >=3 dispatched
 ISSUE6_TAKEOVER_SEC = 240
 # NO-ISOLATED-1 (see node.rs): deterministic chain-carried
 # liveness from the same 13712 gate. Candidate la/wp/mn (sealed
@@ -33604,213 +33606,242 @@ class PoSWConsensus:
             self._produce_stage_at = time.monotonic()
             if "takeover" not in str(getattr(self.node, "_producer_gate", "")) and "swap" not in str(getattr(self.node, "_producer_gate", "")):
                 self._set_gate(f"candidate_prepared_{block_id}_winner{winner_miner_id[:16]}_rank{rank}")
-            logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
-            try:
-                future = asyncio.get_event_loop().create_future()
-                self.node._block_sign_futures[winner_miner_id] = future
-                # V10: nodes cannot be miners — the winner is always an
-                # external miner; the block is signed over its WS.
-                # R49-FIX4B-1: capture the live websocket object the block
-                # is about to be sent on. At the 60 s timeout the current
-                # miner_websockets entry is compared with this object: a
-                # different object (miner reconnected) or no entry (socket
-                # gone) means the delivery channel died during the wait.
-                _r49_send_ws = self.node.miner_websockets.get(winner_miner_id)
-                # R50-LOTTERY-1: a foreign winner is delivered by
-                # relay -- MSG_SIGN_REQ to the host peer, which
-                # sends the identical produce_block to its local
-                # miner and returns the signed block. _r49_send_ws
-                # stays the local socket (None for a foreign
-                # winner); the timeout branch below treats a relay
-                # timeout per the host's assessment (see
-                # _R50RelayTimeoutError). A failed enqueue is a
-                # delivery failure, exactly like a dead local
-                # socket: no slash, redraw.
-                if _r50_foreign_winner or _log_relook_broadcast:
-                    _r48_delivered = await self.node._r50_send_sign_req(
-                        _r50_host_peer, winner_miner_id, unsigned_block,
-                        [tx['tx_hash'] for tx in executed_txs],
-                        prev_hash, block_id)
-                else:
-                    _r48_delivered = await self.node.send_to_miner(winner_miner_id, {
-                        "type": "produce_block",
-                        "block": unsigned_block,
-                        "pending_txs": [tx['tx_hash'] for tx in executed_txs],
-                        "prev_hash": prev_hash,
-                        "height": block_id,
-                    })
-                if not _r48_delivered:
-                    # R48-FIX4-DELIVERY-1: the block never reached the
-                    # miner (dead socket / no websocket) — that is the
-                    # node's failure, not a signing refusal. No slash
-                    # and no 60 s wait: drop the future, roll the
-                    # credit back and redraw. A miner cannot be blamed
-                    # for a block it never received.
-                    self.node._block_sign_futures.pop(winner_miner_id, None)
-                    self.node._late_sign_hold.pop(block_id, None)
-                    logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
-                    self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
-                    await _rollback_producer_credit()
-                    self.node._next_block_time = time.time() + _unreachable_wait(time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
-                    return False
-                # R48-FIX4-LATE-1: retain the staged block so a
-                # signature arriving after the 60 s wait can still be
-                # accepted (late check at the top of produce_block
-                # and the block_signed handler). Dropped on seal, on
-                # delivery failure, and when the refusal is finalised
-                # at redraw.
-                self.node._late_sign_hold[block_id] = {
-                    "winner_miner_id": winner_miner_id,
-                    "unsigned_block": unsigned_block,
-                    "staged": staged,
-                    "lottery_draw": _lottery_draw,
-                    "maze_attestation": maze_attestation,
-                    "_stamped_ts": _stamped_ts,
-                    "computed_shrink_factor": computed_shrink_factor,
-                    "_seal_wallet": _seal_wallet,
-                    "_seal_pre_bal": _seal_pre_bal,
-                }
-                # SEAL-STALL-3: if the winner reconnects during the
-                # wait (new websocket object), re-deliver produce_block
-                # on the new socket instead of timing out on a dead
-                # channel (log 2026-12-21: 2 of 3 winners lost this
-                # way). Same 60s total deadline, same future.
-                _ss3_window = (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)
-                _sign_timeout_at = getattr(self.node, "_sign_timeout_at", None)
-                if _sign_timeout_at is None:
-                    _sign_timeout_at = self.node._sign_timeout_at = {}
-                if time.time() - float(_sign_timeout_at.get(str(winner_miner_id), 0) or 0) < SIGN_TIMEOUT_MEMORY_SEC:
-                    logger.warning(f"[PRESIGN-1] block {block_id} winner {winner_miner_id[:16]} timed out recently - short {SIGN_REPEAT_TIMEOUT_WINDOW_SEC}s window")
-                    _ss3_window = min(_ss3_window, SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
-                if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
-                    _ss3_window = _bounded_sign_window(_ss3_window, time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
-                _ss3_deadline = time.monotonic() + _ss3_window  # STALL-BOUNDED boundary-aligned (rs parity)
-                _ss4_winner_reconnected = False
-                while True:
-                    _ss3_left = _ss3_deadline - time.monotonic()
-                    if _ss3_left <= 0:
-                        raise asyncio.TimeoutError()
+            # PRESIGN-2 parallel rank pre-sign K=3 (py parity with
+            # node.rs): stage rank r+1/r+2 variants stamped in
+            # their slots, dispatch all sign requests concurrently,
+            # earliest rank signed by its deadline seals. Rank /
+            # lottery entitlement decides, never fastest signer:
+            # a later variant signed early waits until every
+            # earlier rank signs or its deadline passes. Windows
+            # unchanged. Producer policy only, verify unchanged.
+            _presign = [{
+                "rank": int(rank), "winner_miner_id": winner_miner_id,
+                "maze_attestation": maze_attestation, "stamped_ts": _stamped_ts,
+                "lottery_draw": _lottery_draw, "seal_wallet": _seal_wallet,
+                "seal_pre_bal": _seal_pre_bal, "staged": staged,
+                "unsigned_block": unsigned_block,
+                "foreign_host_peer": _r50_host_peer,
+                "foreign": _r50_foreign_winner, "broadcast": _log_relook_broadcast,
+            }]
+            _sign_timeout_at = getattr(self.node, "_sign_timeout_at", None)
+            if _sign_timeout_at is None:
+                _sign_timeout_at = self.node._sign_timeout_at = {}
+            async def _dispatch_entry(_e):
+                    _e["future"] = asyncio.get_event_loop().create_future()
+                    self.node._block_sign_futures[_e["winner_miner_id"]] = _e["future"]
+                    _e["send_ws"] = self.node.miner_websockets.get(_e["winner_miner_id"])
+                    _e["reconnected"] = False
                     try:
-                        signed_block = await asyncio.wait_for(asyncio.shield(future), timeout=min(2.0, _ss3_left))
-                        break
-                    except asyncio.TimeoutError:
-                        if _r50_foreign_winner or _log_relook_broadcast:
-                            continue
-                        _ss3_cur_ws = self.node.miner_websockets.get(winner_miner_id)
-                        if _ss3_cur_ws is not None and _ss3_cur_ws is not _r49_send_ws:
-                            logger.info(f"[SEAL-STALL-3] winner {winner_miner_id[:16]} reconnected during signing wait block {block_id} - re-delivering produce_block")
-                            _r49_send_ws = _ss3_cur_ws
-                            _ss4_winner_reconnected = True
-                            await self.node.send_to_miner(winner_miner_id, {
+                        if _e["foreign"] or _e["broadcast"]:
+                            _e["sent"] = await self.node._r50_send_sign_req(
+                                _e["foreign_host_peer"], _e["winner_miner_id"], _e["unsigned_block"],
+                                [tx['tx_hash'] for tx in _e["staged"]["executed_txs"]],
+                                prev_hash, block_id)
+                        else:
+                            _e["sent"] = await self.node.send_to_miner(_e["winner_miner_id"], {
                                 "type": "produce_block",
-                                "block": unsigned_block,
-                                "pending_txs": [tx['tx_hash'] for tx in executed_txs],
+                                "block": _e["unsigned_block"],
+                                "pending_txs": [tx['tx_hash'] for tx in _e["staged"]["executed_txs"]],
                                 "prev_hash": prev_hash,
                                 "height": block_id,
                             })
-                self.node._block_sign_futures.pop(winner_miner_id, None)
+                    except Exception:
+                        _e["sent"] = False
+                    _w = (SIGN_BROADCAST_WINDOW_SEC if _e["broadcast"] else SIGN_RELAY_WINDOW_SEC if _e["foreign"] else SIGN_LOCAL_WINDOW_SEC)
+                    if time.time() - float(_sign_timeout_at.get(str(_e["winner_miner_id"]), 0) or 0) < SIGN_TIMEOUT_MEMORY_SEC:
+                        logger.warning(f"[PRESIGN-1] block {block_id} winner {_e['winner_miner_id'][:16]} timed out recently - short {SIGN_REPEAT_TIMEOUT_WINDOW_SEC}s window")
+                        _w = min(_w, SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
+                    if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
+                        _w = _bounded_sign_window(_w, time.time(), _rank_boundary_ts(float(prev_ts), _e["rank"], _block_marker(latest), block_id))
+                    _e["deadline"] = time.monotonic() + _w
+                    _e["dispatch_at"] = time.monotonic()
+                    _e["signed_block"] = None
+                    if _e["sent"]:
+                        _sp_map = getattr(self.node, "_sign_priority_until", None)
+                        if _sp_map is None:
+                            _sp_map = self.node._sign_priority_until = {}
+                        _sp_map[str(_e["winner_miner_id"])] = time.time() + _w + 5.0
+            await _dispatch_entry(_presign[0])
+            if (block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and _lottery_draw
+                    and int(_lottery_draw.get("winner_index", -1)) == int(rank)
+                    and len(passing) > 1):
+                _prep_t0 = time.monotonic()
+                for _off in range(1, PRESIGN_K):
+                    if len(_presign) >= 3 and time.monotonic() - _prep_t0 > PRESIGN_PREP_BUDGET_SEC:
+                        logger.warning(f"[SIGN-READY] block {block_id} adaptive K stop at {len(_presign)} variants prep_budget {time.monotonic() - _prep_t0:.1f}s")
+                        break
+                    try:
+                        _vrank = (int(rank) + _off) % len(passing)
+                        _vrow = passing[_vrank][1]
+                        _vmaze = str(_vrow.get("maze_id", "") or "")
+                        _vmid = _vrow.get("minerid")
+                        if not _vmid:
+                            _vwrow = await self.maze_repo.get_by_maze_id(_vmaze)
+                            _vmid = (_vwrow or {}).get("minerid")
+                        if not _vmid or any(_e["winner_miner_id"] == _vmid for _e in _presign):
+                            continue
+                        _vminer = await self.miner_repo.get(_vmid)
+                        if not _vminer or not _vminer.get("wallet"):
+                            continue
+                        _vwallet = _vminer["wallet"]
+                        _vpre = int(await self.balance_repo.get(_vwallet) or 0)
+                        _vatt = {"maze_id": _vmaze, "pubkey": _vmaze,
+                                 "size": int(_vrow["size"]), "block": block_id}
+                        _vld_cands = []
+                        for _c in _ld_cands:
+                            _cc = dict(_c)
+                            _mid2 = str(_cc.get("maze_id", "")); _k2 = _mid2.lower()
+                            _pla2, _pwp2, _pmn2 = _parent_live.get(_k2, (0, "", 0))
+                            _proof2 = _selected_refresh_map.get(_k2) or {}
+                            _is_ref2 = _k2 in _refreshed_keys
+                            _cc["la"] = int(block_id) if (_is_ref2 or _mid2 == _vmaze) else (int(_pla2) if _k2 in _parent_live else int(block_id) - 1)
+                            _cc["wp"] = _pwp2 or str(_proof2.get("pub", "") or "") or (_mid2 if _mid2 == _vmaze else "")
+                            _vld_cands.append(_cc)
+                        _vld = {"candidates": _vld_cands, "rank": int(_vrank),
+                                "winner_index": int(_vrank), "takeover": False,
+                                "eligible_commitment": _eligible_commitment_live(_vld_cands),
+                                "eligible_count": len(_vld_cands)}
+                        if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
+                            _vld["mn_floor"] = _lottery_draw.get("mn_floor", {})
+                        _vstamped = float(_stamped_ts) + _off * ISSUE6_RANK_SLOT_SEC
+                        _vstaged = None
+                        try:
+                            async with await self.node.db.transaction():
+                                _vstaged = await self._stage_block_candidate(
+                                    block_id, prev_hash, _vmid, _vatt,
+                                    _att_proof, _vstamped,
+                                    computed_shrink_factor, _vwallet, _vpre,
+                                    pending_snap=list(_r70_pend_snap),
+                                    lottery_draw=_vld)
+                                raise _StageRollback()
+                        except _StageRollback:
+                            pass
+                        if not _vstaged:
+                            continue
+                        _vhost = self.node._r50_foreign_host_peer(_vmid)
+                        _vforeign = bool(_vhost is not None and _vmid not in self.node.miner_websockets)
+                        _presign.append({
+                            "rank": int(_vrank), "winner_miner_id": _vmid,
+                            "maze_attestation": _vatt, "stamped_ts": _vstamped,
+                            "lottery_draw": _vld, "seal_wallet": _vwallet,
+                            "seal_pre_bal": _vpre, "staged": _vstaged,
+                            "unsigned_block": _vstaged["unsigned_block"],
+                            "foreign_host_peer": _vhost,
+                            "foreign": _vforeign,
+                            "broadcast": bool(not _vforeign and _vmid not in self.node.miner_websockets),
+                        })
+                        await _dispatch_entry(_presign[-1])
+                    except Exception as _ve:
+                        logger.warning(f"[PRESIGN-2] block {block_id} variant rank+{_off} staging failed ({type(_ve).__name__}: {_ve}) - skipping variant")
+                        continue
+            if len(_presign) > 1:
+                logger.warning(f"[SIGN-READY] block {block_id} dispatched {len(_presign)} rank variants ranks={[ _e['rank'] for _e in _presign]}")
+            logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
+            if not any(_e["sent"] for _e in _presign):
+                for _e in _presign:
+                    self.node._block_sign_futures.pop(_e["winner_miner_id"], None)
                 self.node._late_sign_hold.pop(block_id, None)
-                stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
-                block_hash = hashlib.sha256(canonical_json_bytes(stripped)).hexdigest()
-            except asyncio.TimeoutError as _sign_timeout_e:
-                self.node._block_sign_futures.pop(winner_miner_id, None)
+                logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
+                self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
+                await _rollback_producer_credit()
+                self.node._next_block_time = time.time() + _unreachable_wait(time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
+                return False
+            # Late-sign hold for the base rank only (existing path).
+            self.node._late_sign_hold[block_id] = {
+                "winner_miner_id": winner_miner_id,
+                "unsigned_block": unsigned_block,
+                "staged": staged,
+                "lottery_draw": _lottery_draw,
+                "maze_attestation": maze_attestation,
+                "_stamped_ts": _stamped_ts,
+                "computed_shrink_factor": computed_shrink_factor,
+                "_seal_wallet": _seal_wallet,
+                "_seal_pre_bal": _seal_pre_bal,
+            }
+            _chosen = None
+            _imported = False
+            while True:
+                if int(getattr(self.node, "height", block_id) or block_id) != int(block_id):
+                    _imported = True
+                    break
+                for _e in _presign:
+                    _f = _e["future"]
+                    if _e["signed_block"] is None and _f.done():
+                        if _f.exception() is None:
+                            _sb = _f.result()
+                            if isinstance(_sb, dict) and _sb.get("signature"):
+                                logger.warning(f"[SIGN-READY] block {block_id} rank{_e['rank']} winner={_e['winner_miner_id'][:16]} signed latency_ms={int((time.monotonic() - _e.get('dispatch_at', time.monotonic())) * 1000)}")
+                                _e["signed_block"] = _sb
+                            else:
+                                _e["sent"] = False
+                        else:
+                            _e["sent"] = False
+                    # Reconnect redelivery (local entries only).
+                    if _e["sent"] and _e["signed_block"] is None and not _e["foreign"] and not _e["broadcast"]:
+                        _cur_ws = self.node.miner_websockets.get(_e["winner_miner_id"])
+                        if _cur_ws is not None and _cur_ws is not _e["send_ws"]:
+                            logger.info(f"[SEAL-STALL-3] winner {_e['winner_miner_id'][:16]} reconnected during signing wait block {block_id} - re-delivering produce_block")
+                            _e["send_ws"] = _cur_ws
+                            _e["reconnected"] = True
+                            await self.node.send_to_miner(_e["winner_miner_id"], {
+                                "type": "produce_block",
+                                "block": _e["unsigned_block"],
+                                "pending_txs": [tx['tx_hash'] for tx in _e["staged"]["executed_txs"]],
+                                "prev_hash": prev_hash,
+                                "height": block_id,
+                            })
+                _now_m = time.monotonic()
+                _decided = False
+                for _idx, _e in enumerate(_presign):
+                    if _e["signed_block"] is not None:
+                        _chosen = _idx
+                        _decided = True
+                        break
+                    if _e["sent"] and _now_m < _e["deadline"]:
+                        break
+                if _decided:
+                    break
+                if all((not _e["sent"]) or _now_m >= _e["deadline"] for _e in _presign):
+                    break
+                await asyncio.sleep(0.1)
+            for _e in _presign:
+                self.node._block_sign_futures.pop(_e["winner_miner_id"], None)
+                _sp_map = getattr(self.node, "_sign_priority_until", None) or {}
+                _sp_map.pop(str(_e["winner_miner_id"]), None)
+            if _imported:
+                logger.warning(f"[PRESIGN-2] block {block_id} imported while pre-sign waiting - discarding variants")
+                self.node._late_sign_hold.pop(block_id, None)
+                return False
+            if _chosen is None:
                 self.node._sign_timeout_total += 1
-                _sta = getattr(self.node, "_sign_timeout_at", None)
-                if _sta is None:
-                    _sta = self.node._sign_timeout_at = {}
-                _sta[str(winner_miner_id)] = time.time()
-                # R48-FIX4-TIMEOUT-1: no slash here. The block was
-                # delivered; the miner may still sign late (a frozen
-                # event loop can delay the reply past 60 s). The hold
-                # above is kept: a valid late signature seals the
-                # block with no slash, and if none arrives by the next
-                # attempt for this block the refusal is finalised
-                # (slashed) at redraw — see the top of produce_block.
-                # R49-FIX4B-2: socket-death check at the 60 s timeout
-                # (F2: miner4 signed block 285 but the signature never
-                # arrived -- its connection had dropped mid-wait -- and
-                # the redraw slashed it for "never signed"). The block
-                # was delivered on _r49_send_ws; if the winner's socket
-                # is gone, replaced (reconnected), or provably dead now,
-                # the delivery channel died during the wait, so this is
-                # a delivery failure, not a refusal: flag the hold and
-                # the redraw skips the refusal slash. If the very same
-                # socket is still live, the refusal path is unchanged.
-                # A half-open TCP peer (no RST/FIN) is provable by none
-                # of these probes -- that case can still slash (known
-                # fix-6 limitation), exactly as before.
-                _r49_dead_reason = ""
-                if _r50_foreign_winner or _log_relook_broadcast:
-                    # R50-LOTTERY-1: a relayed delivery has no local
-                    # socket, so the dead-socket probes below would
-                    # always fire. The host's assessment decides: a
-                    # RESP-timeout (host delivered, miner silent
-                    # 50 s) is a genuine refusal -- unless the host
-                    # peer is gone now, in which case the request
-                    # may never have reached the miner. No RESP at
-                    # all (plain 60 s wait_for timeout) is a
-                    # delivery failure, never a refusal.
-                    if isinstance(_sign_timeout_e, _R50RelayTimeoutError):
-                        if self.node._r50_foreign_host_peer(winner_miner_id) is None:
-                            _r49_dead_reason = "relay host gone at timeout (request may never have reached the miner)"
-                    else:
-                        _r49_dead_reason = "relay host did not reply within 60 s (request may never have reached the miner)"
-                else:
-                    _r49_cur_ws = self.node.miner_websockets.get(winner_miner_id)
-                    if _r49_cur_ws is None:
-                        _r49_dead_reason = "no websocket for winner at timeout (socket gone)"
-                    elif _r49_cur_ws is not _r49_send_ws:
-                        _r49_dead_reason = "winner reconnected during the wait (websocket object replaced)"
-                    elif _ss4_winner_reconnected:
-                        # SEAL-STALL-4: redelivery updated _r49_send_ws,
-                        # hiding the replaced-socket evidence R49 uses;
-                        # a winner whose channel died mid-wait (log
-                        # __11: reconnected, then slashed for refusal)
-                        # is a delivery failure, not a refusal.
-                        _r49_dead_reason = "winner reconnected during the wait (delivery channel died, produce_block re-delivered)"
-                    elif self.node._miner_ws_transport_dead(_r49_cur_ws):
-                        _r49_dead_reason = "current socket provably dead (transport closing)"
-                if _r49_dead_reason:
-                    _r49_hold = self.node._late_sign_hold.get(block_id)
-                    if _r49_hold is not None:
-                        _r49_hold["r49_delivery_failed"] = True
-                        _r49_hold["r49_delivery_reason"] = _r49_dead_reason
-                    logger.warning(f"[R49-FIX4B] Miner {winner_miner_id[:16]} timed out producing block {block_id} -- delivery channel died during the wait ({_r49_dead_reason}); holding for a late signature, no refusal slash at redraw")
-                else:
-                    logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
+                for _e in _presign:
+                    if _e["sent"]:
+                        _sign_timeout_at[str(_e["winner_miner_id"])] = time.time()
+                logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
                 self._set_gate(f"signing_timeout_{block_id}_winner{winner_miner_id[:16]}")
                 self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
-                # LOG6-4: redraw immediately, next hosted candidate.
                 self.node._next_block_time = time.time()
                 return False
-            except Exception as e:
-                self.node._block_sign_futures.pop(winner_miner_id, None)
-                self.node._late_sign_hold.pop(block_id, None)
-                logger.error(f"[PoSW] Error receiving signed block from {winner_miner_id[:16]}: {e} — skipping block {block_id}")
-                # MINER-MEDIUM-3: a transport/transient error is not a
-                # refusal - no slash. A delivered timeout is slashed
-                # at redraw (R48-FIX4-TIMEOUT-1), not here either.
-                self._heal_note_failure(block_id, winner_miner_id, "signing error")
-                await _rollback_producer_credit()
-                self.node._next_block_time = time.time() + 5.0
-                return False
-
-
-            # R48-FIX4-LATE-1: the tamper check, self-verify, Stage 2
-            # re-stage and seal now live in _seal_signed_block, shared
-            # by the live path (below) and the late-signature path (top
-            # of produce_block), so a late signature goes through the
-            # exact same checks as a live one.
-            # SLOW-BLOCKS-1: hold seal until stamped ts inside
-            # future cap (+10) after early prep/sign overlap.
-            _hold = float(_stamped_ts) - 9.0 - time.time()
+            # Penalise only earlier ranks that blocked the seal.
+            for _e in _presign[:_chosen]:
+                if _e["sent"]:
+                    _sign_timeout_at[str(_e["winner_miner_id"])] = time.time()
+                self._heal_note_failure(block_id, _e["winner_miner_id"], "signing timeout")
+            _ce = _presign[_chosen]
+            if _chosen > 0:
+                logger.warning(f"[PRESIGN-2] block {block_id} sealing rank{_ce['rank']} variant winner={_ce['winner_miner_id'][:16]} after earlier rank(s) unsigned")
+            self.node._late_sign_hold.pop(block_id, None)
+            signed_block = _ce["signed_block"]
+            stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
+            block_hash = hashlib.sha256(canonical_json_bytes(stripped)).hexdigest()
+            _hold = float(_ce["stamped_ts"]) - 9.0 - time.time()
             if 0.0 < _hold < 40.0:
                 await asyncio.sleep(_hold)
             return await self._seal_signed_block(
-                block_id, prev_hash, winner_miner_id, maze_attestation,
-                _stamped_ts, computed_shrink_factor, _seal_wallet,
-                _seal_pre_bal, _lottery_draw, unsigned_block, staged,
+                block_id, prev_hash, _ce["winner_miner_id"], _ce["maze_attestation"],
+                _ce["stamped_ts"], computed_shrink_factor, _ce["seal_wallet"],
+                _ce["seal_pre_bal"], _ce["lottery_draw"], _ce["unsigned_block"], _ce["staged"],
                 signed_block, block_hash)
 
     @staticmethod
@@ -48643,6 +48674,18 @@ class MicroCoreNode:
                                         _rl_entry[1] = 0
                                     await ws.send_json({"type": "error", "message": "Rate limit exceeded"})
                                     continue
+                            # SIGN-READY throttle: non-essential reads
+                            # from a drawn top-K miner slow_down'd
+                            # (bounded 2s retry), recv loop never
+                            # blocks so block_signed never queues
+                            # behind throttled work. Old miners
+                            # already handle slow_down; no new types.
+                            _sp = getattr(self, "_sign_priority_until", None) or {}
+                            if (msg_type in ("get_balance", "get_balances", "get_status", "get_rich_list", "get_maze_state", "get_miners")
+                                    and session and session.get("miner_id")
+                                    and float(_sp.get(str(session["miner_id"]), 0) or 0) > time.time()):
+                                await ws.send_json({"type": "slow_down", "message": "sign priority: retry after seal", "retry_after_ms": 2000})
+                                continue
                             await self._handle_ws_message(ws, data, client_ip)
                             if data.get("miner_id") and not miner_id:
                                 miner_id = data["miner_id"]
