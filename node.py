@@ -696,7 +696,14 @@ BIAS2_MARKER = "bias2-catchup6-immediate"
 # bias3 parent. Immediate, parent-marker gated, no activation
 # height; bias2 parents keep cap+30 exact historical.
 BIAS3_MARKER = "bias3-signwindow-immediate"
-BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER})
+# SVFEPOCH-BOUNDARY (issue #7): epoch e completes at block
+# (e+1)*100-1; root first commits in block (e+1)*100. Old-marker
+# parent boundary may include/exclude just-completed epoch
+# (historical 14700); new-marker parent inclusion strict.
+# Snapshot apply rebuilds evidence + completed root; stale
+# evidence/roots reconciled. Bias3 rules retained.
+SVFEPOCH_MARKER = "svfepoch-boundary-immediate"
+BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER})
 BIAS_CATCHUP_MAX_STEP = 3
 BIAS2_CATCHUP_MAX_STEP = 6
 # Markers whose blocks were sealed under mutation rules: absent
@@ -705,7 +712,7 @@ BIAS2_CATCHUP_MAX_STEP = 6
 # first mutation block keep the old allowance exact.
 MUTATION_ERA_MARKERS = frozenset(
     {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER,
-     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER})
+     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER})
 def _block_marker(block):
     if isinstance(block, dict):
         return str(block.get("build_marker") or block.get("build") or "")
@@ -1239,7 +1246,7 @@ def _derived_eligible(parent, height=0, current_block=None):
                 # proven, never down (shrink entries handle down).
                 if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
                     continue
-                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER) else BIAS_CATCHUP_MAX_STEP
+                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER) else BIAS_CATCHUP_MAX_STEP
                 _target = min(_sz, _base_sz + _cap)
                 if _target <= _prev_sz:
                     continue
@@ -1445,7 +1452,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "bias3-signwindow-immediate"
+BUILD_MARKER = "svfepoch-boundary-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1464,6 +1471,7 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
     "bias2-catchup6-immediate",
     "stall-bounded-wait-immediate",
@@ -7194,6 +7202,59 @@ async def _backfill_svf_epoch_roots(db, node, force: bool = False) -> None:
         logger.warning(f"[SVF] epoch blocks backfill failed: {_be}")
 
 
+async def _reconcile_svf_epoch_from_blocks(db, node, epoch_id: int) -> bool:
+    """ISSUE7: recompute epoch evidence+root from stored verified
+    blocks only. True iff all 100 blocks present/valid."""
+    lo = int(epoch_id) * SVF_EPOCH_BLOCKS
+    recs = []
+    try:
+        rows = await db.fetch(
+            "SELECT id, hash, proof FROM blocks WHERE id >= ? AND id <= ? ORDER BY id"
+            if db.db_type == "sqlite" else
+            "SELECT id, hash, proof FROM blocks WHERE id >= $1 AND id <= $2 ORDER BY id",
+            lo, lo + SVF_EPOCH_BLOCKS - 1)
+    except Exception:
+        return False
+    if not rows or len(rows) != SVF_EPOCH_BLOCKS:
+        return False
+    for r in rows:
+        proof = r.get("proof")
+        if isinstance(proof, str):
+            try:
+                proof = json.loads(proof or "{}")
+            except Exception:
+                return False
+        if not isinstance(proof, dict):
+            return False
+        blk = dict(proof); blk.setdefault("hash", r.get("hash"))
+        try:
+            recs.append(compute_block_evidence(blk, int(r["id"])))
+        except Exception:
+            return False
+    if [x.block_id for x in recs] != list(range(lo, lo + SVF_EPOCH_BLOCKS)):
+        return False
+    try:
+        root = compute_epoch_root(recs)
+    except Exception:
+        return False
+    roots = getattr(node, "svf_epoch_roots", None)
+    if roots is None:
+        roots = {}; node.svf_epoch_roots = roots
+    roots[int(epoch_id)] = (root, SVF_EPOCH_BLOCKS)
+    try:
+        if db.db_type == "sqlite":
+            await db.execute_dml(
+                "INSERT OR REPLACE INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES (?,?,?,?)",
+                int(epoch_id), root.hex(), SVF_EPOCH_BLOCKS, 1)
+        else:
+            await db.execute_dml(
+                "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
+                int(epoch_id), root.hex(), SVF_EPOCH_BLOCKS, 1)
+    except Exception:
+        pass
+    return True
+
+
 async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
     """Full consensus-state snapshot at a given height.
 
@@ -7287,6 +7348,8 @@ async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
             for r in await db.fetch(
                     "SELECT epoch_id, root_hash, record_count "
                     "FROM svf_epoch_roots") or []:
+                if (int(r['epoch_id']) + 1) * SVF_EPOCH_BLOCKS > block_id:
+                    continue  # ISSUE7 stale/straddling root
                 snap.setdefault(f"svfepoch:{int(r['epoch_id'])}", {
                     "root": r["root_hash"] or "",
                     "count": int(r["record_count"] or 0),
@@ -7347,8 +7410,22 @@ async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
                 }
             except SVFReject:
                 snap[f"svfreg:{tok}"] = {"error": "invalid_profile"}
+        # ISSUE7 boundary: derive just-completed epoch from
+        # verified stored blocks if missing (snapshot producer).
+        if block_id > 0 and block_id % SVF_EPOCH_BLOCKS == 0:
+            await _reconcile_svf_epoch_from_blocks(
+                db, node, block_id // SVF_EPOCH_BLOCKS - 1)
+            for r in await db.fetch(
+                    "SELECT epoch_id, root_hash, record_count "
+                    "FROM svf_epoch_roots") or []:
+                if (int(r['epoch_id']) + 1) * SVF_EPOCH_BLOCKS <= block_id:
+                    snap[f"svfepoch:{int(r['epoch_id'])}"] = {
+                        "root": r["root_hash"] or "",
+                        "count": int(r["record_count"] or 0)}
         svf_epoch_roots = getattr(node, 'svf_epoch_roots', {}) or {}
         for epoch_id in sorted(svf_epoch_roots.keys()):
+            if (int(epoch_id) + 1) * SVF_EPOCH_BLOCKS > block_id:
+                continue  # ISSUE7 stale/straddling root
             entry = svf_epoch_roots[epoch_id]
             if isinstance(entry, (tuple, list)) and len(entry) >= 2:
                 snap[f"svfepoch:{epoch_id}"] = {
@@ -39153,6 +39230,11 @@ class P2PNode:
         try:
             _ev_n = 0
             _ev_skip = 0
+            # ISSUE7 stale fork evidence above tip goes first.
+            await self.node.db.execute_dml(
+                "DELETE FROM svf_evidence WHERE height > ?"
+                if self.node.db.db_type == "sqlite" else
+                "DELETE FROM svf_evidence WHERE height > $1", H)
             _ev_start = max(1, H - SNAPSHOT_WINDOW + 1)
             for _hid in range(_ev_start, H + 1):
                 _hb = await self.node.block_repo.get_by_id(_hid)
@@ -39193,6 +39275,11 @@ class P2PNode:
                     _ev_n += 1
                 except Exception as _ee:
                     logger.warning(f"[Sync] Snapshot SVF evidence rebuild: persist failed for block {_hid}: {_ee}")
+            # ISSUE7 epoch completing at tip (H%100==99): root
+            # absent from snapshot, derive from verified window.
+            if H % SVF_EPOCH_BLOCKS == SVF_EPOCH_BLOCKS - 1:
+                await _reconcile_svf_epoch_from_blocks(
+                    self.node.db, self.node, H // SVF_EPOCH_BLOCKS)
             logger.info(f"[Sync] Snapshot SVF evidence rebuilt: {_ev_n} records persisted, {_ev_skip} skipped (no evidence)")
         except Exception as _e:
             logger.warning(f"[Sync] Snapshot SVF evidence rebuild failed: {_e}")
@@ -42513,7 +42600,7 @@ class MicroCoreNode:
                     if _ld_widx != _ld_rank or bool(_ld.get("takeover")):
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 takeover winner_index {_ld_widx} != rank {_ld_rank} - rejecting")
                         return False
-                    _future_cap = 10 if _block_marker(_gpar) == BIAS3_MARKER else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
+                    _future_cap = 10 if _block_marker(_gpar) in (BIAS3_MARKER, SVFEPOCH_MARKER) else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
                     if float(block.get("ts", 0)) > time.time() + _future_cap:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+{_future_cap} - rejecting")
                         return False
@@ -46160,6 +46247,8 @@ class MicroCoreNode:
                                     getattr(self, 'svf_epoch_roots', {})
                                     or {}).items():
                                 _ek = f"svfepoch:{int(_eid)}"
+                                if (int(_eid) + 1) * SVF_EPOCH_BLOCKS > int(block['id']):
+                                    continue  # ISSUE7 stale/future epoch
                                 if _ek not in _post_snap and isinstance(
                                         _entry, (tuple, list)) and len(_entry) >= 2:
                                     _epoch_add[_ek] = {
@@ -46173,6 +46262,16 @@ class MicroCoreNode:
                                 for _eid in getattr(
                                     self, '_svf_epoch_backfilled', set())
                                 if f"svfepoch:{int(_eid)}" in _post_snap]
+                            # ISSUE7 historical boundary: old-marker
+                            # parent may exclude just-completed
+                            # epoch; new-marker parent strict.
+                            _bid7 = int(block['id'])
+                            if _bid7 > 0 and _bid7 % SVF_EPOCH_BLOCKS == 0:
+                                _par7 = await self.block_repo.get_by_id(_bid7 - 1)
+                                if _block_marker(_par7) != SVFEPOCH_MARKER:
+                                    _k7 = f"svfepoch:{_bid7 // SVF_EPOCH_BLOCKS - 1}"
+                                    if _k7 in _post_snap and _k7 not in _epoch_rm:
+                                        _epoch_rm.append(_k7)
                         except Exception as _ee:
                             logger.warning(
                                 f"[Block] epoch candidate build failed: {_ee}")
