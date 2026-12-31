@@ -657,19 +657,59 @@ ISSUE6_RANK_SLOT_SEC = 15
 # could never seal, biasing single-miner wallets), dead rank0
 # falls to rank1 at parent+60. Spacing/stamp unchanged.
 BIAS_CATCHUP_MARKER = "bias-catchup-rank0-immediate"
+# STALL-BOUNDED-WAIT: producer policy only, verify/rank/draw
+# unchanged. Bias catch-up + rank0 rules apply iff parent marker
+# is bias OR any later marker in BIAS_RULE_MARKERS (a new marker
+# must never silently drop catch-up/rank0). Dead/unreachable
+# winner: pre-check before expensive prep, wait only to the next
+# rank boundary; sign deadline aligned to boundary+2s grace so a
+# dead winner cannot burn window+reprep across a live rank slot.
+# Bound per dead rank = one 15s slot + 2s grace + cached reprep;
+# beating that needs a consensus slot change (Xaver order).
+STALL_BOUNDED_MARKER = "stall-bounded-wait-immediate"
+# BIAS2 (Xaver 2026-12-31: Johnny still ~47% post-bias; proven
+# NOT outdated-node path -- relay host peer connected under
+# exact-marker build gate, imported blocks accepted, seed
+# seals his foreign wins via relay). Stronger derivation:
+# catch-up cap +6/block iff PARENT marker is bias2 (entrant
+# 6->12->16 fair in 2 sealed catches vs 4 at +3); bias/stall
+# parents keep +3 exact historical. Straight-to-proven is
+# forgeable (catch roots computable from seed), cap is the
+# anti-inflation rate limit, never above proven. Future ts
+# cap now+30 on bias2 parent (was +120): producer cannot
+# pre-stamp 8 rank slots ahead to slot-shop; waiting in real
+# time still possible, bounded by cadence race.
+BIAS2_MARKER = "bias2-catchup6-immediate"
+BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER})
 BIAS_CATCHUP_MAX_STEP = 3
+BIAS2_CATCHUP_MAX_STEP = 6
 # Markers whose blocks were sealed under mutation rules: absent
 # mut_* on a catch is strict iff block AND parent are mutation-era
 # (old combined or new); pre-mutation historical blocks and the
 # first mutation block keep the old allowance exact.
 MUTATION_ERA_MARKERS = frozenset(
-    {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER})
+    {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER,
+     STALL_BOUNDED_MARKER, BIAS2_MARKER})
 def _block_marker(block):
     if isinstance(block, dict):
         return str(block.get("build_marker") or block.get("build") or "")
     return ""
 def _bias_rules(parent):
-    return _block_marker(parent) == BIAS_CATCHUP_MARKER
+    return _block_marker(parent) in BIAS_RULE_MARKERS
+def _rank_boundary_ts(parent_ts, rank, parent_marker, height=0):
+    # Wall ts when rank+1 becomes sealable. Bias parent: rank r
+    # slot is age [45+15r, 45+15(r+1)); old parent [15r, 15(r+1)).
+    # <13712 old 300s slots: boundary age (r+1)*slot approx.
+    if int(height or 0) >= ISSUE6_ACTIVATION_HEIGHT or int(height or 0) == 0:
+        base = SPACING_MIN if parent_marker in BIAS_RULE_MARKERS else 0
+        return float(parent_ts) + base + (int(rank) + 1) * ISSUE6_RANK_SLOT_SEC
+    return float(parent_ts) + (int(rank) + 1) * _rank_slot_sec(height)
+def _bounded_sign_window(window, now, boundary_ts):
+    # Deadline aligned to rank boundary + 2s in-flight grace,
+    # at least 2s, never above the normal window.
+    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 2.0))
+def _unreachable_wait(now, boundary_ts):
+    return max(0.5, min(15.0, float(boundary_ts) - float(now)))
 # FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
 # candidates489, host unknown, broadcast to 1 peer, 15s timeout
 # each -- a dead rank burned a whole 15s slot and could span a
@@ -991,7 +1031,7 @@ def _global_rank(ts, parent_ts, n, height=0, parent_marker=""):
     if int(height) >= ISSUE6_ACTIVATION_HEIGHT:
         if ts <= parent_ts:
             return 0
-        if parent_marker == BIAS_CATCHUP_MARKER:
+        if parent_marker in BIAS_RULE_MARKERS:
             return int(max(0.0, ts - parent_ts - SPACING_MIN)
                        // ISSUE6_RANK_SLOT_SEC) % n
         return int((ts - parent_ts) // ISSUE6_RANK_SLOT_SEC) % n
@@ -1180,7 +1220,8 @@ def _derived_eligible(parent, height=0, current_block=None):
                 # proven, never down (shrink entries handle down).
                 if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
                     continue
-                _target = min(_sz, _base_sz + BIAS_CATCHUP_MAX_STEP)
+                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) == BIAS2_MARKER else BIAS_CATCHUP_MAX_STEP
+                _target = min(_sz, _base_sz + _cap)
                 if _target <= _prev_sz:
                     continue
                 _sz = _target
@@ -1385,7 +1426,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "bias-catchup-rank0-immediate"
+BUILD_MARKER = "bias2-catchup6-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1404,6 +1445,9 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "bias2-catchup6-immediate",
+    "stall-bounded-wait-immediate",
+    "bias-catchup-rank0-immediate",
     "no-isolated-mutation-immediate",
     "no-isolated-mutation-13800",
     "no-isolated-expiry-14000",
@@ -32409,13 +32453,27 @@ class PoSWConsensus:
                 _cd_left = float((getattr(self, "_heal_cooldown", {}) or {}).get(str(winner_miner_id), 0) or 0) - time.monotonic()
                 _age = max(0.0, now - float(prev_ts))
                 _slot = ISSUE6_RANK_SLOT_SEC if block_id >= ISSUE6_ACTIVATION_HEIGHT else GLOBAL_RANK_SLOT_SEC
-                _slot_left = (float(prev_ts) + (int(_age // _slot) + 1) * _slot) - now
+                _slot_left = _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id) - now
                 if _cd_left > 0 and _slot_left > 0:
                     _wait = max(1.0, min(_cd_left, _slot_left, 10.0))
                     logger.warning(f"[IMMEDIATE] block {block_id}: winner {str(winner_miner_id)[:16]} signing cooldown {_cd_left:.0f}s, next rank slot in {_slot_left:.0f}s - waiting {_wait:.0f}s")
                     self._set_gate(f"signing_cooldown_{block_id}_wait{_wait:.0f}s_next_rank_in{_slot_left:.0f}s")
                     self.node._next_block_time = time.time() + _wait
                     return False
+            # STALL-BOUNDED-WAIT pre-check (py parity): winner not
+            # hosted, no foreign host peer, and no peers at all =>
+            # relay cannot reach anyone. Wait only to next rank
+            # boundary, no expensive prep/sign window burned.
+            if (block_id >= NO_ISOLATED_ACTIVATION_HEIGHT and winner_miner_id
+                    and winner_miner_id not in self.node.miner_websockets
+                    and not _r50_foreign_winner
+                    and not getattr(self.node, "peers", None)):
+                _bnd = _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id)
+                _wait = _unreachable_wait(time.time(), _bnd)
+                logger.warning(f"[STALL-BOUNDED] block {block_id}: winner {str(winner)[:16]} rank {rank} unreachable (not hosted, no peers) - waiting {_wait:.1f}s to next rank boundary, no prep burned")
+                self._set_gate(f"winner_unreachable_wait_rank_{block_id}_rank{rank}_wait{_wait:.0f}s")
+                self.node._next_block_time = time.time() + _wait
+                return False
             if block_id >= GLOBAL_ELIGIBLE_ACTIVATION_HEIGHT and (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
                 # LOG-RELOOK-1: Python missed the Rust STALE-TIP-FIX2
                 # stale-parent exception and deferred forever when the
@@ -33480,7 +33538,7 @@ class PoSWConsensus:
                     logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
                     self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
                     await _rollback_producer_credit()
-                    self.node._next_block_time = time.time() + 5.0
+                    self.node._next_block_time = time.time() + _unreachable_wait(time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
                     return False
                 # R48-FIX4-LATE-1: retain the staged block so a
                 # signature arriving after the 60 s wait can still be
@@ -33504,7 +33562,10 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)  # FAST-FAIL broadcast5/relay15/local30 (rs parity)
+                _ss3_window = (SIGN_BROADCAST_WINDOW_SEC if _log_relook_broadcast else SIGN_RELAY_WINDOW_SEC if _r50_foreign_winner else SIGN_LOCAL_WINDOW_SEC)
+                if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
+                    _ss3_window = _bounded_sign_window(_ss3_window, time.time(), _rank_boundary_ts(float(prev_ts), rank, _block_marker(latest), block_id))
+                _ss3_deadline = time.monotonic() + _ss3_window  # STALL-BOUNDED boundary-aligned (rs parity)
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -42432,8 +42493,9 @@ class MicroCoreNode:
                     if _ld_widx != _ld_rank or bool(_ld.get("takeover")):
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 takeover winner_index {_ld_widx} != rank {_ld_rank} - rejecting")
                         return False
-                    if float(block.get("ts", 0)) > time.time() + 120:
-                        logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+120 - rejecting")
+                    _future_cap = 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
+                    if float(block.get("ts", 0)) > time.time() + _future_cap:
+                        logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+{_future_cap} - rejecting")
                         return False
                     _refresh_arr = block.get("maze_refresh") or []
                     if not isinstance(_refresh_arr, list) or len(_refresh_arr) > MAX_MAZE_REFRESH:
@@ -42602,7 +42664,7 @@ class MicroCoreNode:
         # Old-marker blocks keep the exact old last-only rule for
         # historical import. Absent mut_* allowance only when the
         # parent predates mutation-era markers.
-        if _block_marker(block) == BIAS_CATCHUP_MARKER:
+        if _block_marker(block) in BIAS_RULE_MARKERS:
             _bias_allow_absent = (
                 _block_marker(locals().get("_gpar"))
                 not in MUTATION_ERA_MARKERS)
