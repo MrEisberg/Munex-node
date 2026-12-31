@@ -2870,6 +2870,7 @@ pub struct ConsensusEngine {
     producer_gate: RwLock<String>,
     candidates_cache: RwLock<(u64, u64, u64)>,
     takeover_cooldown: Mutex<HashMap<String, f64>>,
+    sign_timeout_at: Mutex<HashMap<String, f64>>, // PRESIGN-1 repeat-timeout memory
     // SLOWPREP-13604: per-parent draw cache. Unhosted-winner
     // deferral reprepared every 5s (log my949xc5: LOG6-1 x2529,
     // excluding x743, only 33 unique) rescanning ~317 candidates,
@@ -3039,6 +3040,7 @@ impl ConsensusEngine {
             producer_gate: RwLock::new("startup".to_string()),
             candidates_cache: RwLock::new((0, 0, 0)),
             takeover_cooldown: Mutex::new(HashMap::new()),
+            sign_timeout_at: Mutex::new(HashMap::new()),
             prep_draw_cache: Mutex::new(None),
             prep_log_once: Mutex::new(HashSet::new()),
             prep_proof_cache: Mutex::new(HashMap::new()),
@@ -3338,6 +3340,18 @@ impl ConsensusEngine {
         let mut cd = self.takeover_cooldown.lock();
         cd.retain(|_, until| *until > now);
         cd.insert(miner_id.to_string(), now + 10.0); // IMMEDIATE was 60
+    }
+    pub fn note_sign_timeout(&self, miner_id: &str) {
+        let now = unix_now_f64();
+        let mut m = self.sign_timeout_at.lock();
+        m.retain(|_, at| now - *at < crate::types::SIGN_TIMEOUT_MEMORY_SEC);
+        m.insert(miner_id.to_string(), now);
+    }
+    pub fn sign_timeout_recent(&self, miner_id: &str) -> bool {
+        let now = unix_now_f64();
+        self.sign_timeout_at.lock().get(miner_id)
+            .map(|at| now - *at < crate::types::SIGN_TIMEOUT_MEMORY_SEC)
+            .unwrap_or(false)
     }
     fn takeover_cooldown_left(&self, miner_id: &str, now: f64) -> f64 {
         self.takeover_cooldown.lock().get(miner_id).copied().unwrap_or(0.0) - now
@@ -30506,9 +30520,11 @@ pub fn mutation_era_marker(marker: &str) -> bool {
 /// FAST-FAIL sign windows (see node.py): broadcast/host-unknown
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
 /// policy only; verify/rank (age//15 at seal ts) unchanged.
-pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 40; // LONG-BLOCKS-1 was 5
+pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 12; // PRESIGN-1 was 40 (LONG-BLOCKS-1): host-unknown = no fresh REG host / host peer disconnected, no evidence anyone can reply; full window burned 6x on block 15195-98 log mybvfcf3. Host-known relay/local keep full genius window.
 pub const SIGN_RELAY_WINDOW_SEC: u64 = 40; // RELAPSE-1 was 25
 pub const SIGN_LOCAL_WINDOW_SEC: u64 = 44; // RELAPSE-1 was 30
+pub const SIGN_REPEAT_TIMEOUT_WINDOW_SEC: u64 = 12; // PRESIGN-1: miner that already timed out a full window within memory gets short window on redraw (first chance full = fairness, repeat burn capped)
+pub const SIGN_TIMEOUT_MEMORY_SEC: f64 = 180.0;
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
 // NO-ISOLATED-1 (see node.py): chain-carried liveness from
 // 13712. la/wp/mn transition-sealed before, exact from 13712;
@@ -38128,6 +38144,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if cand.block_id >= 13540 {
                         crate::types::SIGN_LOCAL_WINDOW_SEC
                     } else { 5 };
+                    // PRESIGN-1: repeat full-window timeout within
+                    // 180s -> short window; first draw keeps full.
+                    let _sign_secs = if prod_consensus.sign_timeout_recent(&cand.winner_miner_id) {
+                        warn!("[PRESIGN-1] block #{} winner {} timed out recently - short {}s window", cand.block_id, cand.winner_miner_id, crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC);
+                        _sign_secs.min(crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
+                    } else { _sign_secs };
                     let _sign_window = if cand.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT {
                         crate::types::bounded_sign_window(_sign_secs as f64, crate::types::unix_now_f64(), cand.rank_boundary_ts)
                     } else { _sign_secs as f64 };
@@ -38137,6 +38159,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(Ok(v)) => v,
                         _ => {
                             prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
+                            prod_consensus.note_sign_timeout(&cand.winner_miner_id);
                             prod_consensus.note_takeover_failure(&cand.winner_miner_id);
                             prod_consensus.note_producer_gate(&format!("signing_timeout_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
                             prod_health.record_sign_timeout();
