@@ -5751,7 +5751,7 @@ impl ConsensusEngine {
 
     /// ensure_mut_epoch generating the base maze itself (catch/shrink
     /// transitions where the new row's base is not in hand).
-    fn ensure_mut_epoch_for_row(&self, row: &MazeRow) {
+    pub fn ensure_mut_epoch_for_row(&self, row: &MazeRow) {
         if self.height() < MUTATION_ACTIVATION_HEIGHT { return; }
         let size = valid_maze_size(row.size).unwrap_or(MIN_MAZE_SIZE);
         if let Ok(base) = self.maze_cache.get_or_generate(
@@ -6319,15 +6319,23 @@ impl ConsensusEngine {
                 .is_some_and(|st| mut_entropy_height_opt != Some(st.entropy_height));
             if me != cur_epoch || entropy_mismatch {
                 let msg = format!("mut_epoch/mut_entropy_height mismatch: expected epoch {cur_epoch}, got {me}");
+                // MINER-NONCE-STUCK-1: record + return the current
+                // epoch state (Python _mut_ensure_state before the
+                // mismatch check) so the miner resyncs onto it.
+                self.ensure_mut_epoch_for_row(&row);
+                let mut resp = json!({
+                    "type": "error", "message": msg, "code": "mut_epoch_mismatch",
+                    "movenonce": row.movenonce,
+                    "position": [row.posx, row.posy, row.posz],
+                    "size": row.size, "growthcount": row.growthcount,
+                });
+                if let Some(obj) = resp.as_object_mut() {
+                    for (k, v) in self.mut_fields_for_row(&row) { obj.insert(k, v); }
+                }
                 return Ok(MoveOutcome {
                     accepted: false,
                     reason: msg.clone(),
-                    response: json!({
-                        "type": "error", "message": msg, "code": "mut_epoch_mismatch",
-                        "movenonce": row.movenonce,
-                        "position": [row.posx, row.posy, row.posz],
-                        "size": row.size, "growthcount": row.growthcount,
-                    }),
+                    response: resp,
                     gossip_payload: None,
                 });
             }
@@ -34550,6 +34558,12 @@ fn build_maze_init_payload(
         // density_ppm/turb_ppm are what PC/ESP/web self-draw reads in
         // maze_init; without them density defaults to 500000.
         insert_maze_aliases(obj, maze);
+        // MINER-NONCE-STUCK-1: ensure (not just reuse) epoch state so
+        // maze_init always carries mut_*; a miner holding a stale
+        // epoch from a previous maze incarnation adopts epoch of the
+        // current row instead of signing V2 moves the node rejects
+        // forever. Python parity: _mut_ensure_state at maze_init.
+        state.consensus.ensure_mut_epoch_for_row(maze);
         insert_mut_ack_fields(state, obj, maze);
         obj.insert("max_path_length".to_string(), Value::from(1_000_000_000i64));
         obj.insert("step_interval".to_string(), Value::from(0.0));
@@ -34589,6 +34603,9 @@ fn build_maze_state_payload(
         // walldensityppm/turbulenceppm/mazeroot are what PC/ESP
         // self-draw reads in maze_state.
         insert_maze_aliases(obj, maze);
+        // MINER-NONCE-STUCK-1: see maze_init -- resync must carry
+        // mut_* or a stale-epoch miner never learns the current epoch.
+        state.consensus.ensure_mut_epoch_for_row(maze);
         insert_mut_ack_fields(state, obj, maze);
         insert_maze_wire(state, obj, maze, compact);
     }
@@ -35884,6 +35901,26 @@ async fn handle_miner_ws(
                                 .cloned()
                                 .unwrap_or_else(|| json!(outcome.reason));
                             let mn = outcome.response.get("movenonce").cloned().unwrap_or(Value::Null);
+                            // MINER-NONCE-STUCK-1: ack movenonce = the
+                            // nonce the move was sent under (Python R27).
+                            // Stamping the DB nonce (sent-1, e.g. 0 for a
+                            // fresh row) made the PC miner's stale-ack
+                            // guard discard every rejection unseen ->
+                            // move timeout / reconnect loop forever.
+                            // DB nonce remains in state/new_movenonce.
+                            let ack_mn = match move_nonce {
+                                Some(n) => json!(n),
+                                None => mn.clone(),
+                            };
+                            let err_state = match outcome.response.get("state").cloned() {
+                                Some(s) if !s.is_null() => s,
+                                _ => json!({
+                                    "position": outcome.response.get("position").cloned().unwrap_or(Value::Null),
+                                    "movenonce": mn.clone(),
+                                    "size": outcome.response.get("size").cloned().unwrap_or(Value::Null),
+                                    "growthcount": outcome.response.get("growthcount").cloned().unwrap_or(Value::Null),
+                                }),
+                            };
                             let pos = outcome.response.get("position").cloned().unwrap_or(Value::Null);
                             let code = outcome
                                 .response
@@ -35896,7 +35933,7 @@ async fn handle_miner_ws(
                                 "success": false,
                                 "message": msg,
                                 "code": code,
-                                "movenonce": mn,
+                                "movenonce": ack_mn,
                                 "start": pos.clone(),
                                 "position": pos,
                                 "goal": outcome.response.get("goal").cloned().unwrap_or(Value::Null),
@@ -35912,8 +35949,13 @@ async fn handle_miner_ws(
                                 "new_growthcount": outcome.response.get("new_growthcount").cloned().unwrap_or(Value::Null),
                                 "new_movenonce": outcome.response.get("new_movenonce").cloned().unwrap_or(Value::Null),
                                 "seed_hex": outcome.response.get("seed_hex").cloned().unwrap_or(Value::Null),
-                                "state": outcome.response.get("state").cloned().unwrap_or(Value::Null),
+                                "state": err_state,
                             });
+                            if ack.get("new_movenonce").is_some_and(|v| v.is_null()) {
+                                if let Some(obj) = ack.as_object_mut() {
+                                    obj.insert("new_movenonce".to_string(), mn.clone());
+                                }
+                            }
                             // TRAPPED-MAZE-1 resync: repaired row ships
                             // with the full maze so the miner redraws
                             // from the healed spawn/goal immediately.
@@ -35944,9 +35986,14 @@ async fn handle_miner_ws(
                                             "growthcount".to_string(),
                                             json!(cur_row.growthcount),
                                         );
+                                        // MINER-NONCE-STUCK-1: keep sent
+                                        // nonce on the ack (see ack_mn).
                                         obj.insert(
                                             "movenonce".to_string(),
-                                            json!(cur_row.movenonce),
+                                            match move_nonce {
+                                                Some(n) => json!(n),
+                                                None => json!(cur_row.movenonce),
+                                            },
                                         );
                                         obj.insert("caught".to_string(), json!(true));
                                         obj.insert("shrink".to_string(), json!(true));
