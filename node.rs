@@ -30417,7 +30417,7 @@ pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height
     }
 }
 pub fn bounded_sign_window(window: f64, now: f64, boundary_ts: f64) -> f64 {
-    (boundary_ts - now + 20.0).min(window).max(2.0)
+    (boundary_ts - now + 35.0).min(window).max(2.0)
 }
 pub fn unix_now_f64() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 pub fn unreachable_wait(now: f64, boundary_ts: f64) -> f64 {
@@ -30435,7 +30435,7 @@ pub fn mutation_era_marker(marker: &str) -> bool {
 /// FAST-FAIL sign windows (see node.py): broadcast/host-unknown
 /// relay 5s, host-known relay 10s, local hosted 10s. Producer
 /// policy only; verify/rank (age//15 at seal ts) unchanged.
-pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 5;
+pub const SIGN_BROADCAST_WINDOW_SEC: u64 = 40; // LONG-BLOCKS-1 was 5
 pub const SIGN_RELAY_WINDOW_SEC: u64 = 40; // RELAPSE-1 was 25
 pub const SIGN_LOCAL_WINDOW_SEC: u64 = 44; // RELAPSE-1 was 30
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
