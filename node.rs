@@ -3184,7 +3184,7 @@ impl ConsensusEngine {
     pub fn produce_prep_lead(&self) -> f64 {
         let lead = (*self.produce_cycle_ema.lock())
             .filter(|v| *v != 0.0).unwrap_or(PRODUCE_PREP_LEAD_SEC);
-        lead.max(1.0).min(15.0f64.min(BLOCK_TIME as f64 * 0.4))
+        lead.max(1.0).min(30.0f64.min(BLOCK_TIME as f64 * 0.6))
     }
     /// CADENCE-1 (node.py produce_block wrapper): after a successful
     /// own seal, fold the prep->seal cycle into the EMA (0.5/0.5);
@@ -20230,7 +20230,7 @@ pub struct MinerHub {
     miners: RwLock<HashMap<String, ConnectedMiner>>,
     /// REROUTE-1: last reroute ask per miner_id (cooldown bound).
     reroute_last_sent: Mutex<HashMap<String, Instant>>,
-    sign_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    sign_waiters: Mutex<HashMap<String, Vec<oneshot::Sender<Value>>>>, // SLOW-BLOCKS-3: producer+relay waiters coexist, no clobber
     next_conn_id: AtomicU64,
     ws_connections: AtomicUsize,
     ws_connections_per_ip: Mutex<HashMap<String, usize>>,
@@ -20539,7 +20539,7 @@ impl MinerHub {
 
     pub fn register_sign_waiter(&self, miner_id: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
-        self.sign_waiters.lock().insert(miner_id.to_string(), tx);
+        self.sign_waiters.lock().entry(miner_id.to_string()).or_default().push(tx);
         rx
     }
 
@@ -20550,11 +20550,11 @@ impl MinerHub {
         miner_id: &str,
     ) -> Option<oneshot::Receiver<Value>> {
         let mut map = self.sign_waiters.lock();
-        if map.contains_key(miner_id) {
+        if map.get(miner_id).is_some_and(|v| !v.is_empty()) {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        map.insert(miner_id.to_string(), tx);
+        map.entry(miner_id.to_string()).or_default().push(tx);
         Some(rx)
     }
 
@@ -20563,8 +20563,10 @@ impl MinerHub {
     }
 
     pub fn complete_sign_waiter(&self, miner_id: &str, signed_block: Value) -> bool {
-        if let Some(tx) = self.sign_waiters.lock().remove(miner_id) {
-            return tx.send(signed_block).is_ok();
+        if let Some(txs) = self.sign_waiters.lock().remove(miner_id) {
+            let mut any = false;
+            for tx in txs { any |= tx.send(signed_block.clone()).is_ok(); }
+            return any;
         }
         false
     }
@@ -24680,7 +24682,7 @@ impl P2pManager {
             return;
         }
 
-        match tokio::time::timeout(Duration::from_secs(12), rx).await {
+        match tokio::time::timeout(Duration::from_secs(24), rx).await { // SLOW-BLOCKS-2: host wait < producer relay window 25s (was 12, killed genius 13-33s relay signs)
             Ok(Ok(signed_block)) => {
                 if let Ok(bytes) = serde_json::to_vec(&json!({
                     "miner_id": miner_id,
@@ -24692,7 +24694,7 @@ impl P2pManager {
             }
             _ => {
                 self.miner_hub.cancel_sign_waiter(miner_id);
-                send_err("signing timeout (12s)", false);
+                send_err("signing timeout (24s)", false);
             }
         }
     }
@@ -30460,8 +30462,10 @@ pub const REFRESH_CACHE_TTL_SEC: f64 = 2.0 * BLOCK_TIME as f64;
 // tip+BLOCK_TIME so interval ~= BLOCK_TIME, not BLOCK_TIME+cycle.
 // Sealed ts/rank rules unchanged. Adaptive EMA lead at own seal
 // is capped [1, min(15, 0.4*BLOCK_TIME)] (produce_prep_lead).
+// SLOW-BLOCKS-1: lead 30s (was 15) so prep+sign overlap the
+// 45s spacing wait; finalize holds to stamped_ts-9 (future cap).
 pub const PRODUCE_PREP_LEAD_SEC: f64 =
-    if BLOCK_TIME as f64 * 0.3 < 15.0 { BLOCK_TIME as f64 * 0.3 } else { 15.0 };
+    if BLOCK_TIME as f64 * 0.6 < 30.0 { BLOCK_TIME as f64 * 0.6 } else { 30.0 };
 /// Python int() for a proof field under `_refresh_mn`'s
 /// `int((proof or {}).get(k, 0) or 0)`: missing/falsy -> 0,
 /// bool true -> 1, float truncates, numeric string parses,
@@ -38075,6 +38079,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    // SLOW-BLOCKS-1: early prep/sign may finish
+                    // before stamped_ts enters future cap (+10);
+                    // hold finalize/broadcast until ts-9.
+                    {
+                        let _ts = cand.unsigned_block.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let _hold = _ts - 9.0 - crate::types::unix_now_f64();
+                        if _hold > 0.0 && _hold < 40.0 {
+                            tokio::time::sleep(Duration::from_secs_f64(_hold)).await;
+                        }
+                    }
                     if sig_hex.is_empty() {
                         prod_consensus.note_takeover_failure(&cand.winner_miner_id);
                         prod_consensus.note_producer_gate("empty_signature");
