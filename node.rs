@@ -3959,25 +3959,35 @@ impl ConsensusEngine {
                     let mut_goal = (value_as_i64(&goal_arr[0]) as i32,
                                     value_as_i64(&goal_arr[1]) as i32,
                                     value_as_i64(&goal_arr[2]) as i32);
-                    let parent_base = self.maze_cache.get_or_generate(pseed, psize, pdens, pturb)?;
-                    let seed_bytes = hex::decode(pseed)
-                        .unwrap_or_else(|_| keccak256(pseed.as_bytes()).to_vec());
-                    let entropy_bytes = hex::decode(entropy_hash).unwrap_or_else(|_| vec![0u8; 32]);
-                    let growth = entry.get("old_growthcount").map(value_as_i64).unwrap_or(0).max(0) as u64;
-                    let frozen = frozen_mutation_maze(
-                        &parent_base, &seed_bytes, &entropy_bytes, mut_epoch, growth,
-                        protected_z, mut_start, mut_goal,
-                    );
                     let (ppx, ppy, ppz) = (value_as_i64(&ppos[0]) as i32,
                                            value_as_i64(&ppos[1]) as i32,
                                            value_as_i64(&ppos[2]) as i32);
                     let (pgx, pgy, pgz) = (value_as_i64(&pgoal[0]) as i32,
                                            value_as_i64(&pgoal[1]) as i32,
                                            value_as_i64(&pgoal[2]) as i32);
-                    if !frozen.is_open(ppx, ppy, ppz) || !frozen.is_open(pgx, pgy, pgz) {
-                        return Err(format!(
-                            "block {block_id} {label}: parent_pos/parent_goal not open in frozen epoch maze for {mid}"
-                        ));
+                    let growth = entry.get("old_growthcount").map(value_as_i64).unwrap_or(0).max(0) as u64;
+                    // RACE-1: frozen epoch maze is deterministic in
+                    // these exact inputs; cache the open verdict
+                    // instead of O(size^3) clone/scan/BFS/root on
+                    // every prep round + import verify.
+                    let _fk = format!("frozen|{pseed}|{psize}|{pdens}|{pturb}|{entropy_hash}|{mut_epoch}|{growth}|{protected_z}|{mut_start:?}|{mut_goal:?}|{ppx},{ppy},{ppz}|{pgx},{pgy},{pgz}");
+                    if !self.root_verify_cache.lock().contains(&_fk) {
+                        let parent_base = self.maze_cache.get_or_generate(pseed, psize, pdens, pturb)?;
+                        let seed_bytes = hex::decode(pseed)
+                            .unwrap_or_else(|_| keccak256(pseed.as_bytes()).to_vec());
+                        let entropy_bytes = hex::decode(entropy_hash).unwrap_or_else(|_| vec![0u8; 32]);
+                        let frozen = frozen_mutation_maze(
+                            &parent_base, &seed_bytes, &entropy_bytes, mut_epoch, growth,
+                            protected_z, mut_start, mut_goal,
+                        );
+                        if !frozen.is_open(ppx, ppy, ppz) || !frozen.is_open(pgx, pgy, pgz) {
+                            return Err(format!(
+                                "block {block_id} {label}: parent_pos/parent_goal not open in frozen epoch maze for {mid}"
+                            ));
+                        }
+                        let mut g = self.root_verify_cache.lock();
+                        if g.len() > 16384 { g.clear(); }
+                        g.insert(_fk);
                     }
                 }
             }
@@ -4364,7 +4374,7 @@ impl ConsensusEngine {
                 if ld_widx != ld_rank || takeover_pre {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 takeover winner_index {ld_widx} != rank {ld_rank}"));
                 }
-                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER || block_marker(&parent) == crate::types::SVFEPOCH_MARKER || block_marker(&parent) == crate::types::RELAPSE_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
+                let future_cap = if block_marker(&parent) == crate::types::BIAS3_MARKER || block_marker(&parent) == crate::types::SVFEPOCH_MARKER || block_marker(&parent) == crate::types::RELAPSE_MARKER || block_marker(&parent) == crate::types::MUTGOAL_MARKER { 10.0 } else if block_marker(&parent) == crate::types::BIAS2_MARKER { 30.0 } else { 120.0 };
                 if block_ts > unix_now_f64() + future_cap {
                     return Err(format!("block {block_id}: NO-ISOLATED-1 future ts {block_ts} beyond now+{future_cap}"));
                 }
@@ -9247,7 +9257,12 @@ impl ConsensusEngine {
                 }
             }
             _stage_ms.push(("att_proofs_prewarm", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
-            let valid_catch: std::collections::HashSet<usize> = pending_vals.iter().enumerate()
+            // RACE-1: catch verifies are independent (frozen
+            // mutation/root CPU); run misses in parallel,
+            // deterministic collect by index into a set.
+            let valid_catch: std::collections::HashSet<usize> = {
+                use rayon::prelude::*;
+                pending_vals.par_iter().enumerate()
                 .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
                     && !(parent_immediate && !u.get("mut_epoch").is_some_and(|v| !v.is_null())))
                 .filter(|(_, u)| {
@@ -9270,7 +9285,9 @@ impl ConsensusEngine {
                     }
                     ok
                 })
-                .map(|(i, _)| i).collect();
+                .map(|(i, _)| i).collect()
+            };
+            _stage_ms.push(("valid_catch", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
             let seq_priors = crate::types::sequence_priors_before_each(
                 &pending_vals, &parent_sizes, &parent_owners, &valid_catch);
             let proof_priors: HashMap<String, i64> = att_proofs.iter().filter_map(|pf| {
@@ -9328,6 +9345,17 @@ impl ConsensusEngine {
                 // that verdict is exact; re-verifying every entry
                 // uncached was ~half the 131s prep.
                 if valid_catch.contains(&qi) { continue; }
+                // RACE-1: caught entry already failed valid_catch
+                // verify this block; do not verify a second time.
+                if u.caught_at_nonce.is_some() {
+                    let _fk = format!("{}:{}:{}:{}:{}:{}", u.maze_id, u.new_size,
+                        u.caught_at_nonce.unwrap_or(0), u.seed,
+                        u.extra.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
+                        u.extra.get("mut_epoch").map(value_as_i64).unwrap_or(-1));
+                    if self.proof_verify_fail_cache.lock().get(&_fk) == Some(&block_id) {
+                        quarantine.push(u.clone()); quarantine_idx.insert(qi); continue;
+                    }
+                }
                 let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); quarantine_idx.insert(qi); continue };
                 if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", snap_att_map) {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
@@ -9397,9 +9425,31 @@ impl ConsensusEngine {
                     warn!("[STALE-TIP-FIX3] block {block_id}: quarantined {} invalid pending entries, continuing seal round", quarantine.len());
                 }
             }
+            _stage_ms.push(("pending_quarantine", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
             // Drop invalid attestation proofs; R71 size check below
             // decides whether the round can still seal.
+            // RACE-1: att-proof verifies independent; parallel
+            // precompute, deterministic retain by index.
+            let _att_ok: std::collections::HashSet<usize> = {
+                use rayon::prelude::*;
+                att_proofs.par_iter().enumerate().filter(|(_, pf)| {
+                    pf.get("caught_at_nonce").is_some_and(|v| !v.is_null())
+                        && (self.proof_verify_cache.lock().contains(&pf.to_string())
+                            || self.verify_maze_proof_entry(block_id, pf, "attestation_proof").is_ok())
+                }).map(|(i, _)| i).collect()
+            };
+            let mut _att_i = 0usize;
             att_proofs.retain(|pf| {
+                let _keep = _att_ok.contains(&_att_i); _att_i += 1;
+                if !_keep && pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+                    // fall through to exact sequential verdict/log below
+                } else if _keep {
+                    let _pf_key = pf.to_string();
+                    let mut g = self.proof_verify_cache.lock();
+                    if g.len() > 16384 { g.clear(); }
+                    g.insert(_pf_key);
+                    return true;
+                }
                 if !pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
                     warn!("[LOG6-3] block {block_id}: dropping nonce-less attestation_proof");
                     return false;
@@ -9454,6 +9504,7 @@ impl ConsensusEngine {
         // not only lottery candidates. Non-candidate attested values
         // are in the state_root; omitting them left snapshot followers
         // with stale seed/density/goal for that maze.
+        _stage_ms.push(("att_r71", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
         let final_maze_entries: Vec<Value> = {
             let att_ids: HashSet<String> = self.db.get_all_maze_attestations()
                 .unwrap_or_default().iter()
@@ -9524,6 +9575,7 @@ impl ConsensusEngine {
             }
             by_id.into_values().collect()
         };
+        _stage_ms.push(("final_entries", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
         let maze_state: Vec<Value> = final_maze_entries.clone();
         let has_complex_seal_txs = txs.iter().any(|tx| {
             let t = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
@@ -9752,11 +9804,33 @@ impl ConsensusEngine {
         }
         let block_hash = calculate_block_hash_value(&unsigned);
 
-        _stage_ms.push(("quarantine_state_root", _stage.elapsed().as_millis()));
+        _stage_ms.push(("snapshot_root_ld", _stage.elapsed().as_millis()));
         self.note_candidates(block_id, candidates.len() as u64,
             candidates.iter().map(|c| c.weight as u64).sum());
         info!("[SEAL-TIMING] block {block_id} prep_ms={} candidates={} cached={_draw_cached} stages={}", _prep_t0.elapsed().as_millis(), candidates.len(),
             _stage_ms.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(","));
+        // RACE-1 fairness evidence: candidate weight by wallet
+        // (top 5 + unknown), once per block. Log only.
+        if self.log_once(format!("candweight:{block_id}")) {
+            let wallet_of: HashMap<String, String> = self.db.get_all_miners()
+                .unwrap_or_default().into_iter()
+                .map(|m| (m.miner_id, m.wallet.to_ascii_lowercase())).collect();
+            let mut by_wallet: HashMap<String, (u64, u64)> = HashMap::new();
+            for c in &candidates {
+                let mid = rows_by_maze.get(&c.maze_id).map(|r| r.minerid.clone())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| resolve_minerid(&c.maze_id));
+                let w = wallet_of.get(&mid).cloned().unwrap_or_else(|| "unknown".to_string());
+                let e = by_wallet.entry(w).or_insert((0, 0));
+                e.0 += c.weight as u64; e.1 += 1;
+            }
+            let mut top: Vec<(String, (u64, u64))> = by_wallet.into_iter().collect();
+            top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            info!("[CAND-WEIGHT] block {block_id} total={} top={}",
+                candidates.iter().map(|c| c.weight as u64).sum::<u64>(),
+                top.iter().take(5).map(|(w, (wt, n))|
+                    format!("{}:{wt}:{n}", &w[..w.len().min(10)])).collect::<Vec<_>>().join(","));
+        }
         *self.seal_priority_until.write() = now + 30.0;
         if !self.producer_gate().contains("takeover") && !self.producer_gate().contains("swap") {
             self.note_producer_gate(&format!("candidate_prepared_{block_id}_winner{}_rank{rank}_idx{winner_index}", &winner_miner.miner_id[..winner_miner.miner_id.len().min(16)]));
@@ -11943,43 +12017,38 @@ impl Database {
                 return map.get(maze_id).copied();
             }
         }
-        let raws: Vec<String> = {
+        // RACE-1: exact same newest-first/reversed-within-block
+        // result, but SQLite json_each extracts only
+        // (maze_id|miner_id,new_size) per update instead of
+        // shipping + parsing 500 full maze_updates arrays in Rust
+        // on every height (prep doubled when candidates 90->132).
+        let rows: Vec<(String, i64)> = {
             let conn = self.conn.lock();
             let mut stmt = conn
                 .prepare(
-                    "SELECT json_extract(proof, '$.maze_updates') FROM blocks WHERE id < ?1 AND proof IS NOT NULL \
-                     ORDER BY id DESC LIMIT 500",
+                    "SELECT COALESCE(json_extract(u.value,'$.maze_id'), \
+                     json_extract(u.value,'$.miner_id'),''), \
+                     COALESCE(json_extract(u.value,'$.new_size'),0) \
+                     FROM (SELECT id, proof FROM blocks WHERE id < ?1 \
+                     AND proof IS NOT NULL ORDER BY id DESC LIMIT 500) b, \
+                     json_each(json_extract(b.proof,'$.maze_updates')) u \
+                     ORDER BY b.id DESC, u.key DESC",
                 )
                 .ok()?;
-            let rows = stmt
+            let mapped = stmt
                 .query_map(params![upto_id as i64], |row| {
-                    row.get::<_, Option<String>>(0)
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })
                 .ok()?;
-            rows.filter_map(|r| r.ok().flatten()).collect()
+            mapped.filter_map(|r| r.ok()).collect()
         };
         let mut map: HashMap<String, i64> = HashMap::new();
-        for proof_raw in &raws {
-            // MEMLEAK-1: proof_raw is only maze_updates (json_extract).
-            let Ok(updates) = serde_json::from_str::<Vec<Value>>(proof_raw) else {
+        for (umid, sz) in rows {
+            if umid.is_empty() || map.contains_key(&umid) {
                 continue;
-            };
-            for u in updates.iter().rev() {
-                let umid = u
-                    .get("maze_id")
-                    .or_else(|| u.get("miner_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if umid.is_empty() || map.contains_key(umid) {
-                    continue;
-                }
-                let sz = u
-                    .get("new_size")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if (MIN_MAZE_SIZE as i64..=MAX_MAZE_SIZE as i64).contains(&sz) {
-                    map.insert(umid.to_string(), sz);
-                }
+            }
+            if (MIN_MAZE_SIZE as i64..=MAX_MAZE_SIZE as i64).contains(&sz) {
+                map.insert(umid, sz);
             }
         }
         let out = map.get(maze_id).copied();
@@ -28327,7 +28396,7 @@ pub fn epoch_addition_candidates(
     // not have held just-completed epoch root (snapshot path).
     // Exact root without that one key is the only extra variant;
     // new-marker parent inclusion is strict (no removal).
-    if parent_marker != crate::types::SVFEPOCH_MARKER && parent_marker != crate::types::RELAPSE_MARKER
+    if parent_marker != crate::types::SVFEPOCH_MARKER && parent_marker != crate::types::RELAPSE_MARKER && parent_marker != crate::types::MUTGOAL_MARKER
         && block_id > 0 && block_id % crate::svf::SVF_EPOCH_BLOCKS == 0 {
         let key = format!("svfepoch:{}", block_id / crate::svf::SVF_EPOCH_BLOCKS - 1);
         if snapshot.contains_key(&key) && !removal.contains(&key) {
@@ -30059,7 +30128,7 @@ use std::collections::BTreeMap;
 pub const NAME: &str = "MicroCore";
 pub const SYMBOL: &str = "MCX";
 pub const VERSION: &str = "64.3-PoSW";
-pub const BUILD_MARKER: &str = "relapse-signlead-immediate";
+pub const BUILD_MARKER: &str = "mut-goal-parity-immediate";
 /// BUILD-GATE (see node.py): P2P hello build_marker must equal
 /// BUILD_MARKER exact; disconnect, no ban, rejoin after update.
 /// Miner WS unaffected. Marker is a claim only; consensus
@@ -30074,7 +30143,8 @@ pub fn build_gate_ok(marker: Option<&str>) -> bool {
 /// fail hash verify forever (fresh node: snapshot history block
 /// 13539 hash mismatch, height stuck at 1). Repair tries these
 /// values and accepts ONLY an exact claimed-hash match.
-pub const LEGACY_BUILD_MARKERS: [&str; 27] = [
+pub const LEGACY_BUILD_MARKERS: [&str; 28] = [
+    "mut-goal-parity-immediate",
     "relapse-signlead-immediate",
     "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
@@ -30405,8 +30475,9 @@ pub const BIAS3_MARKER: &str = "bias3-signwindow-immediate";
 // reconciled on snapshot/fork rollback. Bias3 rules retained.
 pub const SVFEPOCH_MARKER: &str = "svfepoch-boundary-immediate";
 pub const RELAPSE_MARKER: &str = "relapse-signlead-immediate"; // RELAPSE-1 lead44/sign44
+pub const MUTGOAL_MARKER: &str = "mut-goal-parity-immediate"; // MUT-GOAL-1 frozen goal parity (Python/miner align to Rust)
 pub fn bias_rule_marker(marker: &str) -> bool {
-    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER || marker == SVFEPOCH_MARKER || marker == RELAPSE_MARKER
+    marker == BIAS_CATCHUP_MARKER || marker == STALL_BOUNDED_MARKER || marker == BIAS2_MARKER || marker == BIAS3_MARKER || marker == SVFEPOCH_MARKER || marker == RELAPSE_MARKER || marker == MUTGOAL_MARKER
 }
 pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height: u64) -> f64 {
     if height >= ISSUE6_ACTIVATION_HEIGHT || height == 0 {
@@ -30899,7 +30970,7 @@ pub fn derived_eligible(parent: &Value, height: u64, current_block: Option<&Valu
                     // new_size; move toward it, total cap base+3,
                     // never above proven, never down.
                     if sz != psz + 1 || psz < MIN_MAZE_SIZE as i64 || sz > 255 { continue; }
-                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER || block_marker(parent) == SVFEPOCH_MARKER || block_marker(parent) == RELAPSE_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
+                    let cap = if block_marker(parent) == BIAS2_MARKER || block_marker(parent) == BIAS3_MARKER || block_marker(parent) == SVFEPOCH_MARKER || block_marker(parent) == RELAPSE_MARKER || block_marker(parent) == MUTGOAL_MARKER { BIAS2_CATCHUP_MAX_STEP } else { BIAS_CATCHUP_MAX_STEP };
                     let target = sz.min(base_sz + cap);
                     if target <= prev_sz { continue; }
                     sz = target;
