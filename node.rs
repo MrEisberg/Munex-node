@@ -2840,6 +2840,8 @@ pub struct SealCandidate {
     pub block_hash: String,
     pub snapshot: BTreeMap<String, Value>,
     pub created_at: f64,
+    pub rank: usize,
+    pub winner_index: usize,
     pub rank_boundary_ts: f64,
     pub sealed_pending: Vec<PendingMazeUpdate>,
 }
@@ -2871,6 +2873,7 @@ pub struct ConsensusEngine {
     candidates_cache: RwLock<(u64, u64, u64)>,
     takeover_cooldown: Mutex<HashMap<String, f64>>,
     sign_timeout_at: Mutex<HashMap<String, f64>>, // PRESIGN-1 repeat-timeout memory
+    sign_priority_until: Mutex<HashMap<String, f64>>, // SIGN-READY winner work throttle expiry per miner
     // SLOWPREP-13604: per-parent draw cache. Unhosted-winner
     // deferral reprepared every 5s (log my949xc5: LOG6-1 x2529,
     // excluding x743, only 33 unique) rescanning ~317 candidates,
@@ -3041,6 +3044,7 @@ impl ConsensusEngine {
             candidates_cache: RwLock::new((0, 0, 0)),
             takeover_cooldown: Mutex::new(HashMap::new()),
             sign_timeout_at: Mutex::new(HashMap::new()),
+            sign_priority_until: Mutex::new(HashMap::new()),
             prep_draw_cache: Mutex::new(None),
             prep_log_once: Mutex::new(HashSet::new()),
             prep_proof_cache: Mutex::new(HashMap::new()),
@@ -3305,6 +3309,12 @@ impl ConsensusEngine {
         g.insert(key)
     }
     pub fn producer_gate(&self) -> String { self.producer_gate.read().clone() }
+    /// PRESIGN-2: variant preps may write pacing/gate on deferral
+    /// paths; caller restores the base candidate's pacing after.
+    pub fn restore_producer_pacing(&self, next_block_time: f64, gate: &str) {
+        *self.next_block_time.write() = next_block_time;
+        *self.producer_gate.write() = gate.to_string();
+    }
     /// EXPLORER-CANDIDATES-1: full lottery pool incl. foreign,
     /// additive beside "miners" (seed-online; registry cap/reroute
     /// depend on that meaning). (height, count, total weight).
@@ -3352,6 +3362,23 @@ impl ConsensusEngine {
         self.sign_timeout_at.lock().get(miner_id)
             .map(|at| now - *at < crate::types::SIGN_TIMEOUT_MEMORY_SEC)
             .unwrap_or(false)
+    }
+    /// SIGN-READY winner work throttle: drawn top-K miners get a
+    /// bounded priority window; non-essential WS reads from them
+    /// are slow_down'd so miner queue/CPU frees for produce_block.
+    /// Expiry is the hard bound; producer also clears on decision.
+    pub fn set_sign_priority(&self, miner_id: &str, until: f64) {
+        let now = unix_now_f64();
+        let mut m = self.sign_priority_until.lock();
+        m.retain(|_, u| *u > now);
+        m.insert(miner_id.to_string(), until);
+    }
+    pub fn clear_sign_priority(&self, miner_id: &str) {
+        self.sign_priority_until.lock().remove(miner_id);
+    }
+    pub fn sign_priority_active(&self, miner_id: &str) -> bool {
+        self.sign_priority_until.lock().get(miner_id)
+            .map(|u| *u > unix_now_f64()).unwrap_or(false)
     }
     fn takeover_cooldown_left(&self, miner_id: &str, now: f64) -> f64 {
         self.takeover_cooldown.lock().get(miner_id).copied().unwrap_or(0.0) - now
@@ -8238,6 +8265,24 @@ impl ConsensusEngine {
         active_miner_ids: &HashSet<String>,
         active_miner_mazes: &HashMap<String, String>,
     ) -> Result<Option<SealCandidate>, String> {
+        self.try_prepare_seal_candidate_presign(peer_max_height, peer_count, active_miner_ids, active_miner_mazes, 0)
+    }
+
+    // PRESIGN-2: presign_offset>0 prepares the candidate for rank
+    // r+offset (stamped_ts shifted by offset rank slots; rank is a
+    // pure function of stamped ts, verify unchanged). Variant prep
+    // must not penalise its winner or pace the producer: cooldown /
+    // unreachable / no-minerid deferrals return None quietly and
+    // takeover-failure notes are suppressed; caller restores
+    // next_block_time + producer gate after variant preps.
+    pub fn try_prepare_seal_candidate_presign(
+        &self,
+        peer_max_height: u64,
+        peer_count: usize,
+        active_miner_ids: &HashSet<String>,
+        active_miner_mazes: &HashMap<String, String>,
+        presign_offset: usize,
+    ) -> Result<Option<SealCandidate>, String> {
         if !self.producing_enabled() {
             self.note_producer_gate("producing_disabled");
             return Ok(None);
@@ -8357,6 +8402,9 @@ impl ConsensusEngine {
             && !(parent_ts0 + STALE_TAKEOVER_SEC <= stamped_ts && stamped_ts <= parent_ts0 + 7200.0) {
             stamped_ts = now.max(parent_ts0 + STALE_TAKEOVER_SEC).min(parent_ts0 + 7200.0);
             warn!("[ALL-CAUSES-3] block {block_id}: stale parent age {:.0}s, stamped ts into takeover window parent+{:.0}s", now - parent_ts0, stamped_ts - parent_ts0);
+        }
+        if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+            stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
         }
         if !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0)) {
             self.note_producer_gate(&format!("timestamp_window_{block_id}"));
@@ -8924,6 +8972,9 @@ impl ConsensusEngine {
                 crate::types::ISSUE6_RANK_SLOT_SEC
             } else { crate::types::GLOBAL_RANK_SLOT_SEC };
             let _slot_left = crate::types::rank_boundary_ts(parent_ts0, rank, &parent_marker, block_id) - now;
+            if presign_offset > 0 && _cd_left > 0.0 && winner_index == rank {
+                return Ok(None);
+            }
             if _cd_left > 0.0 && _slot_left > 0.0 && winner_index == rank {
                 let _wait = _cd_left.min(_slot_left).min(10.0).max(1.0);
                 warn!("[IMMEDIATE] block {block_id}: winner {} signing cooldown {:.0}s, next rank slot in {:.0}s - waiting {:.0}s", &_cd_mid[.._cd_mid.len().min(16)], _cd_left, _slot_left, _wait);
@@ -8968,6 +9019,7 @@ impl ConsensusEngine {
                         mid
                     }
                     _ => {
+                        if presign_offset > 0 { return Ok(None); }
                         warn!("[GLOBAL-ELIGIBLE-2] draw winner {} rank {rank} has no local row and no parent maze_state minerid - deferring (parent age {:.0}s)", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)], now - parent_ts0);
                         self.note_producer_gate(&format!("winner_no_minerid_{block_id}"));
                         *self.next_block_time.write() = now + crate::types::unreachable_wait(now, crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id));
@@ -8998,6 +9050,7 @@ impl ConsensusEngine {
         // Wait only to next rank boundary, no prep burned.
         if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT
             && !active_miner_ids.contains(&winner_minerid) && peer_count == 0 {
+            if presign_offset > 0 { return Ok(None); }
             let _bnd = crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id);
             let _wait = crate::types::unreachable_wait(now, _bnd);
             warn!("[STALL-BOUNDED] block {block_id}: winner {} rank {rank} unreachable (not hosted, no peers) - waiting {_wait:.1}s to next rank boundary, no prep burned", &winner_cand.maze_id[..winner_cand.maze_id.len().min(16)]);
@@ -9008,6 +9061,7 @@ impl ConsensusEngine {
         let Some(winner_miner) = self.db.get_miner(&winner_minerid)? else {
             warn!("[STALE-TIP-FIX2] block {block_id}: winner miner {} missing local miner row - deferring 5s", &winner_minerid[..winner_minerid.len().min(16)]);
             // ALL-CAUSES-6 missing miner row gate.
+            if presign_offset > 0 { return Ok(None); }
             self.note_producer_gate(&format!("winner_miner_row_missing_{block_id}"));
             self.note_takeover_failure(&winner_minerid);
             *self.next_block_time.write() = now + crate::types::unreachable_wait(now, crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id));
@@ -9494,6 +9548,7 @@ impl ConsensusEngine {
                 &winner_cand.maze_id, &probe, None, true, Some(winner_cand.size)) };
             if win_actual != Some(winner_cand.size) {
                 warn!("[R71-SIZE-CHECK] block {block_id}: winner sealed size {} != verify actual {win_actual:?}, aborting round", winner_cand.size);
+                if presign_offset > 0 { return Ok(None); }
                 self.note_producer_gate(&format!("r71_winner_size_{block_id}"));
                 self.note_takeover_failure(&winner_miner.miner_id);
                 *self.next_block_time.write() = unix_now_f64() + 1.0;
@@ -9860,6 +9915,8 @@ impl ConsensusEngine {
             block_hash,
             snapshot: snap,
             created_at: now,
+            rank,
+            winner_index,
             rank_boundary_ts: crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id),
             sealed_pending: pending_updates,
         }))
@@ -20620,7 +20677,7 @@ impl MinerHub {
         }
     }
 
-    pub fn register_sign_waiter(&self, miner_id: &str) -> oneshot::Receiver<Value> {
+    pub fn register_sign_waiter(&self, miner_id: &str) -> oneshot::Receiver<serde_json::Value> {
         let (tx, rx) = oneshot::channel();
         self.sign_waiters.lock().entry(miner_id.to_string()).or_default().push(tx);
         rx
@@ -20631,7 +20688,7 @@ impl MinerHub {
     pub fn try_register_sign_waiter(
         &self,
         miner_id: &str,
-    ) -> Option<oneshot::Receiver<Value>> {
+    ) -> Option<oneshot::Receiver<serde_json::Value>> {
         let mut map = self.sign_waiters.lock();
         if map.get(miner_id).is_some_and(|v| !v.is_empty()) {
             return None;
@@ -30525,6 +30582,8 @@ pub const SIGN_RELAY_WINDOW_SEC: u64 = 40; // RELAPSE-1 was 25
 pub const SIGN_LOCAL_WINDOW_SEC: u64 = 44; // RELAPSE-1 was 30
 pub const SIGN_REPEAT_TIMEOUT_WINDOW_SEC: u64 = 12; // PRESIGN-1: miner that already timed out a full window within memory gets short window on redraw (first chance full = fairness, repeat burn capped)
 pub const SIGN_TIMEOUT_MEMORY_SEC: f64 = 180.0;
+pub const PRESIGN_K: usize = 8; // SIGN-READY pipeline top-K max (producer policy, no consensus change)
+pub const PRESIGN_PREP_BUDGET_SEC: f64 = 8.0; // variant prep budget after base dispatch; adaptive K stops adding variants past budget once >=3 dispatched
 pub const ISSUE6_TAKEOVER_SEC: f64 = 240.0;
 // NO-ISOLATED-1 (see node.py): chain-carried liveness from
 // 13712. la/wp/mn transition-sealed before, exact from 13712;
@@ -35300,6 +35359,15 @@ async fn handle_miner_ws(
             continue;
         }
 
+        // SIGN-READY throttle: non-essential reads from a drawn
+        // top-K miner are slow_down'd (bounded, retry after seal)
+        // instead of processed; recv loop never blocks, so
+        // block_signed is never queued behind throttled work.
+        if matches!(msg_type, "get_balance" | "get_balances" | "get_status" | "get_rich_list" | "get_maze_state" | "get_miners")
+            && bound_miner_id.as_deref().map(|m| state.consensus.sign_priority_active(m)).unwrap_or(false) {
+            send_val(&out_tx, &json!({"type": "slow_down", "message": "sign priority: retry after seal", "retry_after_ms": 2000}));
+            continue;
+        }
         match msg_type {
             "ping" => {
                 let height = state.consensus.height();
@@ -38054,8 +38122,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     let pc = Arc::clone(&prod_consensus);
                     let active_clone = active.clone();
                     let active_mazes = prod_hub.active_miner_mazes();
+                    let active_mazes_base = active_mazes.clone();
                     let cand_opt = match tokio::task::spawn_blocking(move || {
-                        pc.try_prepare_seal_candidate(peer_max, peer_count, &active_clone, &active_mazes)
+                        pc.try_prepare_seal_candidate(peer_max, peer_count, &active_clone, &active_mazes_base)
                     }).await {
                         Ok(Ok(c)) => c,
                         Ok(Err(e)) => {
@@ -38073,103 +38142,220 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
-                    let Some(cand) = cand_opt else {
+                    let Some(cand0) = cand_opt else {
                         continue;
                     };
-
-                    let rx = prod_hub.register_sign_waiter(&cand.winner_miner_id);
-                    let mut _relay_sent = false;
-                    let mut _relay_host_known = false;
-                    let mut sent = prod_hub.send_json_to_miner(
-                        &cand.winner_miner_id,
-                        &json!({
-                            "type": "produce_block",
-                            "block": cand.unsigned_block,
-                            "pending_txs": [],
-                            "prev_hash": cand.prev_hash,
-                            "height": cand.block_id,
-                        }),
-                    );
-                    if !sent {
-                        // STALE-TIP-FIX2 foreign sign relay: winner
-                        // hosted on peer, MSG_SIGN_REQ to host node,
-                        // MSG_SIGN_RESP completes same waiter.
-                        let payload = serde_json::to_vec(&json!({
-                            "miner_id": cand.winner_miner_id,
-                            "block_id": cand.block_id,
-                            "block": cand.unsigned_block,
-                            "pending_txs": [],
-                            "prev_hash": cand.prev_hash,
-                            "height": cand.block_id,
-                        })).unwrap_or_default();
-                        let (_sent, _host_known) = prod_p2p.send_foreign_sign_req(&cand.winner_miner_id, payload);
-                        sent = _sent;
-                        _relay_sent = sent;
-                        _relay_host_known = _host_known;
-                        if sent {
-                            warn!("[STALE-TIP-FIX2] relayed sign request block #{} winner={} to foreign host", cand.block_id, cand.winner_miner_id);
+                    // SIGN-READY PIPELINE (signing-slow fix, not a
+                    // fastest-signer race): pipeline draw variants
+                    // rank r..r+K-1 stamped in their slots, base
+                    // dispatched immediately (prep lead overlaps
+                    // spacing, ~parent+5-10), variants dispatched
+                    // as prepared within an adaptive prep budget
+                    // (max K=8, stop past budget once >=3 out).
+                    // Rank/lottery order decides: earliest rank
+                    // signed by its full fair deadline seals.
+                    // Winner work throttle: drawn miners get a
+                    // bounded sign-priority window (non-essential
+                    // WS reads slow_down'd, hint msg for new
+                    // miners, old miners ignore it). Windows
+                    // unchanged. Producer policy only; verify /
+                    // rank / draw / sealed rules unchanged.
+                    struct PresignWait {
+                        cand: crate::consensus::SealCandidate,
+                        rx: Option<tokio::sync::oneshot::Receiver<serde_json::Value>>,
+                        deadline: f64,
+                        dispatch_at: std::time::Instant,
+                        sent: bool,
+                        signed: Option<serde_json::Value>,
+                    }
+                    let mut waits: Vec<PresignWait> = Vec::new();
+                    macro_rules! dispatch_cand {
+                        ($cand:expr) => {{
+                            let cand = $cand;
+                            let rx = prod_hub.register_sign_waiter(&cand.winner_miner_id);
+                            let mut _relay_sent = false;
+                            let mut _relay_host_known = false;
+                            let mut sent = prod_hub.send_json_to_miner(
+                                &cand.winner_miner_id,
+                                &json!({"type": "produce_block", "block": cand.unsigned_block,
+                                        "pending_txs": [], "prev_hash": cand.prev_hash,
+                                        "height": cand.block_id}),
+                            );
+                            if !sent {
+                                let payload = serde_json::to_vec(&json!({
+                                    "miner_id": cand.winner_miner_id, "block_id": cand.block_id,
+                                    "block": cand.unsigned_block, "pending_txs": [],
+                                    "prev_hash": cand.prev_hash, "height": cand.block_id,
+                                })).unwrap_or_default();
+                                let (_sent, _host_known) = prod_p2p.send_foreign_sign_req(&cand.winner_miner_id, payload);
+                                sent = _sent; _relay_sent = sent; _relay_host_known = _host_known;
+                                if sent {
+                                    warn!("[STALE-TIP-FIX2] relayed sign request block #{} winner={} to foreign host", cand.block_id, cand.winner_miner_id);
+                                }
+                            }
+                            if !sent {
+                                prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
+                                waits.push(PresignWait { cand, rx: None, deadline: 0.0,
+                                    dispatch_at: std::time::Instant::now(), sent: false, signed: None });
+                            } else {
+                                let _sign_secs = if cand.block_id >= 13540 && _relay_sent && !_relay_host_known {
+                                    crate::types::SIGN_BROADCAST_WINDOW_SEC
+                                } else if cand.block_id >= 13540 && _relay_sent {
+                                    crate::types::SIGN_RELAY_WINDOW_SEC
+                                } else if cand.block_id >= 13540 {
+                                    crate::types::SIGN_LOCAL_WINDOW_SEC
+                                } else { 5 };
+                                let _sign_secs = if prod_consensus.sign_timeout_recent(&cand.winner_miner_id) {
+                                    warn!("[PRESIGN-1] block #{} winner {} timed out recently - short {}s window", cand.block_id, cand.winner_miner_id, crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC);
+                                    _sign_secs.min(crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
+                                } else { _sign_secs };
+                                let _now_d = crate::types::unix_now_f64();
+                                let _sign_window = if cand.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT {
+                                    crate::types::bounded_sign_window(_sign_secs as f64, _now_d, cand.rank_boundary_ts)
+                                } else { _sign_secs as f64 };
+                                // SIGN-READY throttle + hint (old
+                                // miners ignore unknown type).
+                                prod_consensus.set_sign_priority(&cand.winner_miner_id, _now_d + _sign_window + 5.0);
+                                // No new wire types: throttle is
+                                // node-side only (slow_down on
+                                // non-essential reads), old PC/ESP/
+                                // web/game miners need no update.
+                                waits.push(PresignWait { cand, rx: Some(rx),
+                                    deadline: _now_d + _sign_window,
+                                    dispatch_at: std::time::Instant::now(), sent: true, signed: None });
+                            }
+                        }};
+                    }
+                    let _base_block_id = cand0.block_id;
+                    let _base_prev = cand0.prev_hash.clone();
+                    let _pipeline = cand0.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT
+                        && cand0.winner_index == cand0.rank;
+                    dispatch_cand!(cand0);
+                    if _pipeline {
+                        let _saved_nbt = prod_consensus.next_block_time();
+                        let _saved_gate = prod_consensus.producer_gate();
+                        let _prep_t0 = std::time::Instant::now();
+                        for _off in 1..crate::types::PRESIGN_K {
+                            if waits.len() >= 3
+                                && _prep_t0.elapsed().as_secs_f64() > crate::types::PRESIGN_PREP_BUDGET_SEC {
+                                warn!("[SIGN-READY] block #{} adaptive K stop at {} variants prep_budget {:.1}s", _base_block_id, waits.len(), _prep_t0.elapsed().as_secs_f64());
+                                break;
+                            }
+                            if prod_consensus.height() != _base_block_id { break; }
+                            let pcv = Arc::clone(&prod_consensus);
+                            let _active_v = active.clone();
+                            let _mazes_v = active_mazes.clone();
+                            let _v = tokio::task::spawn_blocking(move || {
+                                pcv.try_prepare_seal_candidate_presign(peer_max, peer_count, &_active_v, &_mazes_v, _off)
+                            }).await;
+                            if let Ok(Ok(Some(v))) = _v {
+                                if v.block_id == _base_block_id
+                                    && v.prev_hash == _base_prev
+                                    && v.winner_index == v.rank
+                                    && !waits.iter().any(|w| w.cand.winner_miner_id == v.winner_miner_id) {
+                                    dispatch_cand!(v);
+                                }
+                            }
+                        }
+                        prod_consensus.restore_producer_pacing(_saved_nbt, &_saved_gate);
+                        if waits.len() > 1 {
+                            warn!("[SIGN-READY] block #{} dispatched {} rank variants ranks={:?} prep_ms={}", _base_block_id, waits.len(), waits.iter().map(|w| w.cand.rank).collect::<Vec<_>>(), _prep_t0.elapsed().as_millis());
                         }
                     }
-                    if !sent {
+                    if waits.iter().all(|w| !w.sent) {
+                        let cand = &waits[0].cand;
                         prod_consensus.note_takeover_failure(&cand.winner_miner_id);
                         prod_consensus.note_producer_gate(&format!("winner_unreachable_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
-                        prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
-                        // LOG-RELOOK-4: no backoff here reprepared the
-                        // same rank-cap candidate every 500ms (full
-                        // pending validation + snapshot) forever.
                         let _wait = crate::types::unreachable_wait(crate::types::unix_now_f64(), cand.rank_boundary_ts);
                         warn!("[STALL-BOUNDED] block #{} winner {} unreachable local+relay - waiting {_wait:.1}s to next rank boundary", cand.block_id, cand.winner_miner_id);
                         tokio::time::sleep(Duration::from_secs_f64(_wait)).await;
                         continue;
                     }
-
-                    // LOG6-4: signing timeout next hosted candidate
-                    // same round, no 30s stall (mcx__6: 5x30s).
-                    // Takeover candidate 5s, normal 10s; cooldown
-                    // excludes timed-out winner, reprepare picks next.
-                    // CANDIDATE13540: 5s every candidate (was 10s
-                    // normal); timeout -> cooldown -> takeover
-                    // next hosted at parent+900, redraw same round.
-                    // LIVE13540-2: stale/takeover sign window 30s.
-                    // Log my90tezt: 38 timeouts at 5s; miner must
-                    // canonical-hash a 276-candidate block + PQC-sign
-                    // while mining. 5s (candidate13540) starved it.
-                    // ISSUE6-4: relay winner gets 15s (host either
-                    // has it connected and answers fast, or never);
-                    // local hosted keeps 30s PQC/hash window.
-                    let _sign_secs = if cand.block_id >= 13540 && _relay_sent && !_relay_host_known {
-                        crate::types::SIGN_BROADCAST_WINDOW_SEC
-                    } else if cand.block_id >= 13540 && _relay_sent {
-                        crate::types::SIGN_RELAY_WINDOW_SEC
-                    } else if cand.block_id >= 13540 {
-                        crate::types::SIGN_LOCAL_WINDOW_SEC
-                    } else { 5 };
-                    // PRESIGN-1: repeat full-window timeout within
-                    // 180s -> short window; first draw keeps full.
-                    let _sign_secs = if prod_consensus.sign_timeout_recent(&cand.winner_miner_id) {
-                        warn!("[PRESIGN-1] block #{} winner {} timed out recently - short {}s window", cand.block_id, cand.winner_miner_id, crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC);
-                        _sign_secs.min(crate::types::SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
-                    } else { _sign_secs };
-                    let _sign_window = if cand.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT {
-                        crate::types::bounded_sign_window(_sign_secs as f64, crate::types::unix_now_f64(), cand.rank_boundary_ts)
-                    } else { _sign_secs as f64 };
-                    let _sign_t0 = std::time::Instant::now();
-                    let signed_msg = tokio::time::timeout(Duration::from_secs_f64(_sign_window), rx).await;
-                    let signed_block = match signed_msg {
-                        Ok(Ok(v)) => v,
-                        _ => {
-                            prod_hub.cancel_sign_waiter(&cand.winner_miner_id);
-                            prod_consensus.note_sign_timeout(&cand.winner_miner_id);
-                            prod_consensus.note_takeover_failure(&cand.winner_miner_id);
-                            prod_consensus.note_producer_gate(&format!("signing_timeout_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
-                            prod_health.record_sign_timeout();
-                            warn!(
-                                "[SEAL] signing timed out for block #{} winner={} after {}ms (window {}s)",
-                                cand.block_id, cand.winner_miner_id, _sign_t0.elapsed().as_millis(), _sign_window
-                            );
-                            continue;
+                    // Wait: earliest rank signed by deadline wins;
+                    // a later signed variant waits until every
+                    // earlier rank signs or its deadline passes.
+                    let _presign_block_id = waits[0].cand.block_id;
+                    let mut _chosen: Option<usize> = None;
+                    let mut _imported = false;
+                    loop {
+                        if prod_consensus.height() != _presign_block_id {
+                            _imported = true;
+                            break;
                         }
+                        for w in waits.iter_mut() {
+                            if w.signed.is_none() {
+                                if let Some(rx) = w.rx.as_mut() {
+                                    if let Ok(v) = rx.try_recv() {
+                                        let _sig_ok = v.get("signature").and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false);
+                                        if _sig_ok {
+                                            warn!("[SIGN-READY] block #{} rank{} winner={} signed latency_ms={}", w.cand.block_id, w.cand.rank, w.cand.winner_miner_id, w.dispatch_at.elapsed().as_millis());
+                                            w.signed = Some(v);
+                                        }
+                                        else { w.sent = false; }
+                                    }
+                                }
+                            }
+                        }
+                        let _now_w = crate::types::unix_now_f64();
+                        let mut _decided = false;
+                        for (idx, w) in waits.iter().enumerate() {
+                            if w.signed.is_some() {
+                                _chosen = Some(idx);
+                                _decided = true;
+                                break;
+                            }
+                            if w.sent && _now_w < w.deadline {
+                                break;
+                            }
+                        }
+                        if _decided { break; }
+                        if waits.iter().all(|w| !w.sent || _now_w >= w.deadline) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    for (idx, w) in waits.iter().enumerate() {
+                        prod_consensus.clear_sign_priority(&w.cand.winner_miner_id);
+                        if Some(idx) != _chosen {
+                            prod_hub.cancel_sign_waiter(&w.cand.winner_miner_id);
+                        }
+                    }
+                    if _imported {
+                        warn!("[PRESIGN-2] block #{} imported while pre-sign waiting - discarding variants", _presign_block_id);
+                        continue;
+                    }
+                    let Some(_ci) = _chosen else {
+                        for w in waits.iter() {
+                            if w.sent {
+                                prod_consensus.note_sign_timeout(&w.cand.winner_miner_id);
+                                prod_consensus.note_takeover_failure(&w.cand.winner_miner_id);
+                                prod_health.record_sign_timeout();
+                                warn!("[SEAL] signing timed out for block #{} winner={} rank{}", w.cand.block_id, w.cand.winner_miner_id, w.cand.rank);
+                            } else {
+                                prod_consensus.note_takeover_failure(&w.cand.winner_miner_id);
+                            }
+                        }
+                        let cand = &waits[0].cand;
+                        prod_consensus.note_producer_gate(&format!("signing_timeout_{}_winner{}", cand.block_id, &cand.winner_miner_id[..cand.winner_miner_id.len().min(16)]));
+                        continue;
                     };
+                    // Penalise only earlier ranks that blocked the
+                    // seal (timed out / unreachable); later unsigned
+                    // variants are discarded without penalty.
+                    for w in waits.iter().take(_ci) {
+                        if w.sent {
+                            prod_consensus.note_sign_timeout(&w.cand.winner_miner_id);
+                            prod_health.record_sign_timeout();
+                        }
+                        prod_consensus.note_takeover_failure(&w.cand.winner_miner_id);
+                    }
+                    if _ci > 0 {
+                        warn!("[PRESIGN-2] block #{} sealing rank{} variant winner={} after earlier rank(s) unsigned", _presign_block_id, waits[_ci].cand.rank, waits[_ci].cand.winner_miner_id);
+                    }
+                    let mut waits = waits;
+                    let _chosen_wait = waits.remove(_ci);
+                    let cand = _chosen_wait.cand;
+                    let signed_block = _chosen_wait.signed.unwrap();
                     let sig_hex = signed_block
                         .get("signature")
                         .and_then(|v| v.as_str())
