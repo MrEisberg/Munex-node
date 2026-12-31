@@ -704,7 +704,8 @@ BIAS3_MARKER = "bias3-signwindow-immediate"
 # evidence/roots reconciled. Bias3 rules retained.
 SVFEPOCH_MARKER = "svfepoch-boundary-immediate"
 RELAPSE_MARKER = "relapse-signlead-immediate"  # RELAPSE-1: lead44/sign44, marker flip forces foreign host update
-BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER})
+MUTGOAL_MARKER = "mut-goal-parity-immediate"  # MUT-GOAL-1: frozen maze goal=row goal + forced-open start/goal (Rust parity); Python/miner corner-goal guard trapped miners
+BIAS_RULE_MARKERS = frozenset({BIAS_CATCHUP_MARKER, STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER, MUTGOAL_MARKER})
 BIAS_CATCHUP_MAX_STEP = 3
 BIAS2_CATCHUP_MAX_STEP = 6
 # Markers whose blocks were sealed under mutation rules: absent
@@ -713,7 +714,7 @@ BIAS2_CATCHUP_MAX_STEP = 6
 # first mutation block keep the old allowance exact.
 MUTATION_ERA_MARKERS = frozenset(
     {"no-isolated-mutation-immediate", BIAS_CATCHUP_MARKER,
-     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER})
+     STALL_BOUNDED_MARKER, BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER, MUTGOAL_MARKER})
 def _block_marker(block):
     if isinstance(block, dict):
         return str(block.get("build_marker") or block.get("build") or "")
@@ -1247,7 +1248,7 @@ def _derived_eligible(parent, height=0, current_block=None):
                 # proven, never down (shrink entries handle down).
                 if _sz != _psz + 1 or _psz < MIN_MAZE_SIZE or _sz > 255:
                     continue
-                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER) else BIAS_CATCHUP_MAX_STEP
+                _cap = BIAS2_CATCHUP_MAX_STEP if _block_marker(parent) in (BIAS2_MARKER, BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER, MUTGOAL_MARKER) else BIAS_CATCHUP_MAX_STEP
                 _target = min(_sz, _base_sz + _cap)
                 if _target <= _prev_sz:
                     continue
@@ -1453,7 +1454,7 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
-BUILD_MARKER = "relapse-signlead-immediate"
+BUILD_MARKER = "mut-goal-parity-immediate"
 # BUILD-GATE (Xaver 2026-12-30 outdated nodes kicked): P2P
 # handshake hello must carry build_marker == BUILD_MARKER exact,
 # else disconnect (no ban; outbound dial backoff applies, peer
@@ -1472,6 +1473,7 @@ def _build_gate_ok(marker):
 # SNAP-HIST-13539: markers whose producer sealed hash-bound
 # build/build_marker into blocks pre-denylist DB inserts dropped.
 LEGACY_BUILD_MARKERS = [
+    "mut-goal-parity-immediate",
     "relapse-signlead-immediate",
     "svfepoch-boundary-immediate",
     "bias3-signwindow-immediate",
@@ -12852,7 +12854,7 @@ def _mut_bfs_reachable(walls, size, start, goal):
 
 def _mut_frozen_maze(base_maze, size, seed_hex, epoch, growthcount,
                      protected_z, start_pos, entropy_hash,
-                     density_ppm=0, turbulence_ppm=0):
+                     density_ppm=0, turbulence_ppm=0, goal_pos=None):
     """Frozen epoch maze as a SparseMaze; base_maze is a SparseMaze
     or dense bool[z][y][x]. Deterministic formula (shared with
     node.rs/miners, do not change without a new activation):
@@ -12871,8 +12873,10 @@ def _mut_frozen_maze(base_maze, size, seed_hex, epoch, growthcount,
     start = (int(start_pos[0]), int(start_pos[1]), int(start_pos[2]))
     seed_h = _mut_hex32(seed_hex) or ("00" * 32)
     entropy_h = _mut_hex32(entropy_hash) or ("00" * 32)
+    goal = (int(goal_pos[0]), int(goal_pos[1]), int(goal_pos[2])) \
+        if goal_pos else (size - 1, size - 1, size - 1)
     key = (seed_h, size, int(density_ppm or 0), int(turbulence_ppm or 0),
-           epoch, growthcount, protected_z, start, entropy_h)
+           epoch, growthcount, protected_z, start, entropy_h, goal)
     with _MUT_FROZEN_LOCK:
         hit = _MUT_FROZEN_CACHE.get(key)
         if hit is not None:
@@ -12883,7 +12887,10 @@ def _mut_frozen_maze(base_maze, size, seed_hex, epoch, growthcount,
     else:
         walls = {(x, y, z) for z in range(size) for y in range(size)
                  for x in range(size) if base_maze[z][y][x]}
-    goal = (size - 1, size - 1, size - 1)
+    # MUT-GOAL-1 Rust parity: start/goal forced open (miner may
+    # stand on a mutation-opened cell; fled goal may sit on one).
+    walls.discard(start)
+    walls.discard(goal)
     state = int.from_bytes(eth_keccak(
         b"MCXMUTV1" + bytes.fromhex(seed_h) + bytes.fromhex(entropy_h)
         + epoch.to_bytes(8, "big") + growthcount.to_bytes(8, "big")
@@ -12932,6 +12939,7 @@ def _mut_fields(state):
         "mut_protected_z": int(state["mut_protected_z"]),
         "mut_epoch_len": MUT_EPOCH_MOVES,
         "mut_start_pos": [int(v) for v in state["mut_start_pos"]],
+        "mut_goal": [int(v) for v in state.get("mut_goal") or []],
     }
 
 def dense_to_open_list(maze) -> list:
@@ -28685,6 +28693,7 @@ class PoSWConsensus:
             "mut_epoch": int(row["movenonce"]) // MUT_EPOCH_MOVES,
             "mut_protected_z": int(row["posz"]),
             "mut_start_pos": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
+            "mut_goal": [int(row.get("goalx") or 0), int(row.get("goaly") or 0), int(row.get("goalz") or 0)],
             "mut_entropy_height": entropy_height,
             "mut_entropy_hash": await self._mut_entropy_hash(entropy_height),
             "_seed": str(row.get("seed", "")),
@@ -28704,7 +28713,8 @@ class PoSWConsensus:
                 int(state["mut_protected_z"]), tuple(state["mut_start_pos"]),
                 str(state["mut_entropy_hash"]),
                 int(row.get("walldensityppm", 0) or 0),
-                int(row.get("turbulenceppm", 0) or 0))
+                int(row.get("turbulenceppm", 0) or 0),
+                tuple(state["mut_goal"]) if state.get("mut_goal") else None)
         if int(row["size"]) > 20:
             return await asyncio.get_running_loop().run_in_executor(
                 self._move_executor, _mut_frozen_maze, *args)
@@ -28776,8 +28786,10 @@ class PoSWConsensus:
                     "growthcount": int(rec.get("old_growthcount", 0) or 0),
                     "walldensityppm": int(rec.get("parent_density", 0) or 0),
                     "turbulenceppm": int(rec.get("parent_turbulence", 0) or 0)}
+            _mg = rec.get("mut_goal") or parent_goal
             _state = {"mut_epoch": epoch, "mut_protected_z": protected_z,
                       "mut_start_pos": [int(v) for v in start_pos],
+                      "mut_goal": [int(v) for v in _mg] if len(_mg) == 3 else None,
                       "mut_entropy_hash": entropy_hash}
             frozen = await self._mut_frozen_for(_row, _state, base)
             return (not frozen[int(parent_pos[2])][int(parent_pos[1])][int(parent_pos[0])]) and \
@@ -33356,7 +33368,7 @@ class PoSWConsensus:
                                 "parent_pos_attested", "parent_movenonce",
                                 "mut_epoch", "mut_entropy_height",
                                 "mut_entropy_hash", "mut_protected_z",
-                                "mut_epoch_len", "mut_start_pos"):
+                                "mut_epoch_len", "mut_start_pos", "mut_goal"):
                         if _u.get(_fk) is None and _rec.get(_fk) is not None:
                             _u[_fk] = _rec.get(_fk)
                     logger.info(
@@ -40559,10 +40571,17 @@ class MicroCoreNode:
             _upto = int(upto_id)
         except (TypeError, ValueError):
             return None
+        # RACE-1 parity: one 500-block scan fills the proven map
+        # for every maze, cached by (upto_id, tip_hash) exactly as
+        # Rust proven_scan_cache; reorg changes tip_hash.
+        _tip = str(getattr(self, "last_hash", "") or "")
+        _cache = getattr(self, "_proven_scan_cache", None)
+        if _cache is not None and _cache[0] == _upto and _cache[1] == _tip:
+            return _cache[2].get(_mid)
         try:
             if self.db.db_type == "sqlite":
                 _rows = await self.db.fetch(
-                    "SELECT id, proof FROM blocks WHERE id < ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 500",
+                    "SELECT json_extract(proof, '$.maze_updates') AS mu FROM blocks WHERE id < ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 500",
                     _upto)
             else:
                 _rows = await self.db.fetch(
@@ -40570,25 +40589,29 @@ class MicroCoreNode:
                     _upto)
         except Exception:
             return None
+        _map = {}
         for _r in (_rows or []):
             try:
-                _rp = _r.get("proof")
-                if isinstance(_rp, str):
-                    _rp = json.loads(_rp or "{}")
-                if not isinstance(_rp, dict):
-                    continue
+                if self.db.db_type == "sqlite":
+                    _ups = json.loads(_r.get("mu") or "[]")
+                else:
+                    _rp = _r.get("proof")
+                    if isinstance(_rp, str):
+                        _rp = json.loads(_rp or "{}")
+                    _ups = list(_rp.get("maze_updates") or []) if isinstance(_rp, dict) else []
             except Exception:
                 continue
-            for _u in reversed(list(_rp.get("maze_updates") or [])):
+            for _u in reversed(list(_ups or [])):
                 if not isinstance(_u, dict):
                     continue
                 _um = str(_u.get("maze_id") or _u.get("miner_id") or "")
-                if _um != _mid:
+                if not _um or _um in _map:
                     continue
                 _sz = _valid_maze_size(_u.get("new_size"))
                 if _sz is not None:
-                    return _sz
-        return None
+                    _map[_um] = _sz
+        self._proven_scan_cache = (_upto, _tip, _map)
+        return _map.get(_mid)
 
     @staticmethod
     def _proven_parent_entry(entry, maze_id, miner_id, parent_mazeroot, parent_size):
@@ -42607,7 +42630,7 @@ class MicroCoreNode:
                     if _ld_widx != _ld_rank or bool(_ld.get("takeover")):
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 takeover winner_index {_ld_widx} != rank {_ld_rank} - rejecting")
                         return False
-                    _future_cap = 10 if _block_marker(_gpar) in (BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER) else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
+                    _future_cap = 10 if _block_marker(_gpar) in (BIAS3_MARKER, SVFEPOCH_MARKER, RELAPSE_MARKER, MUTGOAL_MARKER) else 30 if _block_marker(_gpar) == BIAS2_MARKER else 120
                     if float(block.get("ts", 0)) > time.time() + _future_cap:
                         logger.warning(f"[Verify] Block {block['id']} NO-ISOLATED-1 future ts beyond now+{_future_cap} - rejecting")
                         return False
@@ -46275,7 +46298,7 @@ class MicroCoreNode:
                             _bid7 = int(block['id'])
                             if _bid7 > 0 and _bid7 % SVF_EPOCH_BLOCKS == 0:
                                 _par7 = await self.block_repo.get_by_id(_bid7 - 1)
-                                if _block_marker(_par7) not in (SVFEPOCH_MARKER, RELAPSE_MARKER):
+                                if _block_marker(_par7) not in (SVFEPOCH_MARKER, RELAPSE_MARKER, MUTGOAL_MARKER):
                                     _k7 = f"svfepoch:{_bid7 // SVF_EPOCH_BLOCKS - 1}"
                                     if _k7 in _post_snap and _k7 not in _epoch_rm:
                                         _epoch_rm.append(_k7)
