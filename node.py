@@ -1246,6 +1246,18 @@ def _snapshot_force_cooldown(consec_failures):
 STALL15955_SEAL_REJECT_S = 150.0
 STALL15955_SEAL_NO_PROGRESS_S = 300.0
 STALL15955_QUORUM_RESCUE_S = 180.0
+# ROLLBACK181 (sync policy only): a snapshot is a shortcut and must
+# never shortcut a deep rollback. Live 2027-01-01: peer blocks kept
+# failing verify (grows maze without a catch proof), seed sealed a
+# competing fork, then snapshot tip 16152 applied over local 16119
+# and a wallet rolled back 181 -> 160. The minted floor cannot stop
+# a complete divergent fork (minted - cum_reward(tip) is invariant
+# on every complete fork), so adoption additionally caps snapshot
+# divergence depth, requires majority-backed exact quorum for any
+# divergent snapshot, and re-checks in full at apply time against
+# the then-current local tip. Verified block import / weight reorg
+# remains the canonical deep-fork healing path. Rust parity in types.
+ROLLBACK181_SNAP_DIVERGENCE_CAP = 12
 def _stall15955_cum_reward(tip_h, halving_interval, initial_reward):
     """Sum of get_block_reward(1..tip_h), formulaic across halvings."""
     tip_h = int(tip_h)
@@ -1273,16 +1285,21 @@ def _stall15955_snapshot_minted_floor(local_minted, local_tip_h, snap_tip_h,
     local tip, plus the exact height-adjusted floor when the tips are
     within one snapshot window (recent blocks mint the full subsidy,
     so minted - cum_reward(tip) is invariant on a complete fork).
-    Beyond the window no height adjustment is inferred: early-chain
-    blocks did not all mint, so a fresh joiner must not be held to
-    genesis + tip. Returns 0 when local minted is unknown/zero."""
+    ROLLBACK181: an established node (local tip beyond one window)
+    knows that invariant, so the height-adjusted floor applies at
+    any distance -- a far-ahead snapshot with flat minted is a
+    regression, not a rescue. A fresh joiner (local tip within the
+    first window) keeps the window rule: early-chain blocks did not
+    all mint, so it must not be held to genesis + tip. Returns 0
+    when local minted is unknown/zero."""
     local_minted = int(local_minted or 0)
     if local_minted <= 0:
         return 0
     local_tip_h = int(local_tip_h)
     snap_tip_h = int(snap_tip_h)
     floor = local_minted if snap_tip_h >= local_tip_h else 0
-    if abs(snap_tip_h - local_tip_h) <= int(window):
+    if (abs(snap_tip_h - local_tip_h) <= int(window)
+            or local_tip_h > int(window)):
         floor = max(floor, local_minted
                     + _stall15955_cum_reward(snap_tip_h, halving_interval,
                                              initial_reward)
@@ -1316,7 +1333,11 @@ def _stall15955_snapshot_adopt_ok(snap_tip_h, snap_tip_hash, snap_tip_phash,
                                   quorum_h, quorum_hash,
                                   no_progress_s, extends_local_ok,
                                   window, halving_interval,
-                                  initial_reward, max_supply):
+                                  initial_reward, max_supply,
+                                  divergence_depth=None,
+                                  quorum_votes_for=0,
+                                  quorum_votes_total=0,
+                                  quorum_majority=False):
     """(ok, reason) for adopting a root-verified snapshot.
 
     Minted regression is a hard reject with no quorum exception: the
@@ -1328,7 +1349,17 @@ def _stall15955_snapshot_adopt_ok(snap_tip_h, snap_tip_hash, snap_tip_phash,
     height has made no progress for STALL15955_QUORUM_RESCUE_S, so
     the quorum-refusal loop cannot pin the node behind a growing
     gap; root, minted floor, history chain and tip verify still
-    gate the apply. Identical tip is never re-applied."""
+    gate the apply. Identical tip is never re-applied.
+    ROLLBACK181: divergence_depth is local_tip - common_ancestor
+    computed from the fetched history window vs local DB at apply
+    time (None = not yet computed, verify stage only -- provisional;
+    -1 = computed, no common ancestor inside the window). A known
+    divergent snapshot (depth >= 1) is adopted only within
+    ROLLBACK181_SNAP_DIVERGENCE_CAP and only with exact tip quorum
+    backed by >=2 agreeing votes or a strict majority: no rescue,
+    no quorum-ahead, no single-peer/unique-highest trust. Depth 0
+    (extends local), fresh (local tip <= 1) and far-ahead with no
+    common ancestor in the window keep the rules below."""
     snap_tip_h = int(snap_tip_h)
     local_tip_h = int(local_tip_h)
     snap_tip_hash = str(snap_tip_hash or "")
@@ -1351,6 +1382,41 @@ def _stall15955_snapshot_adopt_ok(snap_tip_h, snap_tip_hash, snap_tip_phash,
         return False, "tip cross-check: no quorum"
     quorum_h = int(quorum_h)
     quorum_hash = str(quorum_hash or "")
+    # ROLLBACK181 divergence gate (see docstring).
+    _fresh = local_tip_h <= 1
+    _far_ahead = snap_tip_h - local_tip_h > int(window)
+    if divergence_depth is not None:
+        _depth = int(divergence_depth)
+        if _depth > ROLLBACK181_SNAP_DIVERGENCE_CAP and not _fresh:
+            return False, (f"snapshot divergence depth {_depth} exceeds "
+                           f"cap {ROLLBACK181_SNAP_DIVERGENCE_CAP} (local "
+                           f"tip {local_tip_h}, snapshot tip {snap_tip_h}): "
+                           f"refusing snapshot rollback, fall back to "
+                           f"verified block sync")
+        if _depth < 0 and not _fresh and not _far_ahead:
+            return False, (f"snapshot has no common ancestor with local "
+                           f"tip {local_tip_h} inside the history window "
+                           f"(snapshot tip {snap_tip_h}): refusing "
+                           f"divergent snapshot adoption")
+        if _depth >= 1 and not _fresh:
+            if not (quorum_h == snap_tip_h
+                    and quorum_hash == snap_tip_hash):
+                return False, (f"divergent snapshot depth {_depth} "
+                               f"without exact tip quorum (quorum "
+                               f"{quorum_h}, snapshot {snap_tip_h}): "
+                               f"rescue/quorum-ahead never adopts "
+                               f"divergent state")
+            if not (int(quorum_votes_for or 0) >= 2
+                    or bool(quorum_majority)):
+                return False, (f"divergent snapshot depth {_depth} "
+                               f"with weak tip quorum "
+                               f"({int(quorum_votes_for or 0)}/"
+                               f"{int(quorum_votes_total or 0)} votes, "
+                               f"majority={bool(quorum_majority)}): "
+                               f"need >=2 agreeing votes or strict "
+                               f"majority")
+            return True, (f"divergent snapshot depth {_depth} within "
+                          f"cap with majority-backed exact tip quorum")
     if snap_tip_h <= local_tip_h:
         if local_tip_h - snap_tip_h > int(window):
             return False, (f"snapshot tip {snap_tip_h} is "
@@ -38903,7 +38969,12 @@ class P2PNode:
         MSG_STATUS and require majority agreement — the
         _request_checkpoints quorum pattern, applied to the tip.
         A single peer is used with a warning. Returns
-        {"block_id": H, "hash": h} or None."""
+        {"block_id": H, "hash": h, "votes_for": n,
+        "votes_total": m, "majority": bool} or None.
+        ROLLBACK181: single-answer and unique-highest are flagged
+        weak (majority=False, votes_for as counted); they remain
+        usable for extends-local/fresh snapshots, never sufficient
+        for divergent adoption."""
         if not peers:
             return None
         loop = asyncio.get_running_loop()
@@ -38937,7 +39008,8 @@ class P2PNode:
         if len(peers) == 1:
             (bid, hsh), _c = next(iter(votes.items()))
             logger.warning("[Sync] Only one peer available for tip cross-check — using its tip with a warning")
-            return {"block_id": bid, "hash": hsh}
+            return {"block_id": bid, "hash": hsh, "votes_for": _c,
+                    "votes_total": _c, "majority": False}
         # R23: count only the peers that ANSWERED. A node that
         # knows several peers but can only reach one (the seed
         # is the only live node; the rest are dead and never
@@ -38949,11 +39021,14 @@ class P2PNode:
         if len(votes) == 1:
             (bid, hsh), _c = next(iter(votes.items()))
             logger.warning("[Sync] Only one peer answered the tip cross-check — using its tip with a warning")
-            return {"block_id": bid, "hash": hsh}
+            return {"block_id": bid, "hash": hsh, "votes_for": _c,
+                    "votes_total": _c, "majority": _c >= 2}
         total = sum(votes.values())
         for (bid, hsh), count in votes.items():
             if count * 2 > total:
-                return {"block_id": bid, "hash": hsh}
+                return {"block_id": bid, "hash": hsh,
+                        "votes_for": count, "votes_total": total,
+                        "majority": True}
         # R50-QUORUM-HIGHEST-1: no strict majority. On a live chain
         # followers always lag the sealer, so two live peers at
         # different heights can never agree exactly and the rule above
@@ -38971,7 +39046,9 @@ class P2PNode:
         _top = [(bid, hsh) for (bid, hsh) in votes if bid == _max_bid]
         if len(_top) == 1:
             logger.warning(f"[Sync] Tip cross-check: no majority among {total} answering peers (votes={votes}) — using highest tip {_max_bid} with a warning")
-            return {"block_id": _top[0][0], "hash": _top[0][1]}
+            return {"block_id": _top[0][0], "hash": _top[0][1],
+                    "votes_for": votes[_top[0]], "votes_total": total,
+                    "majority": False}
         logger.warning(f"[Sync] Tip cross-check: no majority among {total} answering peers (votes={votes})")
         return None
 
@@ -39382,7 +39459,20 @@ class P2PNode:
             int(getattr(self.node, "total_minted", 0) or 0),
             _qh, str(quorum["hash"]), _np_s, _extends_local,
             SNAPSHOT_WINDOW, HALVING_INTERVAL, INITIAL_BLOCK_REWARD,
-            MAX_SUPPLY)
+            MAX_SUPPLY,
+            quorum_votes_for=int(quorum.get("votes_for", 0) or 0),
+            quorum_votes_total=int(quorum.get("votes_total", 0) or 0),
+            quorum_majority=bool(quorum.get("majority")))
+        # ROLLBACK181: verify is provisional (divergence depth needs
+        # the fetched history). Stash the quorum verdict on the
+        # local resp dict -- overwritten here, never trusted from
+        # the wire -- for the full apply-time re-check.
+        resp["_rollback181_quorum"] = {
+            "block_id": _qh, "hash": str(quorum["hash"]),
+            "votes_for": int(quorum.get("votes_for", 0) or 0),
+            "votes_total": int(quorum.get("votes_total", 0) or 0),
+            "majority": bool(quorum.get("majority")),
+            "no_progress_s": float(_np_s or 0.0)}
         if not _ok:
             return f"[STALL15955] {_why}"
         if _extends_local and _qh < H:
@@ -39420,6 +39510,30 @@ class P2PNode:
             logger.warning(f"[Sync] Snapshot rollback state reload failed ({_e}) - height may be stale until restart")
 
     async def _apply_snapshot_response(self, resp: Dict, peer: EncryptedPeer) -> bool:
+        """ROLLBACK181: fetch history WITHOUT the import lock, then
+        hold the node's import lock for the whole replace/delete/
+        load sequence (re-check included) so import/seal-adjacent
+        appends cannot interleave with it. The locked body below
+        re-runs the full adopt check against current local state
+        before touching any row."""
+        H = int(resp["height"])
+        hist = await self._fetch_snapshot_history(H, resp["tip_block"], peer)
+        if hist is None:
+            logger.warning("[Sync] Snapshot sync rejected: last-100 history fetch/verify failed")
+            return False
+        resp["_rollback181_hist"] = hist
+        _lock = getattr(self.node, "_import_lock", None)
+        if _lock is None:
+            return await self._apply_snapshot_response_locked(resp, peer)
+        await self.node._acquire_import_lock(
+            f"snapshot apply tip {H}")
+        try:
+            return await self._apply_snapshot_response_locked(resp, peer)
+        finally:
+            self.node._import_lock_holder = None
+            _lock.release()
+
+    async def _apply_snapshot_response_locked(self, resp: Dict, peer: EncryptedPeer) -> bool:
         """R20: apply a VERIFIED snapshot response. Order (the
         last-100 fetch runs BEFORE verify_block_proof, because the
         proof's timestamp check needs ancestor blocks in the local
@@ -39432,24 +39546,63 @@ class P2PNode:
         snapshot = resp["snapshot"]
         tip = resp["tip_block"]
         genesis_hash = str(resp.get("genesis_hash") or "")
-        hist = await self._fetch_snapshot_history(H, tip, peer)
+        hist = resp.pop("_rollback181_hist", None)
+        if hist is None:
+            hist = await self._fetch_snapshot_history(H, tip, peer)
         if hist is None:
             logger.warning("[Sync] Snapshot sync rejected: last-100 history fetch/verify failed")
             return False
-        # STALL15955: history fetch takes time; local state may have
-        # advanced meanwhile (competing seal / import). Re-check the
-        # minted floor against current local state before storing or
-        # loading anything, so a snapshot verified against an older
-        # local tip cannot adopt a regression over the newer one.
-        _snap_minted = _stall15955_snapshot_minted(
-            snapshot, getattr(self.node, "burned_total", 0))
-        _floor = _stall15955_snapshot_minted_floor(
+        # ROLLBACK181 apply-time full re-check (supersedes the
+        # STALL15955 floor-only re-check): history fetch takes time
+        # and local may have sealed/imported a competing fork
+        # meanwhile, so re-run the whole adopt check -- minted
+        # floor, divergence depth from the fetched history vs local
+        # DB, majority-backed exact quorum for divergent state --
+        # against CURRENT local tip/minted before storing, replacing
+        # or deleting anything. Runs under the import lock (wrapper).
+        _local_tip = int(getattr(self.node, "height", 0) or 0) - 1
+        _local_hash = str(getattr(self.node, "last_hash", "") or "")
+        _supplied = {}
+        for _b in list(hist) + [tip]:
+            try:
+                _bid = int(_b.get("id", -1))
+            except Exception:
+                continue
+            if _bid >= 0 and _b.get("hash"):
+                _supplied[_bid] = str(_b["hash"])
+            if _bid >= 1 and _b.get("phash"):
+                _supplied.setdefault(_bid - 1, str(_b["phash"]))
+        _common = None
+        for _bid in sorted((b for b in _supplied
+                            if b <= min(_local_tip, H)), reverse=True):
+            _lh = _local_hash if _bid == _local_tip else ""
+            if not _lh:
+                _lb = await self.node.block_repo.get_by_id(_bid)
+                _lh = str((_lb or {}).get("hash", "") or "")
+            if _lh and _lh == _supplied[_bid]:
+                _common = _bid
+                break
+        _depth = (_local_tip - _common) if _common is not None else -1
+        _q = resp.get("_rollback181_quorum") or {}
+        _ok, _why = _stall15955_snapshot_adopt_ok(
+            H, str(tip.get("hash", "")), str(tip.get("phash", "")),
+            _local_tip, _local_hash,
+            _stall15955_snapshot_minted(
+                snapshot, getattr(self.node, "burned_total", 0)),
             int(getattr(self.node, "total_minted", 0) or 0),
-            int(getattr(self.node, "height", 0) or 0) - 1, H,
+            _q.get("block_id"), str(_q.get("hash", "") or ""),
+            float(_q.get("no_progress_s", 0.0) or 0.0),
+            _depth == 0,
             SNAPSHOT_WINDOW, HALVING_INTERVAL, INITIAL_BLOCK_REWARD,
-            MAX_SUPPLY)
-        if _snap_minted is None or _snap_minted < _floor:
-            logger.warning(f"[STALL15955] Snapshot apply aborted: total_minted {_snap_minted} below current local floor {_floor} at tip {H} (local height {getattr(self.node, 'height', '?')})")
+            MAX_SUPPLY, divergence_depth=_depth,
+            quorum_votes_for=int(_q.get("votes_for", 0) or 0),
+            quorum_votes_total=int(_q.get("votes_total", 0) or 0),
+            quorum_majority=bool(_q.get("majority")))
+        logger.info(f"[ROLLBACK181] Snapshot apply re-check tip {H}: "
+                    f"local_tip={_local_tip} common={_common} "
+                    f"divergence_depth={_depth} ok={_ok} ({_why})")
+        if not _ok:
+            logger.warning(f"[ROLLBACK181] Snapshot apply aborted: {_why}")
             return False
         added = []
         replaced = {}
