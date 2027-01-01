@@ -1236,6 +1236,181 @@ def _actual_size_proven(derived, actual, catch_proof, pending_shrink_old=None):
             or (actual < derived and pending_shrink_old == derived))
 def _snapshot_force_cooldown(consec_failures):
     return min(120.0, 15.0 * (1 << min(3, max(0, int(consec_failures)))))
+# STALL15955 (sync/producer policy only; consensus, wire, miner and
+# build marker unchanged): a root-verified snapshot must never
+# replace local state with a total_minted regression (live: snapshot
+# tip 15954 total_minted 15488 MCX adopted over local 15576, -88,
+# balances rolled back, then the same snapshot re-applied 9x while
+# the ahead fork block failed verify and quorum refused the ahead
+# snapshot for ~25 min). Pure helpers, Rust parity in types module.
+STALL15955_SEAL_REJECT_S = 150.0
+STALL15955_SEAL_NO_PROGRESS_S = 300.0
+STALL15955_QUORUM_RESCUE_S = 180.0
+def _stall15955_cum_reward(tip_h, halving_interval, initial_reward):
+    """Sum of get_block_reward(1..tip_h), formulaic across halvings."""
+    tip_h = int(tip_h)
+    if tip_h <= 0:
+        return 0
+    total = 0
+    era = 0
+    while True:
+        lo = era * int(halving_interval)
+        hi = min(tip_h, lo + int(halving_interval) - 1)
+        # Era e covers block ids [e*interval, (e+1)*interval-1] at
+        # initial>>e, matching get_block_reward(id); id 0 mints 0.
+        first = 1 if era == 0 else lo
+        if hi >= first:
+            total += (hi - first + 1) * (int(initial_reward) >> era)
+        if hi >= tip_h:
+            return total
+        era += 1
+def _stall15955_snapshot_minted_floor(local_minted, local_tip_h, snap_tip_h,
+                                      window, halving_interval,
+                                      initial_reward, max_supply):
+    """Minimum snapshot total_minted that is not a regression.
+
+    Absolute monotonicity when the snapshot tip is at/ahead of the
+    local tip, plus the exact height-adjusted floor when the tips are
+    within one snapshot window (recent blocks mint the full subsidy,
+    so minted - cum_reward(tip) is invariant on a complete fork).
+    Beyond the window no height adjustment is inferred: early-chain
+    blocks did not all mint, so a fresh joiner must not be held to
+    genesis + tip. Returns 0 when local minted is unknown/zero."""
+    local_minted = int(local_minted or 0)
+    if local_minted <= 0:
+        return 0
+    local_tip_h = int(local_tip_h)
+    snap_tip_h = int(snap_tip_h)
+    floor = local_minted if snap_tip_h >= local_tip_h else 0
+    if abs(snap_tip_h - local_tip_h) <= int(window):
+        floor = max(floor, local_minted
+                    + _stall15955_cum_reward(snap_tip_h, halving_interval,
+                                             initial_reward)
+                    - _stall15955_cum_reward(local_tip_h, halving_interval,
+                                             initial_reward))
+    if max_supply:
+        floor = min(floor, int(max_supply))
+    return max(0, floor)
+def _stall15955_snapshot_minted(snapshot, burned_total):
+    """Snapshot total_minted as apply recomputes it: sum(bal:) +
+    local burned_total (the snapshot carries no burned_total).
+    None on any unparseable/negative balance (fail closed)."""
+    try:
+        total = int(burned_total or 0)
+        if total < 0 or not isinstance(snapshot, dict):
+            return None
+        for k, v in snapshot.items():
+            if isinstance(k, str) and k.startswith("bal:"):
+                if isinstance(v, bool):
+                    return None
+                bal = int(v)
+                if bal < 0 or str(v).strip() not in (str(bal), "+" + str(bal)):
+                    return None
+                total += bal
+        return total
+    except (TypeError, ValueError, OverflowError):
+        return None
+def _stall15955_snapshot_adopt_ok(snap_tip_h, snap_tip_hash, snap_tip_phash,
+                                  local_tip_h, local_tip_hash,
+                                  snap_minted, local_minted,
+                                  quorum_h, quorum_hash,
+                                  no_progress_s, extends_local_ok,
+                                  window, halving_interval,
+                                  initial_reward, max_supply):
+    """(ok, reason) for adopting a root-verified snapshot.
+
+    Minted regression is a hard reject with no quorum exception: the
+    tip quorum can be a single highest peer, and in the live stall it
+    agreed with the regressed snapshot. At/below-height divergent
+    state needs exact tip quorum (quorum height == snapshot tip and
+    quorum hash == snapshot tip hash). Ahead state refused only
+    because quorum is behind it is accepted as rescue once the local
+    height has made no progress for STALL15955_QUORUM_RESCUE_S, so
+    the quorum-refusal loop cannot pin the node behind a growing
+    gap; root, minted floor, history chain and tip verify still
+    gate the apply. Identical tip is never re-applied."""
+    snap_tip_h = int(snap_tip_h)
+    local_tip_h = int(local_tip_h)
+    snap_tip_hash = str(snap_tip_hash or "")
+    local_tip_hash = str(local_tip_hash or "")
+    if snap_minted is None:
+        return False, "snapshot balances unparseable (minted unknown)"
+    if (snap_tip_h == local_tip_h and snap_tip_hash
+            and snap_tip_hash == local_tip_hash):
+        return False, f"snapshot tip {snap_tip_h} already applied (same tip)"
+    floor = _stall15955_snapshot_minted_floor(
+        local_minted, local_tip_h, snap_tip_h, window,
+        halving_interval, initial_reward, max_supply)
+    if int(snap_minted) < floor:
+        return False, (f"snapshot total_minted {int(snap_minted)} below "
+                       f"local expected floor {floor} at tip {snap_tip_h} "
+                       f"(local tip {local_tip_h} minted "
+                       f"{int(local_minted or 0)}): minted regression, "
+                       f"refusing state adoption")
+    if quorum_h is None:
+        return False, "tip cross-check: no quorum"
+    quorum_h = int(quorum_h)
+    quorum_hash = str(quorum_hash or "")
+    if snap_tip_h <= local_tip_h:
+        if local_tip_h - snap_tip_h > int(window):
+            return False, (f"snapshot tip {snap_tip_h} is "
+                           f"{local_tip_h - snap_tip_h} blocks below local "
+                           f"tip {local_tip_h}: refusing deep rollback")
+        if quorum_h == snap_tip_h and quorum_hash == snap_tip_hash:
+            return True, "at/below divergent snapshot with exact tip quorum"
+        return False, (f"snapshot tip {snap_tip_h} divergent at/below "
+                       f"local tip {local_tip_h} without exact tip quorum "
+                       f"(quorum {quorum_h})")
+    if quorum_h < snap_tip_h:
+        if extends_local_ok:
+            return True, "snapshot extends local tip, quorum one behind"
+        if float(no_progress_s or 0.0) >= STALL15955_QUORUM_RESCUE_S:
+            return True, (f"quorum tip {quorum_h} behind snapshot "
+                          f"{snap_tip_h} but no local progress for "
+                          f"{float(no_progress_s):.0f}s: rescue accept "
+                          f"(root+minted verified)")
+        return False, (f"tip cross-check: quorum tip {quorum_h} is behind "
+                       f"snapshot tip {snap_tip_h}")
+    if quorum_h == snap_tip_h and quorum_hash != snap_tip_hash:
+        return False, (f"tip cross-check: quorum tip {quorum_h}/"
+                       f"{quorum_hash[:16]}... != snapshot tip "
+                       f"{snap_tip_h}/{snap_tip_hash[:16]}...")
+    if quorum_h - snap_tip_h > int(window):
+        return False, (f"tip cross-check: snapshot tip {snap_tip_h} is "
+                       f"{quorum_h - snap_tip_h} blocks behind quorum tip "
+                       f"{quorum_h} (stale)")
+    return True, "snapshot ahead, quorum agrees"
+def _stall15955_seal_competing(gap, no_progress_s, import_reject_at_tip):
+    """Bounded SEAL-STALE-TIP deferral: peer ahead but the ahead
+    block import keeps failing at this tip (150s) or sync simply
+    makes no progress at this height (300s) seals a competing block
+    instead of deferring to the 600s parent-age timeout."""
+    if int(gap or 0) <= 0:
+        return False
+    no_progress_s = float(no_progress_s or 0.0)
+    if import_reject_at_tip and no_progress_s >= STALL15955_SEAL_REJECT_S:
+        return True
+    return no_progress_s >= STALL15955_SEAL_NO_PROGRESS_S
+def _stall15955_no_progress_s(node, peer_ahead_h, now):
+    """Seconds the local height has sat unchanged while a peer is
+    ahead of it. Tracker on the node, keyed by height; any height
+    advance or catch-up resets it, so each height gets one bounded
+    deferral window and sealing/sync progress re-arms it."""
+    try:
+        height = int(getattr(node, "height", 0) or 0)
+        if int(peer_ahead_h or 0) <= height:
+            node._stall15955_ahead_key = None
+            node._stall15955_ahead_since = 0.0
+            return 0.0
+        if getattr(node, "_stall15955_ahead_key", None) != height:
+            node._stall15955_ahead_key = height
+            node._stall15955_ahead_since = float(now)
+            return 0.0
+        return max(0.0, float(now)
+                   - float(getattr(node, "_stall15955_ahead_since", now)
+                           or now))
+    except Exception:
+        return 0.0
 def _global_draw_ts(parent_ts):
     return int(parent_ts) + BLOCK_TIME
 class _GlobalDerivedSize(Exception):
@@ -31663,6 +31838,34 @@ class PoSWConsensus:
                 _ahead = _hw
         except Exception:
             pass
+        # STALL15955 bounded deferral: peer ahead but its block import
+        # keeps failing at this tip, or sync makes no progress at this
+        # height, must not defer sealing to the 600s parent-age
+        # timeout (live: defer 07:06:15, competing seal only after
+        # parent age >600s at 07:12:54, ranks walked to 42+). Returning
+        # 0 here is the single gate produce/lock/finalize all read.
+        # A snapshot attempt actually running still owns the resources
+        # until it ends (bounded attempt); the tracker keeps counting
+        # meanwhile, so sealing fires between attempts if it stalls.
+        try:
+            _now = time.time()
+            _np_s = _stall15955_no_progress_s(self.node, _ahead, _now)
+            if _ahead <= int(self.node.height):
+                self.node._sync_no_progress = None
+            _np = getattr(self.node, "_sync_no_progress", None)
+            if _np and _np[0] == self.node.height:
+                _np_s = max(_np_s, _now - float(_np[1]))
+            _rej = getattr(self.node, "_last_import_reject", None)
+            _rej_at_tip = bool(_rej and int(_rej[0]) == int(self.node.height))
+            if (_stall15955_seal_competing(
+                    _ahead - int(self.node.height), _np_s, _rej_at_tip)
+                    and not getattr(_p2p, "_snapshot_sync_running", False)):
+                if time.monotonic() - float(getattr(self, "_stall15955_seal_log_at", 0.0) or 0.0) > 60.0:
+                    self._stall15955_seal_log_at = time.monotonic()
+                    logger.warning(f"[STALL15955] peer height {_ahead} ahead gap={_ahead - int(self.node.height)} but no progress at {self.node.height} for {_np_s:.0f}s import_reject_at_tip={_rej_at_tip} - sealing competing block (bounded deferral, not 600s)")
+                return 0
+        except Exception:
+            pass
         return _ahead
 
 
@@ -39152,21 +39355,40 @@ class P2PNode:
         # loads the state at H and then forward-syncs to the
         # tip, and that forward sync verifies the chain links
         # back to H (a fork snapshot cannot silently stick:
-        # its forward blocks would not link). Only reject if
-        # the quorum is BEHIND the snapshot or the snapshot
-        # is more than a window stale.
+        # its forward blocks would not link).
+        # STALL15955: _stall15955_snapshot_adopt_ok additionally
+        # hard-rejects total_minted regression (no quorum exception),
+        # never re-applies an identical/at-or-below divergent tip
+        # without exact tip quorum, and rescue-accepts an ahead
+        # root-verified snapshot the quorum is behind once local
+        # height has made no progress for the rescue bound, so the
+        # quorum-refusal loop cannot pin the node behind a growing
+        # gap. LIVE13540-3 extends-local acceptance is preserved.
         _qh = int(quorum["block_id"])
-        if _qh < H:
-            # LIVE13540-3: snapshot exactly one ahead of quorum
-            # extending our tip hash, root verified above: accept.
-            _local_hash = getattr(self.node, "last_hash", "") or ""
-            if not (_qh + 1 == H and _local_hash and str(tip.get("phash", "")) == str(_local_hash)):
-                return f"tip cross-check: quorum tip {_qh} is behind snapshot tip {H}"
+        _local_hash = getattr(self.node, "last_hash", "") or ""
+        _extends_local = bool(_qh + 1 == H and _local_hash
+                              and str(tip.get("phash", "")) == str(_local_hash))
+        _peer_ahead = max([int(getattr(_p, "height", 0) or 0)
+                           for _p in (peer_list or [])] + [H + 1])
+        _np_s = _stall15955_no_progress_s(self.node, _peer_ahead, time.time())
+        _np = getattr(self.node, "_sync_no_progress", None)
+        if _np and _np[0] == self.node.height and _peer_ahead > self.node.height:
+            _np_s = max(_np_s, time.time() - float(_np[1]))
+        _ok, _why = _stall15955_snapshot_adopt_ok(
+            H, str(tip.get("hash", "")), str(tip.get("phash", "")),
+            int(getattr(self.node, "height", 0) or 0) - 1, _local_hash,
+            _stall15955_snapshot_minted(
+                snapshot, getattr(self.node, "burned_total", 0)),
+            int(getattr(self.node, "total_minted", 0) or 0),
+            _qh, str(quorum["hash"]), _np_s, _extends_local,
+            SNAPSHOT_WINDOW, HALVING_INTERVAL, INITIAL_BLOCK_REWARD,
+            MAX_SUPPLY)
+        if not _ok:
+            return f"[STALL15955] {_why}"
+        if _extends_local and _qh < H:
             logger.warning(f"[LIVE13540-3] snapshot {H} extends local tip, quorum {_qh} one behind - accepting root-verified snapshot")
-        if _qh == H and str(quorum["hash"]) != str(tip.get("hash", "")):
-            return f"tip cross-check: quorum tip {_qh}/{str(quorum['hash'])[:16]}... != snapshot tip {H}/{str(tip.get('hash', ''))[:16]}..."
-        if _qh - H > SNAPSHOT_WINDOW:
-            return f"tip cross-check: snapshot tip {H} is {_qh - H} blocks behind quorum tip {_qh} (stale)"
+        elif _qh < H:
+            logger.warning(f"[STALL15955] {_why}")
         return None
 
     async def _rollback_snapshot_added(self, added, replaced=None):
@@ -39213,6 +39435,21 @@ class P2PNode:
         hist = await self._fetch_snapshot_history(H, tip, peer)
         if hist is None:
             logger.warning("[Sync] Snapshot sync rejected: last-100 history fetch/verify failed")
+            return False
+        # STALL15955: history fetch takes time; local state may have
+        # advanced meanwhile (competing seal / import). Re-check the
+        # minted floor against current local state before storing or
+        # loading anything, so a snapshot verified against an older
+        # local tip cannot adopt a regression over the newer one.
+        _snap_minted = _stall15955_snapshot_minted(
+            snapshot, getattr(self.node, "burned_total", 0))
+        _floor = _stall15955_snapshot_minted_floor(
+            int(getattr(self.node, "total_minted", 0) or 0),
+            int(getattr(self.node, "height", 0) or 0) - 1, H,
+            SNAPSHOT_WINDOW, HALVING_INTERVAL, INITIAL_BLOCK_REWARD,
+            MAX_SUPPLY)
+        if _snap_minted is None or _snap_minted < _floor:
+            logger.warning(f"[STALL15955] Snapshot apply aborted: total_minted {_snap_minted} below current local floor {_floor} at tip {H} (local height {getattr(self.node, 'height', '?')})")
             return False
         added = []
         replaced = {}
