@@ -2843,6 +2843,10 @@ pub struct SealCandidate {
     pub rank: usize,
     pub winner_index: usize,
     pub rank_boundary_ts: f64,
+    // HOME-NODE-1: unwrapped rank slot of the stamped ts
+    // (rank = raw % n); variant prep anchors to base_raw+off
+    // even if variant prep itself crosses a slot boundary.
+    pub rank_raw_slot: usize,
     pub sealed_pending: Vec<PendingMazeUpdate>,
 }
 
@@ -8265,7 +8269,7 @@ impl ConsensusEngine {
         active_miner_ids: &HashSet<String>,
         active_miner_mazes: &HashMap<String, String>,
     ) -> Result<Option<SealCandidate>, String> {
-        self.try_prepare_seal_candidate_presign(peer_max_height, peer_count, active_miner_ids, active_miner_mazes, 0)
+        self.try_prepare_seal_candidate_presign(peer_max_height, peer_count, active_miner_ids, active_miner_mazes, 0, None)
     }
 
     // PRESIGN-2: presign_offset>0 prepares the candidate for rank
@@ -8282,6 +8286,7 @@ impl ConsensusEngine {
         active_miner_ids: &HashSet<String>,
         active_miner_mazes: &HashMap<String, String>,
         presign_offset: usize,
+        base_raw_slot: Option<usize>,
     ) -> Result<Option<SealCandidate>, String> {
         if !self.producing_enabled() {
             self.note_producer_gate("producing_disabled");
@@ -8403,8 +8408,42 @@ impl ConsensusEngine {
             stamped_ts = now.max(parent_ts0 + STALE_TAKEOVER_SEC).min(parent_ts0 + 7200.0);
             warn!("[ALL-CAUSES-3] block {block_id}: stale parent age {:.0}s, stamped ts into takeover window parent+{:.0}s", now - parent_ts0, stamped_ts - parent_ts0);
         }
-        if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
-            stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
+        // HOME-NODE-1: anchor base (offset 0) and variant stamps
+        // into their raw rank slot anchored to parent chain time
+        // instead of stamped+off*15 compounding the within-slot
+        // wall offset. Guards keep recovery paths exact:
+        // future-parent clock-reset / median-spacing-conflict /
+        // below-spacing stamps are never re-anchored, and an
+        // anchored stamp outside the median window falls back to
+        // the old stamp. Variant raw slot comes from the BASE
+        // candidate (base_raw_slot) so slow variant prep crossing
+        // a slot boundary cannot jump a rank.
+        {
+            let _parent_marker0 = parent_block_once.as_ref().map(|b| block_marker(b).to_string()).unwrap_or_default();
+            let _med0 = median_ancestor_timestamp(&ancestors);
+            let _guard_ok = block_id >= crate::types::ISSUE6_ACTIVATION_HEIGHT
+                && parent_ts0 > 0.0
+                && stamped_ts >= parent_ts0 + crate::types::SPACING_MIN
+                && !crate::types::future_parent_recovery_ok(block_id, stamped_ts, Some(parent_ts0), now)
+                && !crate::types::median_spacing_conflict(block_id, _med0, Some(parent_ts0));
+            if _guard_ok {
+                let _raw_base = base_raw_slot.or_else(|| crate::types::raw_rank_slot(stamped_ts, parent_ts0, &_parent_marker0, block_id));
+                if let Some(_raw) = _raw_base {
+                    if let Some(_anch) = crate::types::anchored_stamp_ts(now, parent_ts0, _raw + presign_offset, &_parent_marker0, block_id) {
+                        if _med0 > 0.0 && _anch > _med0 && _anch <= _med0 + BLOCK_TIME_WINDOW_MAX {
+                            stamped_ts = _anch;
+                        } else if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                            stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
+                        }
+                    } else if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                        stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
+                    }
+                } else if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                    stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
+                }
+            } else if presign_offset > 0 && block_id >= NO_ISOLATED_ACTIVATION_HEIGHT {
+                stamped_ts += presign_offset as f64 * crate::types::ISSUE6_RANK_SLOT_SEC;
+            }
         }
         if !block_timestamp_ok_h(stamped_ts, &ancestors, block_id == 0, block_id, Some(parent_ts0)) {
             self.note_producer_gate(&format!("timestamp_window_{block_id}"));
@@ -9917,7 +9956,11 @@ impl ConsensusEngine {
             created_at: now,
             rank,
             winner_index,
-            rank_boundary_ts: crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id),
+            // HOME-NODE-1: deadline boundary from the stamped
+            // raw slot (wrap-safe), fallback modulo-rank exact.
+            rank_boundary_ts: crate::types::stamp_slot_boundary_ts(parent_ts, stamped_ts, &parent_marker, block_id)
+                .unwrap_or_else(|| crate::types::rank_boundary_ts(parent_ts, rank, &parent_marker, block_id)),
+            rank_raw_slot: crate::types::raw_rank_slot(stamped_ts, parent_ts, &parent_marker, block_id).unwrap_or(rank),
             sealed_pending: pending_updates,
         }))
     }
@@ -30559,7 +30602,45 @@ pub fn rank_boundary_ts(parent_ts: f64, rank: usize, parent_marker: &str, height
     }
 }
 pub fn bounded_sign_window(window: f64, now: f64, boundary_ts: f64) -> f64 {
-    (boundary_ts - now + 35.0).min(window).max(2.0)
+    // HOME-NODE-1 (see node.py): floor at min(window, 15s) so
+    // dispatch far past the slot boundary (slow prep, raw slot
+    // wrapped past candidate count) cannot collapse the sign
+    // window to 2s. Producer policy only, never above window.
+    (boundary_ts - now + 35.0).min(window).max(window.min(15.0))
+}
+// HOME-NODE-1 raw rank slot: bias-marker parent slot r is
+// parent+45+15r..+14 (rank floor((age-45)/15) mod n); old-marker
+// parent slot r is parent+15r..+14 (rank floor(age/15) mod n,
+// sealable age45-59 is raw slot 3). None outside the current
+// era / without a valid parent ts: caller keeps old stamp exact.
+pub fn raw_rank_slot(ts: f64, parent_ts: f64, parent_marker: &str, height: u64) -> Option<usize> {
+    if height < ISSUE6_ACTIVATION_HEIGHT || parent_ts <= 0.0 || !ts.is_finite() {
+        return None;
+    }
+    let base = if bias_rule_marker(parent_marker) { SPACING_MIN } else { 0.0 };
+    let age = ts - parent_ts - base;
+    if age <= 0.0 { Some(0) } else { Some((age / ISSUE6_RANK_SLOT_SEC) as usize) }
+}
+// HOME-NODE-1 producer policy: clamp stamp into its raw rank
+// slot anchored to parent chain time,
+// min(max(now, slot_start), slot_start+14), so a variant stamp
+// no longer compounds the base stamp's within-slot wall offset
+// under clock skew. rank(stamp) == raw_slot % n by construction.
+pub fn anchored_stamp_ts(now: f64, parent_ts: f64, raw_slot: usize, parent_marker: &str, height: u64) -> Option<f64> {
+    if height < ISSUE6_ACTIVATION_HEIGHT || parent_ts <= 0.0 || !now.is_finite() {
+        return None;
+    }
+    let base = if bias_rule_marker(parent_marker) { SPACING_MIN } else { 0.0 };
+    let slot_start = parent_ts + base + raw_slot as f64 * ISSUE6_RANK_SLOT_SEC;
+    Some(now.max(slot_start).min(slot_start + ISSUE6_RANK_SLOT_SEC - 1.0))
+}
+// Wall ts when the stamped raw slot ends (wrap-safe deadline
+// boundary; modulo-rank boundary is in the past once the raw
+// slot wraps past the candidate count).
+pub fn stamp_slot_boundary_ts(parent_ts: f64, stamped_ts: f64, parent_marker: &str, height: u64) -> Option<f64> {
+    let raw = raw_rank_slot(stamped_ts, parent_ts, parent_marker, height)?;
+    let base = if bias_rule_marker(parent_marker) { SPACING_MIN } else { 0.0 };
+    Some(parent_ts + base + (raw as f64 + 1.0) * ISSUE6_RANK_SLOT_SEC)
 }
 pub fn unix_now_f64() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 pub fn unreachable_wait(now: f64, boundary_ts: f64) -> f64 {
@@ -38228,6 +38309,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let _base_block_id = cand0.block_id;
                     let _base_prev = cand0.prev_hash.clone();
+                    let _base_raw_slot = cand0.rank_raw_slot;
                     let _pipeline = cand0.block_id >= crate::types::NO_ISOLATED_ACTIVATION_HEIGHT
                         && cand0.winner_index == cand0.rank;
                     dispatch_cand!(cand0);
@@ -38246,7 +38328,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             let _active_v = active.clone();
                             let _mazes_v = active_mazes.clone();
                             let _v = tokio::task::spawn_blocking(move || {
-                                pcv.try_prepare_seal_candidate_presign(peer_max, peer_count, &_active_v, &_mazes_v, _off)
+                                pcv.try_prepare_seal_candidate_presign(peer_max, peer_count, &_active_v, &_mazes_v, _off, Some(_base_raw_slot))
                             }).await;
                             if let Ok(Ok(Some(v))) = _v {
                                 if v.block_id == _base_block_id
@@ -38361,14 +38443,40 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    // SLOW-BLOCKS-1: early prep/sign may finish
-                    // before stamped_ts enters future cap (+10);
-                    // hold finalize/broadcast until ts-9.
+                    // SLOW-BLOCKS-1 + HOME-NODE-1: early prep/sign
+                    // may finish before stamped_ts enters future
+                    // cap (+10); hold finalize/broadcast until
+                    // ts-9 with NO 40s skip (the old guard skipped
+                    // later-rank variants stamped 49-103s future,
+                    // self-verify rejected them, signed variant
+                    // discarded -- seed log mycfu5pm 10x). Bounded
+                    // 600s; abort early if an import landed so the
+                    // held variant never seals a stale competing
+                    // block.
                     {
                         let _ts = cand.unsigned_block.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let _hold = _ts - 9.0 - crate::types::unix_now_f64();
-                        if _hold > 0.0 && _hold < 40.0 {
-                            tokio::time::sleep(Duration::from_secs_f64(_hold)).await;
+                        let _hold_until = (_ts - 9.0).min(crate::types::unix_now_f64() + 600.0);
+                        let mut _hold_abort = false;
+                        while crate::types::unix_now_f64() < _hold_until {
+                            if prod_consensus.height() != cand.block_id {
+                                warn!("[HOME-NODE-1] block {} imported while finalize hold - discarding signed rank{} variant", cand.block_id, cand.rank);
+                                _hold_abort = true;
+                                break;
+                            }
+                            let _rem = _hold_until - crate::types::unix_now_f64();
+                            if _rem <= 0.0 { break; }
+                            tokio::time::sleep(Duration::from_secs_f64(_rem.min(0.25))).await;
+                        }
+                        if !_hold_abort && prod_consensus.height() != cand.block_id {
+                            warn!("[HOME-NODE-1] block {} imported while finalize hold - discarding signed rank{} variant", cand.block_id, cand.rank);
+                            _hold_abort = true;
+                        }
+                        if !_hold_abort && _ts > crate::types::unix_now_f64() + 9.0 {
+                            warn!("[HOME-NODE-1] block {} finalize hold cap 600s reached, stamped_ts still {:.0}s future - discarding signed rank{} variant instead of finalizing into the future cap", cand.block_id, _ts - crate::types::unix_now_f64(), cand.rank);
+                            _hold_abort = true;
+                        }
+                        if _hold_abort {
+                            continue;
                         }
                     }
                     if sig_hex.is_empty() {
