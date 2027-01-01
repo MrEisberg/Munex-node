@@ -730,12 +730,66 @@ def _rank_boundary_ts(parent_ts, rank, parent_marker, height=0):
         return float(parent_ts) + base + (int(rank) + 1) * ISSUE6_RANK_SLOT_SEC
     return float(parent_ts) + (int(rank) + 1) * _rank_slot_sec(height)
 def _bounded_sign_window(window, now, boundary_ts):
-    # BIAS3: deadline aligned to rank boundary + 20s grace (was
-    # 2s): genius sign latency 13-33s live, stamped rank stays
-    # valid, so waiting for the drawn winner beats transferring
-    # the block to a faster signer at a higher rank. At least
-    # 2s, never above the normal window.
-    return max(2.0, min(float(window), float(boundary_ts) - float(now) + 35.0))
+    # BIAS3: deadline aligned to rank boundary + 35s grace:
+    # genius sign latency 13-33s live, stamped rank stays valid,
+    # so waiting for the drawn winner beats transferring the
+    # block to a faster signer at a higher rank. HOME-NODE-1:
+    # floor at min(window, 15s) -- dispatch far past the slot
+    # boundary (slow prep, or raw slot wrapped past candidate
+    # count so the modulo-rank boundary is in the past) used to
+    # collapse the window to 2s through no fault of the signer.
+    # Producer policy only; never above the normal window.
+    return max(min(float(window), 15.0),
+               min(float(window), float(boundary_ts) - float(now) + 35.0))
+def _rank_slot_base(parent_marker):
+    # HOME-NODE-1: raw rank slot r is parent+45+15r..+14 on a
+    # bias-marker parent (rank floor((age-45)/15) mod n), and
+    # parent+15r..+14 on an old-marker parent (rank
+    # floor(age/15) mod n; sealable age45-59 is raw slot 3).
+    return SPACING_MIN if parent_marker in BIAS_RULE_MARKERS else 0
+def _raw_rank_slot(ts, parent_ts, parent_marker, height):
+    # Unwrapped slot index of ts (rank = raw % n). None outside
+    # the current era / without a valid parent ts, so callers
+    # keep the exact historical stamp path there.
+    try:
+        if int(height or 0) < ISSUE6_ACTIVATION_HEIGHT or not parent_ts:
+            return None
+        _age = float(ts) - float(parent_ts) - _rank_slot_base(parent_marker)
+        return max(0, int(_age // ISSUE6_RANK_SLOT_SEC)) if _age > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        return None
+def _anchored_stamp_ts(now, parent_ts, raw_slot, parent_marker, height):
+    # HOME-NODE-1 producer policy: clamp the stamp into its raw
+    # rank slot anchored to parent chain time,
+    # min(max(now, slot_start), slot_start+14). A variant stamp
+    # no longer compounds the base stamp's within-slot wall
+    # offset (base parent+57 +15 = parent+72, a slot late and
+    # ~12s future vs peers under a +12s home clock; anchored
+    # variant is parent+60, the same slot a seed producer
+    # stamps). rank(stamp) == raw_slot % n by construction.
+    # None = not applicable; caller keeps the old stamp exact
+    # (historical / recovery / median-conflict paths).
+    try:
+        if (int(height or 0) < ISSUE6_ACTIVATION_HEIGHT or not parent_ts
+                or raw_slot is None or int(raw_slot) < 0):
+            return None
+        _slot_start = (float(parent_ts) + _rank_slot_base(parent_marker)
+                       + int(raw_slot) * ISSUE6_RANK_SLOT_SEC)
+        return min(max(float(now), _slot_start),
+                   _slot_start + ISSUE6_RANK_SLOT_SEC - 1.0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+def _stamp_slot_boundary_ts(parent_ts, stamped_ts, parent_marker, height):
+    # Wall ts when the stamped raw slot ends. Unlike
+    # _rank_boundary_ts(parent, rank % n) this stays in the
+    # future when the raw slot has wrapped past the candidate
+    # count (late/stale round, small n), so the sign deadline
+    # does not collapse. None outside the current era.
+    _raw = _raw_rank_slot(stamped_ts, parent_ts, parent_marker, height)
+    if _raw is None:
+        return None
+    return (float(parent_ts) + _rank_slot_base(parent_marker)
+            + (_raw + 1) * ISSUE6_RANK_SLOT_SEC)
 def _unreachable_wait(now, boundary_ts):
     return max(0.5, min(15.0, float(boundary_ts) - float(now)))
 # FAST-FAIL sign windows (seed log my9x20ac: rank30/36/37,
@@ -31962,6 +32016,27 @@ class PoSWConsensus:
                 and not (_pts0 + STALE_TAKEOVER_SEC <= float(_stamped_ts) <= _pts0 + 7200)):
             _stamped_ts = min(max(now, _pts0 + STALE_TAKEOVER_SEC), _pts0 + 7200)
             logger.warning(f"[ALL-CAUSES-3] block {block_id}: stale parent age {now-_pts0:.0f}s, stamped ts into takeover window parent+{float(_stamped_ts)-_pts0:.0f}s")
+        # HOME-NODE-1: anchor the base stamp into its raw rank
+        # slot (see _anchored_stamp_ts). Guards keep every
+        # recovery path exact: future-parent clock-reset and
+        # median-spacing-conflict stamps are never re-anchored,
+        # a stamp below spacing minimum is untouched, and an
+        # anchored stamp outside the median window (median
+        # ahead of the slot) falls back to the old stamp.
+        try:
+            if (block_id >= ISSUE6_ACTIVATION_HEIGHT and _pts0
+                    and float(_stamped_ts) >= _pts0 + SPACING_MIN
+                    and not _future_parent_recovery_ok(block_id, _stamped_ts, _pts0, now_ts=now)
+                    and not _median_spacing_conflict(block_id, _anc_ts, _pts0)):
+                _anch = _anchored_stamp_ts(
+                    now, _pts0,
+                    _raw_rank_slot(_stamped_ts, _pts0, _block_marker(latest), block_id),
+                    _block_marker(latest), block_id)
+                _med = _median_ancestor_timestamp(_anc_ts)
+                if _anch is not None and _med > 0 and _med < _anch <= _med + BLOCK_TIME_WINDOW_MAX:
+                    _stamped_ts = _anch
+        except Exception:
+            pass
         try:
             _ts_ok = await self._produce_timestamp_ok(block_id, _stamped_ts)
         except Exception as _ts_err:
@@ -33652,7 +33727,12 @@ class PoSWConsensus:
                         logger.warning(f"[PRESIGN-1] block {block_id} winner {_e['winner_miner_id'][:16]} timed out recently - short {SIGN_REPEAT_TIMEOUT_WINDOW_SEC}s window")
                         _w = min(_w, SIGN_REPEAT_TIMEOUT_WINDOW_SEC)
                     if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
-                        _w = _bounded_sign_window(_w, time.time(), _rank_boundary_ts(float(prev_ts), _e["rank"], _block_marker(latest), block_id))
+                        # HOME-NODE-1: boundary from the stamped
+                        # raw slot, not modulo rank (wrap-safe).
+                        _bnd = _stamp_slot_boundary_ts(float(prev_ts), _e["stamped_ts"], _block_marker(latest), block_id)
+                        if _bnd is None:
+                            _bnd = _rank_boundary_ts(float(prev_ts), _e["rank"], _block_marker(latest), block_id)
+                        _w = _bounded_sign_window(_w, time.time(), _bnd)
                     _e["deadline"] = time.monotonic() + _w
                     _e["dispatch_at"] = time.monotonic()
                     _e["signed_block"] = None
@@ -33704,6 +33784,27 @@ class PoSWConsensus:
                         if block_id >= NO_ISOLATED_ACTIVATION_HEIGHT:
                             _vld["mn_floor"] = _lottery_draw.get("mn_floor", {})
                         _vstamped = float(_stamped_ts) + _off * ISSUE6_RANK_SLOT_SEC
+                        # HOME-NODE-1: anchor the variant stamp
+                        # into raw slot base_raw+off anchored to
+                        # parent chain time instead of compounding
+                        # the base stamp's within-slot offset.
+                        # Same recovery/median guards as the base
+                        # stamp; fallback is the old stamp exact.
+                        try:
+                            if (block_id >= ISSUE6_ACTIVATION_HEIGHT and float(prev_ts) > 0
+                                    and float(_stamped_ts) >= float(prev_ts) + SPACING_MIN
+                                    and not _future_parent_recovery_ok(block_id, _stamped_ts, float(prev_ts), now_ts=now)
+                                    and not _median_spacing_conflict(block_id, _anc_ts, float(prev_ts))):
+                                _raw_base = _raw_rank_slot(_stamped_ts, float(prev_ts), _block_marker(latest), block_id)
+                                _vanch = _anchored_stamp_ts(
+                                    time.time(), float(prev_ts),
+                                    None if _raw_base is None else _raw_base + _off,
+                                    _block_marker(latest), block_id)
+                                _vmed = _median_ancestor_timestamp(_anc_ts)
+                                if _vanch is not None and _vmed > 0 and _vmed < _vanch <= _vmed + BLOCK_TIME_WINDOW_MAX:
+                                    _vstamped = _vanch
+                        except Exception:
+                            pass
                         _vstaged = None
                         try:
                             async with await self.node.db.transaction():
@@ -33835,9 +33936,28 @@ class PoSWConsensus:
             signed_block = _ce["signed_block"]
             stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
             block_hash = hashlib.sha256(canonical_json_bytes(stripped)).hexdigest()
-            _hold = float(_ce["stamped_ts"]) - 9.0 - time.time()
-            if 0.0 < _hold < 40.0:
-                await asyncio.sleep(_hold)
+            # HOME-NODE-1: hold finalize until stamped_ts-9 with
+            # NO 40s skip. The old `0 < hold < 40` guard skipped
+            # the hold for later-rank variants stamped 49-103s
+            # future, self-verify rejected them under the now+10
+            # future cap, and the signed variant was discarded
+            # (seed log mycfu5pm, 10x). Bounded at 600s; abort
+            # early if an import landed (height moved) so the
+            # held variant never seals a stale competing block.
+            _hold_until = min(float(_ce["stamped_ts"]) - 9.0, time.time() + 600.0)
+            while time.time() < _hold_until:
+                if int(getattr(self.node, "height", block_id) or block_id) != int(block_id):
+                    logger.warning(f"[HOME-NODE-1] block {block_id} imported while finalize hold - discarding signed rank{_ce['rank']} variant")
+                    return False
+                await asyncio.sleep(min(0.25, _hold_until - time.time()))
+            if int(getattr(self.node, "height", block_id) or block_id) != int(block_id):
+                logger.warning(f"[HOME-NODE-1] block {block_id} imported while finalize hold - discarding signed rank{_ce['rank']} variant")
+                return False
+            if float(_ce["stamped_ts"]) > time.time() + 9.0:
+                logger.warning(f"[HOME-NODE-1] block {block_id} finalize hold cap 600s reached, stamped_ts still {float(_ce['stamped_ts']) - time.time():.0f}s future - discarding signed rank{_ce['rank']} variant instead of finalizing into the future cap")
+                await _rollback_producer_credit()
+                self.node._next_block_time = time.time() + 1.0
+                return False
             return await self._seal_signed_block(
                 block_id, prev_hash, _ce["winner_miner_id"], _ce["maze_attestation"],
                 _ce["stamped_ts"], computed_shrink_factor, _ce["seal_wallet"],
