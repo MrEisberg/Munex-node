@@ -2936,6 +2936,10 @@ pub struct ConsensusEngine {
     maze_visited: Mutex<HashMap<String, HashSet<(i32, i32, i32)>>>,
     hot_mazes: RwLock<HashMap<String, (MazeRow, bool)>>,
     in_flight_prewarms: Arc<Mutex<HashSet<String>>>,
+    // STALL15955: (ahead-since (local height, unix ts), last import
+    // reject height) for bounded SEAL-STALE-TIP deferral and the
+    // quorum-refusal snapshot rescue. In-memory policy state only.
+    stall15955: Mutex<(Option<(u64, f64)>, Option<u64>)>,
 }
 
 
@@ -3076,6 +3080,7 @@ impl ConsensusEngine {
             maze_visited: Mutex::new(HashMap::new()),
             hot_mazes: RwLock::new(HashMap::new()),
             in_flight_prewarms: Arc::new(Mutex::new(HashSet::new())),
+            stall15955: Mutex::new((None, None)),
         }
     }
 
@@ -3260,6 +3265,41 @@ impl ConsensusEngine {
 
     pub fn total_minted(&self) -> u64 {
         self.total_minted.load(Ordering::Acquire)
+    }
+
+    /// STALL15955: record an import rejection at local height `h`
+    /// (the ahead block failed verify/append at this tip).
+    pub fn note_import_reject(&self, h: u64) {
+        self.stall15955.lock().1 = Some(h);
+    }
+
+    /// STALL15955: seconds the local height has sat unchanged while
+    /// a peer is ahead of it. Keyed by height; any height advance or
+    /// catch-up resets it, so each height gets one bounded deferral
+    /// window and sealing/sync progress re-arms it.
+    pub fn stall15955_no_progress_s(&self, peer_ahead_h: u64, now: f64) -> f64 {
+        let height = self.height();
+        let mut st = self.stall15955.lock();
+        if peer_ahead_h <= height {
+            st.0 = None;
+            return 0.0;
+        }
+        match st.0 {
+            Some((h, since)) if h == height => (now - since).max(0.0),
+            _ => {
+                st.0 = Some((height, now));
+                0.0
+            }
+        }
+    }
+
+    /// STALL15955 bounded SEAL-STALE-TIP deferral (see types helper).
+    pub fn stall15955_seal_competing_ok(&self, peer_max_height: u64, now: f64) -> bool {
+        let no_progress_s = self.stall15955_no_progress_s(peer_max_height, now);
+        let reject_at_tip = self.stall15955.lock().1 == Some(self.height());
+        crate::types::stall15955_seal_competing(
+            peer_max_height as i64 - self.height() as i64,
+            no_progress_s, reject_at_tip)
     }
 
     /// DYN-FEE-1 base fee the next produced/admitted block prices at.
@@ -5582,6 +5622,33 @@ impl ConsensusEngine {
         history_blocks: &[Value],
     ) -> Result<(), String> {
         let _guard = self.begin_import_guard();
+        // STALL15955: history fetch takes time; local state may have
+        // advanced meanwhile (competing seal / import). Re-check the
+        // minted floor against current local state before storing or
+        // loading anything, so a snapshot verified against an older
+        // local tip cannot adopt a regression over the newer one.
+        {
+            let burned_total: u64 = self.db.get_network_state("burned_total")
+                .ok().flatten()
+                .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let local_minted = self.total_minted().max(
+                self.db.get_network_state("total_minted")
+                    .ok().flatten()
+                    .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0));
+            let snap_minted = crate::types::stall15955_snapshot_minted(
+                snapshot, burned_total);
+            let floor = crate::types::stall15955_snapshot_minted_floor(
+                local_minted, self.height() as i64 - 1, height as i64,
+                SNAPSHOT_WINDOW, crate::types::HALVING_INTERVAL,
+                crate::types::INITIAL_BLOCK_REWARD,
+                crate::types::MAX_SUPPLY);
+            if snap_minted.map_or(true, |m| m < floor) {
+                return Err(format!(
+                    "[STALL15955] snapshot apply aborted: total_minted \
+                     {snap_minted:?} below current local floor {floor} \
+                     at tip {height} (local height {})", self.height()));
+            }
+        }
         // SNAP-HIST-1: replace differing local fork rows in the window
         // (Python parity); capture originals for rollback on failure.
         let mut originals: Vec<(u64, Option<Value>)> = Vec::new();
@@ -8311,7 +8378,14 @@ impl ConsensusEngine {
             });
         // LOG5: parent row missing/median old must not pin deferral
         // forever (mcx__5.log SEAL-STALE-TIP peer13537 x4719).
-        let stale_timeout = block_id > 0 && (parent_ts0 <= 0.0 || now - parent_ts0 > 600.0);
+        // STALL15955: bounded deferral — peer ahead but its block
+        // import keeps failing at this tip (150s) or sync makes no
+        // progress at this height (300s) also seals competing,
+        // instead of waiting out the 600s parent-age timeout.
+        let stall_competing = block_id > 0
+            && self.stall15955_seal_competing_ok(peer_max_height, now);
+        let stale_timeout = block_id > 0
+            && (parent_ts0 <= 0.0 || now - parent_ts0 > 600.0 || stall_competing);
         // HEIGHT13539: legacy far-future next_block_time (future
         // parent ts) must not wedge waiting_next_block_time. Stale
         // or future-beyond-skew parent seals THIS round; otherwise
@@ -8327,6 +8401,10 @@ impl ConsensusEngine {
         // sat in plain waiting_next_block_time at 13539/13540).
         if self.next_block_time() > now + BLOCK_TIME as f64 {
             warn!("[STUCK13540] block {block_id}: next_block_time {:.0}s ahead after clamp - forcing now, sealing this round", self.next_block_time() - now);
+            *self.next_block_time.write() = now;
+        }
+        if stall_competing && now < self.next_block_time() {
+            // Deferral pacing must not re-pin a bounded-deferral seal.
             *self.next_block_time.write() = now;
         }
         if now < self.next_block_time() {
@@ -8362,6 +8440,8 @@ impl ConsensusEngine {
             let parent_ts = parent_ts0;
             if stale_timeout && peer_max_height == block_id {
                 warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer height {peer_max_height} == block height (equal tip {}, not ahead), parent age {:.0}s >600s - sealing normally", block_id.saturating_sub(1), now - parent_ts);
+            } else if stall_competing && now - parent_ts <= 600.0 {
+                warn!("[STALL15955] block {block_id}: peer {peer_max_height} ahead but import failing/no progress at this height - sealing competing block (bounded deferral, parent age {:.0}s)", now - parent_ts);
             } else if stale_timeout {
                 warn!("[STALE-TIP-TIMEOUT-1] block {block_id}: peer {peer_max_height} ahead, parent age {:.0}s >600s - sealing competing block", now - parent_ts);
             } else if peer_max_height > block_id {
@@ -9972,10 +10052,13 @@ impl ConsensusEngine {
         peer_max_height: u64,
     ) -> Result<Option<Value>, String> {
         // SEAL-STALE-TIP-2: never commit a competing block after signing
-        // delay, unless STALE-TIP-TIMEOUT-1 parent >600s old.
+        // delay, unless STALE-TIP-TIMEOUT-1 parent >600s old or
+        // STALL15955 bounded deferral (import failing/no progress at
+        // this height past the bound) already authorised competing.
         let stale_parent_ts = self.db.get_recent_timestamps(candidate.block_id.saturating_sub(1), 1).ok()
             .and_then(|v| v.into_iter().next()).unwrap_or_else(unix_now_f64);
-        let stale_timeout = unix_now_f64() - stale_parent_ts > 600.0;
+        let stale_timeout = unix_now_f64() - stale_parent_ts > 600.0
+            || self.stall15955_seal_competing_ok(peer_max_height, unix_now_f64());
         if (peer_max_height > candidate.block_id && !stale_timeout)
             || (self.import_in_flight() && !stale_timeout)
             || self.height() != candidate.block_id
@@ -23184,11 +23267,13 @@ impl P2pManager {
             if let Err(e) = consensus.verify_block_proof(&block, None, false) {
                 warn!("[Verify] Rejected block {}: {}", bid, e);
                 *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
+                consensus.note_import_reject(local_h);
                 return "rejected";
             }
             if let Err(e) = consensus.append_block(&block, true) {
                 warn!("[Import] Append failed for block {}: {}", bid, e);
                 *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
+                consensus.note_import_reject(local_h);
                 return "rejected";
             }
             health.record_block();
@@ -23332,11 +23417,13 @@ impl P2pManager {
                 if let Err(e) = consensus.verify_block_proof(&block, None, false) {
                     warn!("[Import] Block {} failed verify_block_proof: {}", bid, e);
                     *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
+                    consensus.note_import_reject(cur_h);
                     break;
                 }
                 if let Err(e) = consensus.append_block(&block, true) {
                     warn!("[Import] Block {} failed append_block: {}", bid, e);
                     *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
+                    consensus.note_import_reject(cur_h);
                     break;
                 }
                 imported += 1;
@@ -23857,31 +23944,57 @@ impl P2pManager {
                     warn!("[Sync] Tip quorum unavailable; skipping snapshot");
                     continue;
                 };
-                if q_bid < h {
-                    // LIVE13540-3: force rescue (import rejected at
-                    // tip) may accept snapshot exactly one ahead of
-                    // quorum when it extends OUR tip hash and its
-                    // root already verified above. Log: quorum13539
-                    // behind snapshot13540 rejected every rescue
-                    // while peer tip13540 block import failed.
-                    let extends_local = force && q_bid + 1 == h
-                        && tip_block.get("phash").and_then(Value::as_str)
-                            == Some(self.consensus.last_hash().as_str());
-                    if !extends_local {
-                        warn!("[Sync] Quorum tip {} behind snapshot {}", q_bid, h);
-                        continue;
-                    }
+                // STALL15955: stall15955_snapshot_adopt_ok hard-rejects
+                // total_minted regression (no quorum exception; live
+                // -88 MCX adoption), never re-applies an identical or
+                // at/below divergent tip without exact tip quorum, and
+                // rescue-accepts an ahead root-verified snapshot the
+                // quorum is behind once local height has made no
+                // progress for the rescue bound, so the
+                // quorum-refusal loop cannot pin the node behind a
+                // growing gap. LIVE13540-3 force-rescue extends-local
+                // acceptance is preserved. Sync policy only.
+                let extends_local = force && q_bid + 1 == h
+                    && tip_block.get("phash").and_then(Value::as_str)
+                        == Some(self.consensus.last_hash().as_str());
+                let burned_total: u64 = self.db.get_network_state("burned_total")
+                    .ok().flatten()
+                    .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                // DB total_minted includes burned; in-memory can lag it
+                // after a snapshot apply, so take the max as local truth.
+                let local_minted = self.consensus.total_minted().max(
+                    self.db.get_network_state("total_minted")
+                        .ok().flatten()
+                        .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0));
+                let peer_ahead = peer_list.iter()
+                    .map(|p| p.raw_height.load(Ordering::Acquire))
+                    .max().unwrap_or(0).max(h + 1);
+                let no_progress_s = self.consensus
+                    .stall15955_no_progress_s(peer_ahead, unix_now_f64());
+                let (adopt_ok, adopt_why) =
+                    crate::types::stall15955_snapshot_adopt_ok(
+                        h as i64,
+                        tip_block.get("hash").and_then(Value::as_str).unwrap_or(""),
+                        tip_block.get("phash").and_then(Value::as_str).unwrap_or(""),
+                        self.consensus.height() as i64 - 1,
+                        &self.consensus.last_hash(),
+                        crate::types::stall15955_snapshot_minted(
+                            &snap_map, burned_total),
+                        local_minted,
+                        Some(q_bid as i64), &q_hash,
+                        no_progress_s, extends_local,
+                        SNAPSHOT_WINDOW,
+                        crate::types::HALVING_INTERVAL,
+                        crate::types::INITIAL_BLOCK_REWARD,
+                        crate::types::MAX_SUPPLY);
+                if !adopt_ok {
+                    warn!("[Sync] [STALL15955] Snapshot {} rejected: {}", h, adopt_why);
+                    continue;
+                }
+                if extends_local && q_bid < h {
                     warn!("[LIVE13540-3] snapshot {h} extends local tip, quorum {q_bid} one behind - force rescue accepting root-verified snapshot");
-                }
-                if q_bid == h
-                    && q_hash != tip_block.get("hash").and_then(Value::as_str).unwrap_or("")
-                {
-                    warn!("[Sync] Quorum tip hash mismatch at height {}", h);
-                    continue;
-                }
-                if q_bid.saturating_sub(h) > SNAPSHOT_WINDOW {
-                    warn!("[Sync] Snapshot {} too stale behind quorum {}", h, q_bid);
-                    continue;
+                } else if q_bid < h {
+                    warn!("[STALL15955] {}", adopt_why);
                 }
 
                 // Fetch last-100 history in 25-block chunks (SNAP-HIST-RETRY-1/2)
@@ -31040,6 +31153,295 @@ pub fn actual_size_proven(derived: i64, actual: i64, catch_proof: bool,
 // IMPORT13595: force snapshot rescue backoff on deterministic reject.
 pub fn snapshot_force_cooldown(consec_failures: usize) -> f64 {
     (15.0 * (1usize << consec_failures.min(3)) as f64).min(120.0)
+}
+// STALL15955 (sync/producer policy only; consensus, wire, miner and
+// build marker unchanged): a root-verified snapshot must never
+// replace local state with a total_minted regression (live: snapshot
+// tip 15954 total_minted 15488 MCX adopted over local 15576, -88,
+// balances rolled back, then the same snapshot re-applied 9x while
+// the ahead fork block failed verify and quorum refused the ahead
+// snapshot for ~25 min). Pure helpers, Python parity in node.py.
+pub const STALL15955_SEAL_REJECT_S: f64 = 150.0;
+pub const STALL15955_SEAL_NO_PROGRESS_S: f64 = 300.0;
+pub const STALL15955_QUORUM_RESCUE_S: f64 = 180.0;
+/// Sum of get_block_reward(1..=tip_h), formulaic across halvings.
+pub fn stall15955_cum_reward(tip_h: i64, halving_interval: u64, initial_reward: u64) -> u64 {
+    if tip_h <= 0 {
+        return 0;
+    }
+    let tip_h = tip_h as u64;
+    let mut total: u64 = 0;
+    let mut era: u32 = 0;
+    loop {
+        let lo = era as u64 * halving_interval;
+        let hi = tip_h.min(lo + halving_interval - 1);
+        // Era e covers block ids [e*interval, (e+1)*interval-1] at
+        // initial>>e, matching get_block_reward(id); id 0 mints 0.
+        let first = if era == 0 { 1 } else { lo };
+        if hi >= first {
+            total = total.saturating_add(
+                (hi - first + 1).saturating_mul(initial_reward >> era.min(63)));
+        }
+        if hi >= tip_h {
+            return total;
+        }
+        era += 1;
+    }
+}
+/// Minimum snapshot total_minted that is not a regression: absolute
+/// monotonicity at/ahead of the local tip, plus the exact
+/// height-adjusted floor within one snapshot window (recent blocks
+/// mint the full subsidy, so minted - cum_reward(tip) is invariant
+/// on a complete fork). Beyond the window no height adjustment is
+/// inferred (early blocks did not all mint; a fresh joiner must not
+/// be held to genesis + tip). 0 when local minted is unknown/zero.
+pub fn stall15955_snapshot_minted_floor(
+    local_minted: u64, local_tip_h: i64, snap_tip_h: i64,
+    window: u64, halving_interval: u64, initial_reward: u64,
+    max_supply: u64,
+) -> u64 {
+    if local_minted == 0 {
+        return 0;
+    }
+    let mut floor: i128 = if snap_tip_h >= local_tip_h {
+        local_minted as i128
+    } else {
+        0
+    };
+    if (snap_tip_h - local_tip_h).unsigned_abs() <= window {
+        floor = floor.max(
+            local_minted as i128
+                + stall15955_cum_reward(snap_tip_h, halving_interval, initial_reward) as i128
+                - stall15955_cum_reward(local_tip_h, halving_interval, initial_reward) as i128);
+    }
+    if max_supply > 0 {
+        floor = floor.min(max_supply as i128);
+    }
+    floor.max(0) as u64
+}
+/// Snapshot total_minted as apply recomputes it: sum(bal:) + local
+/// burned_total (the snapshot carries no burned_total). None on any
+/// unparseable/negative balance (fail closed).
+pub fn stall15955_snapshot_minted(
+    snapshot: &BTreeMap<String, Value>, burned_total: u64,
+) -> Option<u64> {
+    let mut total = burned_total;
+    for (k, v) in snapshot {
+        if k.starts_with("bal:") {
+            let bal = match v {
+                Value::Number(n) => n.as_u64()?,
+                Value::String(s) => s.trim().parse::<u64>().ok()?,
+                _ => return None,
+            };
+            total = total.checked_add(bal)?;
+        }
+    }
+    Some(total)
+}
+/// (ok, reason) for adopting a root-verified snapshot. Minted
+/// regression is a hard reject with no quorum exception (the tip
+/// quorum can be a single highest peer, and in the live stall it
+/// agreed with the regressed snapshot). At/below-height divergent
+/// state needs exact tip quorum. Ahead state refused only because
+/// quorum is behind it is rescue-accepted once the local height has
+/// made no progress for STALL15955_QUORUM_RESCUE_S, so the
+/// quorum-refusal loop cannot pin the node behind a growing gap;
+/// root, minted floor, history chain and tip verify still gate the
+/// apply. Identical tip is never re-applied.
+#[allow(clippy::too_many_arguments)]
+pub fn stall15955_snapshot_adopt_ok(
+    snap_tip_h: i64, snap_tip_hash: &str, _snap_tip_phash: &str,
+    local_tip_h: i64, local_tip_hash: &str,
+    snap_minted: Option<u64>, local_minted: u64,
+    quorum_h: Option<i64>, quorum_hash: &str,
+    no_progress_s: f64, extends_local_ok: bool,
+    window: u64, halving_interval: u64, initial_reward: u64,
+    max_supply: u64,
+) -> (bool, String) {
+    let Some(snap_minted) = snap_minted else {
+        return (false, "snapshot balances unparseable (minted unknown)".to_string());
+    };
+    if snap_tip_h == local_tip_h && !snap_tip_hash.is_empty()
+        && snap_tip_hash == local_tip_hash {
+        return (false, format!(
+            "snapshot tip {snap_tip_h} already applied (same tip)"));
+    }
+    let floor = stall15955_snapshot_minted_floor(
+        local_minted, local_tip_h, snap_tip_h, window,
+        halving_interval, initial_reward, max_supply);
+    if snap_minted < floor {
+        return (false, format!(
+            "snapshot total_minted {snap_minted} below local expected \
+             floor {floor} at tip {snap_tip_h} (local tip {local_tip_h} \
+             minted {local_minted}): minted regression, refusing state adoption"));
+    }
+    let Some(quorum_h) = quorum_h else {
+        return (false, "tip cross-check: no quorum".to_string());
+    };
+    if snap_tip_h <= local_tip_h {
+        if local_tip_h - snap_tip_h > window as i64 {
+            return (false, format!(
+                "snapshot tip {snap_tip_h} is {} blocks below local                  tip {local_tip_h}: refusing deep rollback",
+                local_tip_h - snap_tip_h));
+        }
+        if quorum_h == snap_tip_h && quorum_hash == snap_tip_hash {
+            return (true,
+                "at/below divergent snapshot with exact tip quorum".to_string());
+        }
+        return (false, format!(
+            "snapshot tip {snap_tip_h} divergent at/below local tip \
+             {local_tip_h} without exact tip quorum (quorum {quorum_h})"));
+    }
+    if quorum_h < snap_tip_h {
+        if extends_local_ok {
+            return (true,
+                "snapshot extends local tip, quorum one behind".to_string());
+        }
+        if no_progress_s >= STALL15955_QUORUM_RESCUE_S {
+            return (true, format!(
+                "quorum tip {quorum_h} behind snapshot {snap_tip_h} but \
+                 no local progress for {no_progress_s:.0}s: rescue accept \
+                 (root+minted verified)"));
+        }
+        return (false, format!(
+            "tip cross-check: quorum tip {quorum_h} is behind snapshot \
+             tip {snap_tip_h}"));
+    }
+    if quorum_h == snap_tip_h && quorum_hash != snap_tip_hash {
+        return (false, format!(
+            "tip cross-check: quorum tip {quorum_h}/{}... != snapshot \
+             tip {snap_tip_h}/{}...",
+            &quorum_hash[..quorum_hash.len().min(16)],
+            &snap_tip_hash[..snap_tip_hash.len().min(16)]));
+    }
+    if quorum_h - snap_tip_h > window as i64 {
+        return (false, format!(
+            "tip cross-check: snapshot tip {snap_tip_h} is {} blocks \
+             behind quorum tip {quorum_h} (stale)",
+            quorum_h - snap_tip_h));
+    }
+    (true, "snapshot ahead, quorum agrees".to_string())
+}
+/// Bounded SEAL-STALE-TIP deferral: peer ahead but the ahead block
+/// import keeps failing at this tip (150s) or sync makes no
+/// progress at this height (300s) seals a competing block instead
+/// of deferring to the 600s parent-age timeout.
+pub fn stall15955_seal_competing(
+    gap: i64, no_progress_s: f64, import_reject_at_tip: bool,
+) -> bool {
+    if gap <= 0 {
+        return false;
+    }
+    if import_reject_at_tip && no_progress_s >= STALL15955_SEAL_REJECT_S {
+        return true;
+    }
+    no_progress_s >= STALL15955_SEAL_NO_PROGRESS_S
+}
+#[cfg(test)]
+mod stall15955_tests {
+    use super::*;
+    const MCX: u64 = 1_000_000;
+    fn adopt(
+        snap_h: i64, snap_hash: &str, local_h: i64, local_hash: &str,
+        snap_minted: u64, local_minted: u64,
+        q_h: i64, q_hash: &str, no_progress_s: f64,
+    ) -> (bool, String) {
+        stall15955_snapshot_adopt_ok(
+            snap_h, snap_hash, "parent", local_h, local_hash,
+            Some(snap_minted), local_minted, Some(q_h), q_hash,
+            no_progress_s, false, SNAPSHOT_WINDOW, HALVING_INTERVAL,
+            INITIAL_BLOCK_REWARD, MAX_SUPPLY)
+    }
+    #[test]
+    fn cum_reward_matches_brute_force_across_halving() {
+        for tip in [0i64, 1, 9, 10, 11, 25] {
+            let brute: u64 = (1..=tip.max(0) as u64)
+                .map(|h| INITIAL_BLOCK_REWARD >> (h / 10).min(63)).sum();
+            assert_eq!(stall15955_cum_reward(tip, 10, INITIAL_BLOCK_REWARD), brute);
+        }
+    }
+    #[test]
+    fn incident_minus_88_rejected_even_with_exact_quorum() {
+        // Live: local tip 15954 minted 15576 MCX, snapshot tip 15954
+        // minted 15488 (-88), quorum agreed with the snapshot.
+        let (ok, why) = adopt(15954, "divergent", 15954, "local",
+            15488 * MCX, 15576 * MCX, 15954, "divergent", 9999.0);
+        assert!(!ok && why.contains("minted regression"), "{why}");
+    }
+    #[test]
+    fn identical_tip_never_reapplied() {
+        let (ok, why) = adopt(15954, "same", 15954, "same",
+            15576 * MCX, 15576 * MCX, 15954, "same", 0.0);
+        assert!(!ok && why.contains("already applied"), "{why}");
+    }
+    #[test]
+    fn at_below_divergent_needs_exact_quorum() {
+        // Minted-consistent rollback by 11 (15943 vs local 15954).
+        let (ok, _) = adopt(15943, "fork", 15954, "local",
+            15565 * MCX, 15576 * MCX, 15956, "ahead", 9999.0);
+        assert!(!ok);
+        let (ok, _) = adopt(15943, "fork", 15954, "local",
+            15565 * MCX, 15576 * MCX, 15943, "fork", 0.0);
+        assert!(ok);
+        // Same-height divergent, minted equal, quorum elsewhere.
+        let (ok, _) = adopt(15954, "fork", 15954, "local",
+            15576 * MCX, 15576 * MCX, 15960, "ahead", 9999.0);
+        assert!(!ok);
+    }
+    #[test]
+    fn deep_rollback_refused_even_with_exact_quorum() {
+        let (ok, why) = adopt(15000, "fork", 15954, "local",
+            14622 * MCX, 15576 * MCX, 15000, "fork", 9999.0);
+        assert!(!ok && why.contains("deep rollback"), "{why}");
+    }
+    #[test]
+    fn ahead_minted_must_grow_with_height_within_window() {
+        // Snapshot 10 ahead but minted flat: regression vs height.
+        let (ok, why) = adopt(15964, "snap", 15954, "local",
+            15576 * MCX, 15576 * MCX, 15964, "snap", 0.0);
+        assert!(!ok && why.contains("minted regression"), "{why}");
+        let (ok, _) = adopt(15964, "snap", 15954, "local",
+            15586 * MCX, 15576 * MCX, 15964, "snap", 0.0);
+        assert!(ok);
+    }
+    #[test]
+    fn quorum_behind_rescue_after_bound_only() {
+        // Ahead snapshot, quorum behind, minted consistent.
+        let (ok, _) = adopt(15956, "snap", 15954, "local",
+            15578 * MCX, 15576 * MCX, 15954, "local", 179.0);
+        assert!(!ok);
+        let (ok, why) = adopt(15956, "snap", 15954, "local",
+            15578 * MCX, 15576 * MCX, 15954, "local", 180.0);
+        assert!(ok && why.contains("rescue"), "{why}");
+        // Rescue never overrides minted regression.
+        let (ok, _) = adopt(15956, "snap", 15954, "local",
+            15490 * MCX, 15576 * MCX, 15954, "local", 9999.0);
+        assert!(!ok);
+    }
+    #[test]
+    fn fresh_joiner_far_ahead_not_held_to_genesis_plus_tip() {
+        let (ok, why) = adopt(15954, "snap", 0, "genesis",
+            15576 * MCX, 200 * MCX, 15954, "snap", 0.0);
+        assert!(ok, "{why}");
+    }
+    #[test]
+    fn seal_competing_bounds() {
+        assert!(!stall15955_seal_competing(2, 149.0, true));
+        assert!(stall15955_seal_competing(2, 150.0, true));
+        assert!(!stall15955_seal_competing(2, 299.0, false));
+        assert!(stall15955_seal_competing(2, 300.0, false));
+        assert!(!stall15955_seal_competing(0, 9999.0, true));
+    }
+    #[test]
+    fn snapshot_minted_sum_and_fail_closed() {
+        let mut snap = BTreeMap::new();
+        snap.insert("bal:0xaaa".to_string(), serde_json::json!(100));
+        snap.insert("bal:0xbbb".to_string(), serde_json::json!("50"));
+        snap.insert("tok:t:0xaaa".to_string(), serde_json::json!(999));
+        assert_eq!(stall15955_snapshot_minted(&snap, 7), Some(157));
+        snap.insert("bal:0xccc".to_string(), serde_json::json!(-1));
+        assert_eq!(stall15955_snapshot_minted(&snap, 7), None);
+    }
 }
 pub fn spacing_ok(height: u64, ts: f64, parent_ts: Option<f64>) -> bool {
     if height < SPACING_ACTIVATION_HEIGHT { return true; }
