@@ -5620,13 +5620,58 @@ impl ConsensusEngine {
         height: u64,
         tip_block: &Value,
         history_blocks: &[Value],
+        // ROLLBACK181 quorum verdict from the verify stage, for the
+        // full apply-time re-check: (tip, hash, votes_for,
+        // votes_total, majority, no_progress_s).
+        quorum: (Option<i64>, String, usize, usize, bool, f64),
     ) -> Result<(), String> {
         let _guard = self.begin_import_guard();
-        // STALL15955: history fetch takes time; local state may have
-        // advanced meanwhile (competing seal / import). Re-check the
-        // minted floor against current local state before storing or
-        // loading anything, so a snapshot verified against an older
-        // local tip cannot adopt a regression over the newer one.
+        // ROLLBACK181 apply-time full re-check (supersedes the
+        // STALL15955 floor-only re-check): history fetch takes time
+        // and local may have sealed/imported a competing fork
+        // meanwhile, so re-run the whole adopt check -- minted
+        // floor, divergence depth from the fetched history vs local
+        // DB, majority-backed exact quorum for divergent state --
+        // against CURRENT local tip/minted before storing, replacing
+        // or deleting anything. Caller holds the import lock.
+        let (common_ancestor, divergence_depth) = {
+            let local_tip = self.height() as i64 - 1;
+            let local_hash = self.last_hash();
+            let mut supplied: std::collections::BTreeMap<i64, String> =
+                Default::default();
+            for b in history_blocks.iter().chain(std::iter::once(tip_block)) {
+                if let Some(bid) = b.get("id").and_then(Value::as_u64) {
+                    if let Some(h) = b.get("hash").and_then(Value::as_str) {
+                        supplied.insert(bid as i64, h.to_string());
+                    }
+                    if bid >= 1 {
+                        if let Some(ph) = b.get("phash").and_then(Value::as_str) {
+                            supplied.entry(bid as i64 - 1)
+                                .or_insert_with(|| ph.to_string());
+                        }
+                    }
+                }
+            }
+            let cap = local_tip.min(height as i64);
+            let mut common: Option<i64> = None;
+            for (bid, hash) in supplied.iter().rev() {
+                if *bid > cap { continue; }
+                let lh = if *bid == local_tip {
+                    local_hash.clone()
+                } else {
+                    self.db.get_block_by_id(*bid as u64).ok().flatten()
+                        .and_then(|b| b.get("hash")
+                            .and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default()
+                };
+                if !lh.is_empty() && lh == *hash {
+                    common = Some(*bid);
+                    break;
+                }
+            }
+            let depth = common.map_or(-1, |c| local_tip - c);
+            (common, depth)
+        };
         {
             let burned_total: u64 = self.db.get_network_state("burned_total")
                 .ok().flatten()
@@ -5637,16 +5682,26 @@ impl ConsensusEngine {
                     .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0));
             let snap_minted = crate::types::stall15955_snapshot_minted(
                 snapshot, burned_total);
-            let floor = crate::types::stall15955_snapshot_minted_floor(
-                local_minted, self.height() as i64 - 1, height as i64,
+            let (q_h, q_hash, q_for, q_total, q_maj, q_np) = &quorum;
+            let (ok, why) = crate::types::stall15955_snapshot_adopt_ok(
+                height as i64,
+                tip_block.get("hash").and_then(Value::as_str).unwrap_or(""),
+                tip_block.get("phash").and_then(Value::as_str).unwrap_or(""),
+                self.height() as i64 - 1, &self.last_hash(),
+                snap_minted, local_minted,
+                *q_h, q_hash, *q_np, divergence_depth == 0,
                 SNAPSHOT_WINDOW, crate::types::HALVING_INTERVAL,
                 crate::types::INITIAL_BLOCK_REWARD,
-                crate::types::MAX_SUPPLY);
-            if snap_minted.map_or(true, |m| m < floor) {
+                crate::types::MAX_SUPPLY,
+                Some(divergence_depth), *q_for, *q_total, *q_maj);
+            info!(
+                "[ROLLBACK181] Snapshot apply re-check tip {height}: \
+                 local_tip={} common={common_ancestor:?} \
+                 divergence_depth={divergence_depth} ok={ok} ({why})",
+                self.height() as i64 - 1);
+            if !ok {
                 return Err(format!(
-                    "[STALL15955] snapshot apply aborted: total_minted \
-                     {snap_minted:?} below current local floor {floor} \
-                     at tip {height} (local height {})", self.height()));
+                    "[ROLLBACK181] snapshot apply aborted: {why}"));
             }
         }
         // SNAP-HIST-1: replace differing local fork rows in the window
@@ -5665,6 +5720,13 @@ impl ConsensusEngine {
                     self.db.insert_block(b)?;
                 }
             }
+        }
+        if !originals.is_empty() {
+            info!(
+                "[Sync] SNAP-FORK-1: {} local fork block(s) replaced/removed \
+                 for snapshot tip {height} (common={common_ancestor:?} \
+                 divergence_depth={divergence_depth})",
+                originals.iter().filter(|(_, o)| o.is_some()).count());
         }
         let rollback = |db: &crate::db::Database, originals: &[(u64, Option<Value>)]| {
             for (bid, orig) in originals.iter().rev() {
@@ -23319,6 +23381,121 @@ impl P2pManager {
                                     // Diverged at `bid` with longer chain in batch -> rewind to fork_base
                                     if let Some(common) = fork_base {
                                         if local_h.saturating_sub(common) <= 100 {
+                                            // ROLLBACK181: never rewind
+                                            // unconditionally (Python fork
+                                            // -choice parity). Before any
+                                            // state is touched: suffix must
+                                            // be contiguous/phash-linked
+                                            // from common, every suffix
+                                            // block hash+producer-sig
+                                            // pre-verified, attestation
+                                            // weight (size^3-125) must beat
+                                            // local (tie: larger tip hash),
+                                            // and a state snapshot row at
+                                            // common must exist (else
+                                            // balances cannot roll back;
+                                            // snapshot rescue instead).
+                                            // Full proof verify still runs
+                                            // per block after rewind; a
+                                            // failure there leaves the node
+                                            // at common+valid prefix with
+                                            // consistent balances to
+                                            // forward-sync from.
+                                            let att_w = |b: &Value| -> u128 {
+                                                b.get("maze_attestation")
+                                                    .and_then(|a| a.get("size"))
+                                                    .and_then(Value::as_i64)
+                                                    .map(crate::consensus::maze_att_weight)
+                                                    .unwrap_or(0)
+                                            };
+                                            let common_hash = db
+                                                .get_block_by_id(common)
+                                                .ok().flatten()
+                                                .and_then(|b| b.get("hash")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string))
+                                                .unwrap_or_default();
+                                            let suffix: Vec<&Value> = blocks.iter()
+                                                .filter(|b| b.get("id")
+                                                    .and_then(Value::as_u64)
+                                                    .is_some_and(|i| i > common))
+                                                .collect();
+                                            let mut gate_ok = !suffix.is_empty()
+                                                && !common_hash.is_empty();
+                                            let mut their_w: u128 = 0;
+                                            let mut prev_id = common;
+                                            let mut prev_hash = common_hash.clone();
+                                            if gate_ok {
+                                                for b in &suffix {
+                                                    let sbid = b.get("id")
+                                                        .and_then(Value::as_u64)
+                                                        .unwrap_or(0);
+                                                    let shash = b.get("hash")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let sphash = b.get("phash")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let ppub = b.get("producer_pub")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let sig = b.get("signature")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    if sbid != prev_id + 1
+                                                        || sphash != prev_hash
+                                                        || b.get("maze_attestation").is_none()
+                                                        || calculate_block_hash_value(b) != shash
+                                                        || !crate::crypto::verify_block_signature(
+                                                            ppub, shash, sig)
+                                                    {
+                                                        gate_ok = false;
+                                                        break;
+                                                    }
+                                                    their_w = their_w
+                                                        .saturating_add(att_w(b));
+                                                    prev_id = sbid;
+                                                    prev_hash = shash.to_string();
+                                                }
+                                            }
+                                            let mut our_w: u128 = 0;
+                                            if gate_ok {
+                                                for oid in (common + 1)..local_h {
+                                                    match db.get_block_by_id(oid)
+                                                        .ok().flatten() {
+                                                        Some(ob) => {
+                                                            our_w = our_w
+                                                                .saturating_add(att_w(&ob));
+                                                        }
+                                                        None => {
+                                                            gate_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if gate_ok {
+                                                let their_tip = suffix.last()
+                                                    .and_then(|b| b.get("hash"))
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("");
+                                                gate_ok = their_w > our_w
+                                                    || (their_w == our_w
+                                                        && their_tip > consensus.last_hash().as_str());
+                                                if gate_ok && common > 0
+                                                    && !matches!(db.get_state_snapshot(common as i64), Ok(Some(_)))
+                                                {
+                                                    gate_ok = false;
+                                                    warn!(
+                                                        "[ROLLBACK181] Fork rewind refused: no state snapshot at common={common}; snapshot rescue instead");
+                                                }
+                                            }
+                                            if !gate_ok {
+                                                warn!(
+                                                    "[ROLLBACK181] Fork rewind refused at height {} (common={} local_h={} their_w={} our_w={}): suffix not contiguous/pre-verified or not heavier; local state untouched",
+                                                    bid, common, local_h, their_w, our_w);
+                                            }
+                                            if gate_ok {
                                             warn!(
                                                 "[Sync] Fork detected at height {} (common={}); rewinding from {} to {}",
                                                 bid, common, local_h, common + 1
@@ -23382,6 +23559,7 @@ impl P2pManager {
                                             }
                                             let _ = consensus.load_from_db(None);
                                             let _ = db.refresh_tip_cache();
+                                            }
                                         }
                                     }
                                     break;
@@ -23478,7 +23656,13 @@ impl P2pManager {
         }
     }
 
-    async fn request_tip_quorum(&self, peers: &[Arc<PeerHandle>]) -> Option<(u64, String)> {
+    /// Returns (tip, hash, votes_for, votes_total, majority).
+    /// ROLLBACK181: single-answer and unique-highest are flagged
+    /// weak (majority=false); usable for extends-local/fresh
+    /// snapshots, never sufficient for divergent adoption.
+    async fn request_tip_quorum(
+        &self, peers: &[Arc<PeerHandle>],
+    ) -> Option<(u64, String, usize, usize, bool)> {
         if peers.is_empty() {
             return None;
         }
@@ -23506,23 +23690,24 @@ impl P2pManager {
             return None;
         }
         if votes.len() == 1 {
-            let ((bid, h), _) = votes.into_iter().next().unwrap();
-            return Some((bid, h));
+            let ((bid, h), cnt) = votes.into_iter().next().unwrap();
+            return Some((bid, h, cnt, cnt, cnt >= 2));
         }
         let total: usize = votes.values().sum();
         for ((bid, h), cnt) in &votes {
             if cnt * 2 > total {
-                return Some((*bid, h.clone()));
+                return Some((*bid, h.clone(), *cnt, total, true));
             }
         }
         // R50-QUORUM-HIGHEST-1: accept unique highest tip when followers lag the sealer
         let max_bid = votes.keys().map(|(b, _)| *b).max().unwrap_or(0);
-        let top: Vec<(u64, String)> = votes
-            .into_keys()
-            .filter(|(b, _)| *b == max_bid)
+        let top: Vec<((u64, String), usize)> = votes
+            .into_iter()
+            .filter(|((b, _), _)| *b == max_bid)
             .collect();
         if top.len() == 1 {
-            return Some(top.into_iter().next().unwrap());
+            let ((bid, h), cnt) = top.into_iter().next().unwrap();
+            return Some((bid, h, cnt, total, false));
         }
         None
     }
@@ -23940,7 +24125,8 @@ impl P2pManager {
                     continue;
                 }
 
-                let Some((q_bid, q_hash)) = self.request_tip_quorum(peer_list).await else {
+                let Some((q_bid, q_hash, q_votes_for, q_votes_total, q_majority)) =
+                    self.request_tip_quorum(peer_list).await else {
                     warn!("[Sync] Tip quorum unavailable; skipping snapshot");
                     continue;
                 };
@@ -23986,7 +24172,10 @@ impl P2pManager {
                         SNAPSHOT_WINDOW,
                         crate::types::HALVING_INTERVAL,
                         crate::types::INITIAL_BLOCK_REWARD,
-                        crate::types::MAX_SUPPLY);
+                        crate::types::MAX_SUPPLY,
+                        // Provisional: divergence depth needs the
+                        // fetched history; apply re-checks in full.
+                        None, q_votes_for, q_votes_total, q_majority);
                 if !adopt_ok {
                     warn!("[Sync] [STALL15955] Snapshot {} rejected: {}", h, adopt_why);
                     continue;
@@ -24019,11 +24208,14 @@ impl P2pManager {
                         .collect(),
                 );
                 let gh_owned = snap_gh.to_string();
+                let quorum_arg = (Some(q_bid as i64), q_hash.clone(),
+                    q_votes_for, q_votes_total, q_majority, no_progress_s);
                 let apply_res = tokio::task::spawn_blocking(move || {
                     if consensus.genesis_hash().is_empty() {
                         consensus.set_genesis_hash(&gh_owned);
                     }
-                    consensus.apply_verified_snapshot(&snap_map, h, &tip_clone, &hist_blocks)
+                    consensus.apply_verified_snapshot(
+                        &snap_map, h, &tip_clone, &hist_blocks, quorum_arg)
                 })
                 .await;
 
@@ -31164,6 +31356,18 @@ pub fn snapshot_force_cooldown(consec_failures: usize) -> f64 {
 pub const STALL15955_SEAL_REJECT_S: f64 = 150.0;
 pub const STALL15955_SEAL_NO_PROGRESS_S: f64 = 300.0;
 pub const STALL15955_QUORUM_RESCUE_S: f64 = 180.0;
+/// ROLLBACK181 (sync policy only): a snapshot is a shortcut and must
+/// never shortcut a deep rollback. Live 2027-01-01: peer blocks kept
+/// failing verify (grows maze without a catch proof), seed sealed a
+/// competing fork, then snapshot tip 16152 applied over local 16119
+/// and a wallet rolled back 181 -> 160. The minted floor cannot stop
+/// a complete divergent fork (minted - cum_reward(tip) is invariant
+/// on every complete fork), so adoption additionally caps snapshot
+/// divergence depth, requires majority-backed exact quorum for any
+/// divergent snapshot, and re-checks in full at apply time against
+/// the then-current local tip. Verified block import / weight reorg
+/// remains the canonical deep-fork healing path. Python parity.
+pub const ROLLBACK181_SNAP_DIVERGENCE_CAP: i64 = 12;
 /// Sum of get_block_reward(1..=tip_h), formulaic across halvings.
 pub fn stall15955_cum_reward(tip_h: i64, halving_interval: u64, initial_reward: u64) -> u64 {
     if tip_h <= 0 {
@@ -31192,9 +31396,13 @@ pub fn stall15955_cum_reward(tip_h: i64, halving_interval: u64, initial_reward: 
 /// monotonicity at/ahead of the local tip, plus the exact
 /// height-adjusted floor within one snapshot window (recent blocks
 /// mint the full subsidy, so minted - cum_reward(tip) is invariant
-/// on a complete fork). Beyond the window no height adjustment is
-/// inferred (early blocks did not all mint; a fresh joiner must not
-/// be held to genesis + tip). 0 when local minted is unknown/zero.
+/// on a complete fork). ROLLBACK181: an established node (local tip
+/// beyond one window) knows that invariant, so the height-adjusted
+/// floor applies at any distance -- a far-ahead snapshot with flat
+/// minted is a regression, not a rescue. A fresh joiner (local tip
+/// within the first window) keeps the window rule: early blocks did
+/// not all mint; it must not be held to genesis + tip. 0 when local
+/// minted is unknown/zero.
 pub fn stall15955_snapshot_minted_floor(
     local_minted: u64, local_tip_h: i64, snap_tip_h: i64,
     window: u64, halving_interval: u64, initial_reward: u64,
@@ -31208,7 +31416,8 @@ pub fn stall15955_snapshot_minted_floor(
     } else {
         0
     };
-    if (snap_tip_h - local_tip_h).unsigned_abs() <= window {
+    if (snap_tip_h - local_tip_h).unsigned_abs() <= window
+        || local_tip_h > window as i64 {
         floor = floor.max(
             local_minted as i128
                 + stall15955_cum_reward(snap_tip_h, halving_interval, initial_reward) as i128
@@ -31248,6 +31457,16 @@ pub fn stall15955_snapshot_minted(
 /// quorum-refusal loop cannot pin the node behind a growing gap;
 /// root, minted floor, history chain and tip verify still gate the
 /// apply. Identical tip is never re-applied.
+/// ROLLBACK181: `divergence_depth` is local_tip - common_ancestor
+/// computed from the fetched history window vs local DB at apply
+/// time (None = not yet computed, verify stage only -- provisional;
+/// Some(-1) = computed, no common ancestor inside the window). A
+/// known divergent snapshot (depth >= 1) is adopted only within
+/// ROLLBACK181_SNAP_DIVERGENCE_CAP and only with exact tip quorum
+/// backed by >=2 agreeing votes or a strict majority: no rescue,
+/// no quorum-ahead, no single-peer/unique-highest trust. Depth 0
+/// (extends local), fresh (local tip <= 1) and far-ahead with no
+/// common ancestor in the window keep the rules below.
 #[allow(clippy::too_many_arguments)]
 pub fn stall15955_snapshot_adopt_ok(
     snap_tip_h: i64, snap_tip_hash: &str, _snap_tip_phash: &str,
@@ -31257,6 +31476,9 @@ pub fn stall15955_snapshot_adopt_ok(
     no_progress_s: f64, extends_local_ok: bool,
     window: u64, halving_interval: u64, initial_reward: u64,
     max_supply: u64,
+    divergence_depth: Option<i64>,
+    quorum_votes_for: usize, quorum_votes_total: usize,
+    quorum_majority: bool,
 ) -> (bool, String) {
     let Some(snap_minted) = snap_minted else {
         return (false, "snapshot balances unparseable (minted unknown)".to_string());
@@ -31278,6 +31500,43 @@ pub fn stall15955_snapshot_adopt_ok(
     let Some(quorum_h) = quorum_h else {
         return (false, "tip cross-check: no quorum".to_string());
     };
+    // ROLLBACK181 divergence gate (see doc comment).
+    let fresh = local_tip_h <= 1;
+    let far_ahead = snap_tip_h - local_tip_h > window as i64;
+    if let Some(depth) = divergence_depth {
+        if depth > ROLLBACK181_SNAP_DIVERGENCE_CAP && !fresh {
+            return (false, format!(
+                "snapshot divergence depth {depth} exceeds cap \
+                 {ROLLBACK181_SNAP_DIVERGENCE_CAP} (local tip \
+                 {local_tip_h}, snapshot tip {snap_tip_h}): refusing \
+                 snapshot rollback, fall back to verified block sync"));
+        }
+        if depth < 0 && !fresh && !far_ahead {
+            return (false, format!(
+                "snapshot has no common ancestor with local tip \
+                 {local_tip_h} inside the history window (snapshot \
+                 tip {snap_tip_h}): refusing divergent snapshot adoption"));
+        }
+        if depth >= 1 && !fresh {
+            if !(quorum_h == snap_tip_h && quorum_hash == snap_tip_hash) {
+                return (false, format!(
+                    "divergent snapshot depth {depth} without exact \
+                     tip quorum (quorum {quorum_h}, snapshot \
+                     {snap_tip_h}): rescue/quorum-ahead never adopts \
+                     divergent state"));
+            }
+            if !(quorum_votes_for >= 2 || quorum_majority) {
+                return (false, format!(
+                    "divergent snapshot depth {depth} with weak tip \
+                     quorum ({quorum_votes_for}/{quorum_votes_total} \
+                     votes, majority={quorum_majority}): need >=2 \
+                     agreeing votes or strict majority"));
+            }
+            return (true, format!(
+                "divergent snapshot depth {depth} within cap with \
+                 majority-backed exact tip quorum"));
+        }
+    }
     if snap_tip_h <= local_tip_h {
         if local_tip_h - snap_tip_h > window as i64 {
             return (false, format!(
@@ -31350,7 +31609,7 @@ mod stall15955_tests {
             snap_h, snap_hash, "parent", local_h, local_hash,
             Some(snap_minted), local_minted, Some(q_h), q_hash,
             no_progress_s, false, SNAPSHOT_WINDOW, HALVING_INTERVAL,
-            INITIAL_BLOCK_REWARD, MAX_SUPPLY)
+            INITIAL_BLOCK_REWARD, MAX_SUPPLY, None, 0, 0, false)
     }
     #[test]
     fn cum_reward_matches_brute_force_across_halving() {
@@ -31423,6 +31682,70 @@ mod stall15955_tests {
         let (ok, why) = adopt(15954, "snap", 0, "genesis",
             15576 * MCX, 200 * MCX, 15954, "snap", 0.0);
         assert!(ok, "{why}");
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_depth(
+        snap_h: i64, local_h: i64, snap_minted: u64, local_minted: u64,
+        q_h: i64, q_hash: &str, no_progress_s: f64,
+        depth: Option<i64>, votes_for: usize, votes_total: usize,
+        majority: bool,
+    ) -> (bool, String) {
+        stall15955_snapshot_adopt_ok(
+            snap_h, "snap", "parent", local_h, "local",
+            Some(snap_minted), local_minted, Some(q_h), q_hash,
+            no_progress_s, false, SNAPSHOT_WINDOW, HALVING_INTERVAL,
+            INITIAL_BLOCK_REWARD, MAX_SUPPLY, depth,
+            votes_for, votes_total, majority)
+    }
+    #[test]
+    fn rollback181_divergence_cap_and_majority() {
+        // Incident: local 16119, snapshot 16152 (+33, minted
+        // consistent), divergent depth 30, exact majority -> reject.
+        let m = 16000 * MCX;
+        let (ok, why) = adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(30), 3, 3, true);
+        assert!(!ok && why.contains("divergence depth 30"), "{why}");
+        // Depth 13 majority reject; depth 12 majority accept;
+        // >=2 agreeing votes accept; weak single-peer reject.
+        assert!(!adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(13), 3, 3, true).0);
+        assert!(adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(12), 3, 3, true).0);
+        assert!(adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(12), 2, 5, false).0);
+        let (ok, why) = adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(12), 1, 1, false);
+        assert!(!ok && why.contains("weak tip quorum"), "{why}");
+        // Divergent: quorum-ahead and rescue never adopt.
+        assert!(!adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16200, "other", 0.0, Some(5), 3, 3, true).0);
+        assert!(!adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16119, "local", 9999.0, Some(5), 3, 3, true).0);
+        // Extends-local depth 0: rescue still accepts at bound.
+        let (ok, why) = adopt_depth(16121, 16119, m + 2 * MCX, m,
+            16119, "local", 180.0, Some(0), 0, 0, false);
+        assert!(ok && why.contains("rescue"), "{why}");
+        // No common ancestor within window reject; far-ahead accept;
+        // fresh joiner accept.
+        let (ok, why) = adopt_depth(16152, 16119, m + 33 * MCX, m,
+            16152, "snap", 0.0, Some(-1), 3, 3, true);
+        assert!(!ok && why.contains("no common ancestor"), "{why}");
+        assert!(adopt_depth(16300, 16119, m + 181 * MCX, m,
+            16300, "snap", 0.0, Some(-1), 1, 1, false).0);
+        assert!(adopt_depth(16152, 1, 15685 * MCX, 201 * MCX,
+            16152, "snap", 0.0, Some(-1), 1, 1, false).0);
+        // Far-ahead flat minted, established local: regression.
+        let (ok, why) = adopt_depth(16619, 16119, m, m,
+            16619, "snap", 0.0, Some(-1), 3, 3, true);
+        assert!(!ok && why.contains("minted regression"), "{why}");
+        // At/below depth 11 majority accept, weak reject;
+        // depth 20 majority reject (cap supersedes 100-below).
+        assert!(adopt_depth(16108, 16119, m - 11 * MCX, m,
+            16108, "snap", 0.0, Some(11), 2, 3, true).0);
+        assert!(!adopt_depth(16108, 16119, m - 11 * MCX, m,
+            16108, "snap", 0.0, Some(11), 1, 1, false).0);
+        assert!(!adopt_depth(16099, 16119, m - 20 * MCX, m,
+            16099, "snap", 0.0, Some(20), 3, 3, true).0);
     }
     #[test]
     fn seal_competing_bounds() {
