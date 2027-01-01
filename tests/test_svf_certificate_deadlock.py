@@ -44,14 +44,44 @@ def _import_node_module():
         os.chdir(prev_cwd)
 
 
+class _FakeAsyncTx:
+    def __init__(self, db):
+        self._db = db
+
+    async def __aenter__(self):
+        self._db.tx_depth += 1
+        self._db.tx_count += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._db.tx_depth -= 1
+        if exc_type is None:
+            self._db.conn.commit()
+        else:
+            self._db.conn.rollback()
+        return False
+
+
 class _FakeAsyncSQLiteDB:
     db_type = "sqlite"
 
-    def __init__(self):
-        self.conn = sqlite3.connect(":memory:")
+    def __init__(self, db_path=":memory:", auto_vacuum=None):
+        self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
+        if auto_vacuum is not None:
+            self.conn.execute(f"PRAGMA auto_vacuum={auto_vacuum}")
+        if db_path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(
             """
+            CREATE TABLE blocks (
+                id INTEGER PRIMARY KEY,
+                hash TEXT
+            );
+            CREATE TABLE transactions (
+                tx_hash TEXT PRIMARY KEY,
+                block_id INTEGER DEFAULT -1
+            );
             CREATE TABLE svf_certificates (
                 evidence_epoch INTEGER PRIMARY KEY
             );
@@ -68,8 +98,22 @@ class _FakeAsyncSQLiteDB:
             );
             """
         )
+        self.tx_depth = 0
+        self.tx_count = 0
+        self.executed_sql = []
+
+    async def transaction(self):
+        return _FakeAsyncTx(self)
+
+    async def execute_dml(self, sql, *params):
+        self.executed_sql.append(sql)
+        cur = self.conn.execute(sql, params)
+        if self.tx_depth == 0:
+            self.conn.commit()
+        return str(cur.rowcount)
 
     async def fetch(self, sql, *params):
+        self.executed_sql.append(sql)
         cur = self.conn.execute(sql, params)
         return [dict(r) for r in cur.fetchall()]
 
@@ -102,16 +146,20 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
         self.node.SVF_KEY_IS_TEST = True
         self.node.SVF_KEY_DKG = {"mock": True}
         self.node.SVF_GROUP_PUBLIC_KEY = b"\x11" * 48
-        self.node._svf_committee_generate_certificate = (
-            lambda dkg, root, cid, ce, ep, ws, we, ah: {
+        self.gen_calls = 0
+
+        def _mock_gen(dkg, root, cid, ce, ep, ws, we, ah):
+            self.gen_calls += 1
+            return {
                 "evidence_epoch": ep,
                 "committee_epoch": ce,
                 "anchor_block_hash": ah,
                 "evidence_root": root.hex(),
                 "group_pubkey": self.node.SVF_GROUP_PUBLIC_KEY.hex(),
-                "threshold_signature": "aa" * 96,
+                "threshold_signature": f"{self.gen_calls:02x}" * 96,
             }
-        )
+
+        self.node._svf_committee_generate_certificate = _mock_gen
 
     def tearDown(self):
         self.node.SVF_KEY_IS_TEST = self._orig_is_test
@@ -166,7 +214,6 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
         end = epoch * 100 + 99
         anchor_hash = "cd" * 32
         block_id = end + 101
-        # Simulate cache eviction / cold startup cache without anchor block
         fc, repo = self._make_consensus(
             store={epoch: self._make_epoch_recs(epoch)},
             roots={epoch: (b"\x33" * 32, 100)},
@@ -196,7 +243,6 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
         self.assertEqual(fc._pending_svf_certificates, [])
 
     def test_evidence_restore_window_retains_mature_epochs_even_with_small_prune_blocks(self):
-        # Verify the restore window math matches _load_state even if PRUNE_BLOCKS is tiny
         tip_h = 16300
         for prune_blocks in (10000, 100, 50):
             ev_window = max(
@@ -204,14 +250,12 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
                 int(self.node.SVF_CERT_FLOOR_MAX_AGE) + int(self.node.SVF_EPOCH_BLOCKS),
             )
             earliest_epoch = max(0, (tip_h - ev_window) // self.node.SVF_EPOCH_BLOCKS)
-            # Mature epoch at tip_h=16300 is epoch 161 (end=16199, mature at 16300)
             self.assertLessEqual(earliest_epoch, 161)
 
-    def test_prune_floor_advances_after_certification_and_expires_stuck_epochs(self):
+    def test_prune_floor_advances_after_certification_and_expires_with_margin(self):
         db = _FakeAsyncSQLiteDB()
         try:
-            # Populate complete evidence for epochs 104 (ancient), 161 (recently mature), 162 (recent)
-            for ep in (104, 161, 162):
+            for ep in (104, 159, 161, 162):
                 for offset in range(100):
                     h = ep * 100 + offset
                     db.conn.execute(
@@ -220,13 +264,17 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
                     )
             db.conn.commit()
 
-            fake_node = types.SimpleNamespace(db=db, height=16300)
-
             # At height 16300:
-            # - epoch 104 (end=10499) is past end + SVF_CERT_FLOOR_MAX_AGE (10799) -> expired, does NOT pin floor
-            # - epoch 161 (end=16199) is within window -> pins floor at 16100
-            floor_before = asyncio.run(self.node.MicroCoreNode._prune_floor(fake_node))
-            self.assertEqual(floor_before, 16100)
+            # - epoch 104 (end=10499): past 10499 + 300 + 100 (10899) -> expired
+            # - epoch 159 (end=15999): 15999 + 300 = 16299 < 16300, BUT within +SVF_EPOCH_BLOCKS margin (16399) -> STILL protected!
+            fake_node = types.SimpleNamespace(db=db, height=16300)
+            floor_margin = asyncio.run(self.node.MicroCoreNode._prune_floor(fake_node))
+            self.assertEqual(floor_margin, 15900)
+
+            # At height 16400: epoch 159 (end=15999) > 15999 + 300 + 100 (16399) -> expires; floor advances to 16100
+            fake_node.height = 16400
+            floor_after_margin = asyncio.run(self.node.MicroCoreNode._prune_floor(fake_node))
+            self.assertEqual(floor_after_margin, 16100)
 
             # Certify epoch 161 -> floor advances to 16200
             db.conn.execute("INSERT INTO svf_certificates VALUES (161)")
@@ -234,13 +282,124 @@ class TestSVFCertificateDeadlock(unittest.TestCase):
             floor_after_161 = asyncio.run(self.node.MicroCoreNode._prune_floor(fake_node))
             self.assertEqual(floor_after_161, 16200)
 
-            # Certify epoch 162 -> floor advances to current epoch 16300
+            # Certify epoch 162 -> floor advances to current epoch 16400
             db.conn.execute("INSERT INTO svf_certificates VALUES (162)")
             db.conn.commit()
             floor_after_162 = asyncio.run(self.node.MicroCoreNode._prune_floor(fake_node))
-            self.assertEqual(floor_after_162, 16300)
+            self.assertEqual(floor_after_162, 16400)
         finally:
             db.close()
+
+    def test_r50_cert_cache_invalidates_on_root_anchor_change_or_reorg_clear(self):
+        epoch = 104
+        end = epoch * 100 + 99
+        block_id = end + 101
+        root_a = b"\x22" * 32
+        root_b = b"\x99" * 32
+        anchor_a = "aa" * 32
+        anchor_b = "bb" * 32
+
+        fc, _ = self._make_consensus(
+            store={epoch: self._make_epoch_recs(epoch)},
+            roots={epoch: (root_a, 100)},
+            certs={},
+            cached_blocks=[{"id": end, "hash": anchor_a}],
+            db_blocks={},
+        )
+
+        # First call generates cert #1
+        asyncio.run(self.node.PoSWConsensus._svf_prepare_pending_certificate(fc, block_id))
+        self.assertEqual(self.gen_calls, 1)
+        sig1 = fc._pending_svf_certificates[0]["threshold_signature"]
+
+        # Same (epoch, root, anchor) reuses cache without regenerating
+        asyncio.run(self.node.PoSWConsensus._svf_prepare_pending_certificate(fc, block_id + 1))
+        self.assertEqual(self.gen_calls, 1)
+        self.assertEqual(fc._pending_svf_certificates[0]["threshold_signature"], sig1)
+
+        # Anchor hash changes after reorg -> must NOT serve stale cached cert
+        fc.node.blocks = [{"id": end, "hash": anchor_b}]
+        asyncio.run(self.node.PoSWConsensus._svf_prepare_pending_certificate(fc, block_id + 2))
+        self.assertEqual(self.gen_calls, 2)
+        self.assertEqual(fc._pending_svf_certificates[0]["anchor_block_hash"], anchor_b)
+        self.assertNotEqual(fc._pending_svf_certificates[0]["threshold_signature"], sig1)
+
+        # Evidence root changes -> must NOT serve stale cached cert
+        fc.node.svf_epoch_roots[epoch] = (root_b, 100)
+        asyncio.run(self.node.PoSWConsensus._svf_prepare_pending_certificate(fc, block_id + 3))
+        self.assertEqual(self.gen_calls, 3)
+        self.assertEqual(fc._pending_svf_certificates[0]["evidence_root"], root_b.hex())
+
+        # Explicit reorg cache clear forces regeneration even for unchanged inputs
+        fc._r50_cert_cache.clear()
+        asyncio.run(self.node.PoSWConsensus._svf_prepare_pending_certificate(fc, block_id + 4))
+        self.assertEqual(self.gen_calls, 4)
+
+    def test_cleanup_prune_preserves_genesis_and_pending_txs_and_uses_global_prune_blocks(self):
+        for auto_vacuum in ("NONE", "INCREMENTAL"):
+            with self.subTest(auto_vacuum=auto_vacuum):
+                with tempfile.TemporaryDirectory() as td:
+                    db_path = os.path.join(td, "test.db")
+                    db = _FakeAsyncSQLiteDB(db_path=db_path, auto_vacuum=auto_vacuum)
+                    try:
+                        # Seed genesis (id=0), old blocks (1..599), recent blocks (600..1099)
+                        for bid in (0, 1, 100, 599, 600, 1099):
+                            db.conn.execute("INSERT INTO blocks VALUES (?, ?)", (bid, f"h{bid}"))
+                        # Seed pending mempool tx (block_id=-1), genesis tx (0), old tx (100), recent tx (600)
+                        db.conn.execute("INSERT INTO transactions VALUES ('pending_tx', -1)")
+                        db.conn.execute("INSERT INTO transactions VALUES ('genesis_tx', 0)")
+                        db.conn.execute("INSERT INTO transactions VALUES ('old_tx', 100)")
+                        db.conn.execute("INSERT INTO transactions VALUES ('recent_tx', 600)")
+                        # Seed current-epoch evidence so _prune_floor doesn't fail closed
+                        for offset in range(100):
+                            db.conn.execute(
+                                "INSERT INTO svf_evidence VALUES (?, ?, '', '', 5, '1', 0, '')",
+                                (10, 1000 + offset),
+                            )
+                        db.conn.commit()
+
+                        # Global PRUNE_BLOCKS=500 must win over stale config value 99999
+                        self.node.PRUNE_BLOCKS = 500
+                        fake_node = types.SimpleNamespace(
+                            db=db,
+                            height=1100,
+                            config={"consensus": {"prune_blocks": 99999}},
+                            _last_pruned_height=0,
+                        )
+                        fake_node._prune_floor = types.MethodType(
+                            self.node.MicroCoreNode._prune_floor, fake_node
+                        )
+
+                        pruned = asyncio.run(self.node.MicroCoreNode._prune_once(fake_node))
+                        self.assertEqual(pruned, 600)
+                        self.assertEqual(fake_node._last_pruned_height, 600)
+                        self.assertEqual(db.tx_count, 1)
+
+                        remaining_blocks = [
+                            r[0] for r in db.conn.execute("SELECT id FROM blocks ORDER BY id").fetchall()
+                        ]
+                        self.assertEqual(remaining_blocks, [0, 600, 1099])
+
+                        remaining_txs = {
+                            r[0]: r[1]
+                            for r in db.conn.execute("SELECT tx_hash, block_id FROM transactions").fetchall()
+                        }
+                        self.assertEqual(remaining_txs, {"pending_tx": -1, "recent_tx": 600})
+
+                        # Verified incremental_vacuum & wal_checkpoint ran gracefully on both modes
+                        self.assertTrue(any("incremental_vacuum" in s for s in db.executed_sql))
+                        self.assertTrue(any("wal_checkpoint(TRUNCATE)" in s for s in db.executed_sql))
+
+                        # Second call at same height is a no-op (does not re-run deletes or pragmas)
+                        prev_sql_count = len(db.executed_sql)
+                        pruned_again = asyncio.run(self.node.MicroCoreNode._prune_once(fake_node))
+                        self.assertEqual(pruned_again, 0)
+                        self.assertEqual(db.tx_count, 1)
+                        # Only _prune_floor SELECTs ran; no DELETE/PRAGMA re-executed
+                        new_sql = db.executed_sql[prev_sql_count:]
+                        self.assertFalse(any("DELETE" in s or "PRAGMA" in s for s in new_sql))
+                    finally:
+                        db.close()
 
 
 if __name__ == "__main__":

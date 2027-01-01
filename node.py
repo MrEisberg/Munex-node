@@ -8038,6 +8038,7 @@ class Database:
                 path = db_url[9:] if db_url.startswith("sqlite://") else db_url
                 self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
                 self.conn.row_factory = sqlite3.Row
+                self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.execute("PRAGMA synchronous=NORMAL")
                 self.cursor = self.conn.cursor()
@@ -8097,8 +8098,9 @@ class Database:
         logger.info("[DB] Falling back to SQLite.")
         self.db_type = "sqlite"
         path = os.path.join(os.getcwd(), "microcore.db")
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.cursor = self.conn.cursor()
@@ -31075,8 +31077,9 @@ class PoSWConsensus:
                 _r50_cache = getattr(self, "_r50_cert_cache", None)
                 if _r50_cache is None:
                     _r50_cache = self._r50_cert_cache = {}
-                if _epoch in _r50_cache:
-                    _cert = dict(_r50_cache[_epoch])
+                _r50_key = (_epoch, _root, str(_anchor))
+                if _r50_key in _r50_cache:
+                    _cert = dict(_r50_cache[_r50_key])
                     self._r50_last_cert_gen_s = 0.0
                     self._pending_svf_certificates = [_cert]
                     logger.info(f"[SVF] block {block_id}: reused cached certificate for epoch {_epoch}")
@@ -31087,7 +31090,7 @@ class PoSWConsensus:
                     int(_epoch), _epoch * SVF_EPOCH_BLOCKS, _end,
                     str(_anchor))
                 self._r50_last_cert_gen_s = time.monotonic() - _r50_cg0
-                _r50_cache[_epoch] = dict(_cert)
+                _r50_cache[_r50_key] = dict(_cert)
                 if self._r50_last_cert_gen_s > 2.0:
                     logger.info(f"[R50-STAGE-TIME] block {block_id}: SVF cert-gen for epoch {_epoch} took {self._r50_last_cert_gen_s:.1f}s")
                 self._pending_svf_certificates = [_cert]
@@ -45411,6 +45414,9 @@ class MicroCoreNode:
                 self.svf_epoch_roots = {}
                 self.svf_certificates = {}
                 self.svf_profiles = {}
+                _cons = getattr(self, "consensus", None)
+                if _cons is not None and isinstance(getattr(_cons, "_r50_cert_cache", None), dict):
+                    _cons._r50_cert_cache.clear()
                 if self.db.db_type == "sqlite":
                     _rows = await self.db.fetch(
                         "SELECT epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash FROM svf_evidence WHERE epoch_id <= ? ORDER BY epoch_id, height",
@@ -48071,7 +48077,7 @@ class MicroCoreNode:
                 if not complete and ep != current_epoch:
                     continue
                 end_h = ep * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1
-                if ep != current_epoch and height > end_h + SVF_CERT_FLOOR_MAX_AGE:
+                if ep != current_epoch and height > end_h + SVF_CERT_FLOOR_MAX_AGE + SVF_EPOCH_BLOCKS:
                     continue
                 start = ep * SVF_EPOCH_BLOCKS
                 floor = start if floor is None else min(floor, start)
@@ -48081,29 +48087,47 @@ class MicroCoreNode:
             # floor must never open the prune — protect everything.
             return 0
 
+    async def _prune_once(self) -> int:
+        max_blocks = int(PRUNE_BLOCKS)
+        if self.height <= max_blocks:
+            return 0
+        prune_height = self.height - max_blocks
+        # FIX 1: never prune below the floor. The floor is the
+        # smallest height that must be retained: the start of
+        # the earliest epoch that can still be certified and
+        # has no certificate stored yet. Capping prune_height
+        # at it keeps every such epoch's anchor and proof-source
+        # blocks. The certificate check itself is unchanged.
+        _floor = await self._prune_floor()
+        if _floor is not None and _floor < prune_height:
+            prune_height = _floor
+            logger.info(f"[Cleanup] Prune floor {_floor}: retaining anchor/proof-source blocks for uncertified epochs")
+        last_pruned = int(getattr(self, "_last_pruned_height", 0) or 0)
+        if prune_height <= 0 or prune_height <= last_pruned:
+            return 0
+        async with await self.db.transaction():
+            await self.db.execute_dml("DELETE FROM blocks WHERE id > 0 AND id < ?", prune_height)
+            await self.db.execute_dml("DELETE FROM transactions WHERE block_id >= 0 AND block_id < ?", prune_height)
+        self._last_pruned_height = prune_height
+        logger.info(f"[Cleanup] Pruned blocks and transactions older than {prune_height}")
+        if getattr(self.db, "db_type", "") == "sqlite":
+            try:
+                await self.db.execute_dml("PRAGMA incremental_vacuum(500)")
+            except Exception as _ve:
+                logger.debug(f"[Cleanup] incremental_vacuum skipped: {_ve}")
+            try:
+                await self.db.fetch("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception as _ce:
+                logger.debug(f"[Cleanup] wal_checkpoint skipped: {_ce}")
+        return prune_height
+
     async def _cleanup_loop(self):
         while not self._shutdown_flag:
             await asyncio.sleep(15)
             try:
                 await self.cleanup_miners()
                 await self.cleanup_nodes()
-                max_blocks = self.config.get('consensus', {}).get('prune_blocks', 10000)
-                if self.height > max_blocks:
-                    prune_height = self.height - max_blocks
-                    # FIX 1: never prune below the floor. The floor is the
-                    # smallest height that must be retained: the start of
-                    # the earliest epoch that can still be certified and
-                    # has no certificate stored yet. Capping prune_height
-                    # at it keeps every such epoch's anchor and proof-source
-                    # blocks. The certificate check itself is unchanged.
-                    _floor = await self._prune_floor()
-                    if _floor is not None and _floor < prune_height:
-                        prune_height = _floor
-                        logger.info(f"[Cleanup] Prune floor {_floor}: retaining anchor/proof-source blocks for uncertified epochs")
-                    if prune_height > 0:
-                        await self.db.execute_dml("DELETE FROM blocks WHERE id < ?", prune_height)
-                        await self.db.execute_dml("DELETE FROM transactions WHERE block_id < ?", prune_height)
-                        logger.info(f"[Cleanup] Pruned blocks and transactions older than {prune_height}")
+                await self._prune_once()
             except Exception as e:
                 logger.error(f"[Cleanup] Error: {e}")
 

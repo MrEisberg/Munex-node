@@ -2205,7 +2205,7 @@ use crate::mempool::{
     verify_tx_signature, Mempool,
 };
 use crate::state::{state_root_from_snapshot, value_as_i64, StateEngine};
-use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, SvfBlockEvidence, SVF_EPOCH_BLOCKS};
+use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, SvfBlockEvidence, SVF_COMMITTEE_EPOCH, SVF_EPOCH_BLOCKS};
 use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
     PendingMazeUpdate, BASE_DENSITY_PPM, BASE_TURBULENCE_PPM, BLOCK_TIME, BLOCK_TIME_WINDOW_MAX,
@@ -4825,6 +4825,137 @@ impl ConsensusEngine {
             return Err(format!("block {block_id}: missing state_root"));
         }
 
+        // SVF epoch certificate structural & canonical validation (mirrors node.py:43808-43918).
+        if let Some(certs_val) = block.get("svf_epoch_certificates") {
+            if !certs_val.is_null() {
+                if svf_active_at(block_id) {
+                    let certs = certs_val.as_array().ok_or_else(|| {
+                        format!("block {block_id}: svf_epoch_certificates must be a list")
+                    })?;
+                    if certs.len() > 1 {
+                        return Err(format!(
+                            "block {block_id}: svf_epoch_certificates must have at most one entry"
+                        ));
+                    }
+                    if let Some(cert) = certs.first() {
+                        let cert_epoch = cert.get("evidence_epoch").map(value_as_i64).unwrap_or(-1);
+                        if cert_epoch < 0 {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate missing evidence_epoch"
+                            ));
+                        }
+                        let cert_committee_epoch =
+                            cert.get("committee_epoch").map(value_as_i64).unwrap_or(-1);
+                        if cert_committee_epoch != SVF_COMMITTEE_EPOCH {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate committee_epoch {cert_committee_epoch} != {SVF_COMMITTEE_EPOCH}"
+                            ));
+                        }
+                        let end_height =
+                            (cert_epoch as u64) * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1;
+                        let anchor_hash = cert
+                            .get("anchor_block_hash")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if anchor_hash.is_empty() {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate missing anchor_block_hash"
+                            ));
+                        }
+                        let mut canonical_anchor: Option<String> = self
+                            .db
+                            .get_block_by_id(end_height)?
+                            .and_then(|b| b.get("hash").and_then(Value::as_str).map(str::to_string));
+                        if canonical_anchor.is_none() {
+                            // R61 fallback: anchor block may be pruned; next block's phash commits to it.
+                            canonical_anchor = self
+                                .db
+                                .get_block_by_id(end_height + 1)?
+                                .and_then(|b| b.get("phash").and_then(Value::as_str).map(str::to_string));
+                        }
+                        if canonical_anchor.as_deref() != Some(anchor_hash) {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate anchor_block_hash mismatch at height {end_height}"
+                            ));
+                        }
+                        let cert_root = cert
+                            .get("evidence_root")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if cert_root.is_empty()
+                            || hex::decode(cert_root.strip_prefix("0x").unwrap_or(cert_root))
+                                .map(|b| b.len() != 32)
+                                .unwrap_or(true)
+                        {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate invalid evidence_root"
+                            ));
+                        }
+                        let committed_root = self
+                            .db
+                            .get_svf_epoch_root(cert_epoch)?
+                            .and_then(|r| r.get("root_hash").and_then(Value::as_str).map(str::to_string));
+                        let Some(committed_root) = committed_root else {
+                            return Err(format!(
+                                "block {block_id}: epoch {cert_epoch} evidence root not yet committed"
+                            ));
+                        };
+                        if !committed_root.eq_ignore_ascii_case(cert_root) {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate evidence_root does not match committed epoch root"
+                            ));
+                        }
+                        let cert_sig = cert
+                            .get("threshold_signature")
+                            .or_else(|| cert.get("signature"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if cert_sig.is_empty()
+                            || hex::decode(cert_sig.strip_prefix("0x").unwrap_or(cert_sig))
+                                .map(|b| b.is_empty())
+                                .unwrap_or(true)
+                        {
+                            return Err(format!(
+                                "block {block_id}: SVF certificate missing or invalid threshold_signature"
+                            ));
+                        }
+                        if let Some(existing) = self.db.get_svf_certificate(cert_epoch)? {
+                            let ex_anchor = existing
+                                .get("anchor_block_hash")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let ex_root = existing
+                                .get("evidence_root")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let ex_sig = existing
+                                .get("threshold_signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if ex_anchor != anchor_hash
+                                || !ex_root.eq_ignore_ascii_case(cert_root)
+                                || (!ex_sig.is_empty() && !ex_sig.eq_ignore_ascii_case(cert_sig))
+                            {
+                                return Err(format!(
+                                    "block {block_id}: SVF certificate conflicts with existing stored certificate for epoch {cert_epoch}"
+                                ));
+                            }
+                        }
+                        // WARNING (SVF-BLS-MISSING): node.rs currently has no BLS12-381 crate
+                        // dependency (no upstream Cargo.toml / blst), so threshold_signature is
+                        // only structurally/hex-checked here and NOT cryptographically verified
+                        // against SVF_GROUP_PUBLIC_KEY. BLS12-381 signature verification MUST be
+                        // added before real committee keys or mainnet activation. Never trust
+                        // cert["group_pubkey"].
+                    }
+                } else if certs_val.as_array().map(|a| !a.is_empty()).unwrap_or(true) {
+                    return Err(format!(
+                        "block {block_id}: SVF disabled but block carries certificate"
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -5606,22 +5737,42 @@ impl ConsensusEngine {
                             .or_else(|| cert.get("signature"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let committee_epoch = cert.get("committee_epoch").map(value_as_i64).unwrap_or(0);
+                        let committee_epoch = cert.get("committee_epoch").map(value_as_i64).unwrap_or(SVF_COMMITTEE_EPOCH);
+                        let anchor_hash = cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or("");
+                        let evidence_root = cert.get("evidence_root").and_then(Value::as_str).unwrap_or("");
                         let ws = cert_epoch * SVF_EPOCH_BLOCKS as i64;
                         let we = ws + SVF_EPOCH_BLOCKS as i64 - 1;
-                        let _ = self.db.upsert_svf_certificate(
-                            cert_epoch,
-                            CHAIN_ID as i64,
-                            committee_epoch,
-                            ws,
-                            we,
-                            cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or(""),
-                            cert.get("evidence_root").and_then(Value::as_str).unwrap_or(""),
-                            cert.get("group_pubkey").and_then(Value::as_str).unwrap_or(""),
-                            cert_sig,
-                            block_id as i64,
-                            block_id as i64 + 1,
-                        );
+                        // Never trust cert["group_pubkey"] from block payload, and do not
+                        // overwrite an existing certificate with conflicting content.
+                        let existing_conflicts = self
+                            .db
+                            .get_svf_certificate(cert_epoch)
+                            .ok()
+                            .flatten()
+                            .map(|ex| {
+                                let ex_a = ex.get("anchor_block_hash").and_then(Value::as_str).unwrap_or("");
+                                let ex_r = ex.get("evidence_root").and_then(Value::as_str).unwrap_or("");
+                                let ex_s = ex.get("threshold_signature").and_then(Value::as_str).unwrap_or("");
+                                ex_a != anchor_hash
+                                    || !ex_r.eq_ignore_ascii_case(evidence_root)
+                                    || (!ex_s.is_empty() && !ex_s.eq_ignore_ascii_case(cert_sig))
+                            })
+                            .unwrap_or(false);
+                        if !existing_conflicts {
+                            let _ = self.db.upsert_svf_certificate(
+                                cert_epoch,
+                                CHAIN_ID as i64,
+                                committee_epoch,
+                                ws,
+                                we,
+                                anchor_hash,
+                                evidence_root,
+                                "",
+                                cert_sig,
+                                block_id as i64,
+                                block_id as i64 + 1,
+                            );
+                        }
                     }
                 }
             }
@@ -14801,6 +14952,13 @@ impl Database {
         self.exec_sql("DELETE FROM svf_epoch_roots WHERE epoch_id = ?1", &[SqlVal::from(epoch_id)])?;
         Ok(())
     }
+    pub fn delete_svf_certificates_after(&self, height: i64) -> Result<(), String> {
+        self.exec_sql(
+            "DELETE FROM svf_certificates WHERE inclusion_block > ?1",
+            &[SqlVal::from(height)],
+        )?;
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_svf_certificate(
         &self,
@@ -23536,6 +23694,7 @@ impl P2pManager {
                                             // point + straddling epoch roots go;
                                             // completed epoch roots stay.
                                             let _ = db.delete_svf_evidence_after(common as i64);
+                                            let _ = db.delete_svf_certificates_after(common as i64);
                                             if let Ok(roots) = db.get_all_svf_epoch_roots() {
                                                 for er in roots {
                                                     let eid = er.get("epoch_id").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -23561,6 +23720,7 @@ impl P2pManager {
                                                     let _ = conn.execute("DELETE FROM account_nonces", []);
                                                     let _ = conn.execute("DELETE FROM transactions WHERE block_id > 0", []);
                                                     let _ = conn.execute("DELETE FROM transaction_receipts WHERE block_id > 0", []);
+                                                    let _ = conn.execute("DELETE FROM svf_certificates WHERE inclusion_block > 0", []);
                                                     let mut minted: u64 = 0;
                                                     if let Some(ref alloc) = gen_alloc {
                                                         for (w, v) in alloc {
@@ -30034,6 +30194,7 @@ pub const SVF_PROFILE_SIZE: usize = 42;
 pub const SVF_GUARD_ADDRESS: &str = "0x0000000000000000000000000000000000000800";
 pub const SVF_PRUNE_MATURITY_LAG: u64 = 100;
 pub const SVF_CERT_FLOOR_MAX_AGE: u64 = SVF_PRUNE_MATURITY_LAG + 2 * SVF_EPOCH_BLOCKS;
+pub const SVF_COMMITTEE_EPOCH: i64 = 0;
 
 pub const SVF_PROFILE_DOMAIN: &[u8] = b"MCX-SVF-PROFILE-V1";
 pub const SVF_EPOCH_DOMAIN: &[u8] = b"MCX-SVF-EPOCH-V1";
@@ -30553,7 +30714,9 @@ pub fn compute_svf_prune_floor(db: &Database, height: u64) -> Option<u64> {
             continue;
         }
         let end_h = ep * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1;
-        if ep != current_epoch && height > end_h.saturating_add(SVF_CERT_FLOOR_MAX_AGE) {
+        if ep != current_epoch
+            && height > end_h.saturating_add(SVF_CERT_FLOOR_MAX_AGE).saturating_add(SVF_EPOCH_BLOCKS)
+        {
             continue;
         }
         let start = ep * SVF_EPOCH_BLOCKS;
